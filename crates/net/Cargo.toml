@@ -1,0 +1,12 @@
+[package]
+name = "pitagames-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The blocking HTTP fetcher behind PitaGames' release seam"
+
+[dependencies]
+pitagames-mods.workspace = true
+
+ureq.workspace = true

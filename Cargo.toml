@@ -8,6 +8,7 @@ members = [
     "crates/metadata",
     "crates/platform",
     "crates/mods",
+    "crates/net",
     "crates/repair",
     "crates/secrets",
     "crates/input",
@@ -32,6 +33,7 @@ pitagames-stores = { path = "crates/stores" }
 pitagames-metadata = { path = "crates/metadata" }
 pitagames-platform = { path = "crates/platform" }
 pitagames-mods = { path = "crates/mods" }
+pitagames-net = { path = "crates/net" }
 pitagames-repair = { path = "crates/repair" }
 pitagames-secrets = { path = "crates/secrets" }
 pitagames-input = { path = "crates/input" }
@@ -68,6 +70,12 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
     "gzip",
 ] }
+# The release fetcher (ticket #47) is deliberately a *blocking* client: the
+# download seam (`mods::release::Fetcher`) is sync and `mods`/`platform` must
+# stay runtime-free, so `pitagames-net` cannot pull `tokio` into their build
+# graph. `ureq` is blocking, pure-Rust, rustls-by-default and adds no async
+# runtime — unlike `reqwest`, whose blocking client spawns its own tokio thread.
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
