@@ -15,6 +15,9 @@ pitagames-mods.workspace = true
 # `nr` reads a game's PE header to refuse a 32-bit DLSSNR package (ticket #28).
 goblin.workspace = true
 serde.workspace = true
+# `helixsr_install` reads upstream's own `helixsr-install.json` record (ticket
+# #53) to derive our ledger; the manifest's own file is JSON too.
+serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 # `support` writes the opt-in support bundle as a zip; `mods::release` owns the
@@ -30,6 +33,10 @@ zbus = "5"
 [dev-dependencies]
 flate2.workspace = true
 insta.workspace = true
+# The HelixSR flow (`platform::helixsr_install`) is tested by driving the real
+# PTY relay (`stores::mod_install::InstallRun`) behind a fake `helixsr-setup.sh`
+# on `PATH` (ticket #53); the flow itself stays framework-free.
+pitagames-stores.workspace = true
 serde_json.workspace = true
 tar.workspace = true
 tempfile.workspace = true

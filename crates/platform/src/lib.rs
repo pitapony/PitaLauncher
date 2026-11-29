@@ -31,6 +31,7 @@ pub mod eac;
 pub mod envc;
 pub mod gpu;
 pub mod helixsr;
+pub mod helixsr_install;
 pub mod hints;
 pub mod launch;
 pub mod logs;
@@ -70,6 +71,9 @@ pub use envc::{
 // `anticheat::detect`.
 pub use gpu::{GpuArch, GpuProbe, GpuProfile, GpuVendor, HdrSupport, arch_for};
 pub use helixsr::{HelixsrPin, HelixsrRegistry, RegistryError as HelixsrRegistryError};
+// `helixsr_install`'s types share names with `nr_install`'s (`InstallPlan`,
+// `InstallForm`, `PlanError`), so they stay namespaced: callers use
+// `pitagames_platform::helixsr_install::…`.
 pub use hints::{
     HintData, HintError, HintSet, InGameHint, InjectionMode, ModeHints, hints_for, mode_of, set_for,
 };

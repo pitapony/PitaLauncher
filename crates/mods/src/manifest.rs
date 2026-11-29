@@ -77,6 +77,21 @@ pub enum ModError {
         /// `missing` or `modified`.
         problem: &'static str,
     },
+    /// A record-after install named a path the installer did not actually write,
+    /// so the ledger it would produce could not be restored.
+    #[error("the record names `{path}` but the installer did not write it")]
+    RecordedMissing {
+        /// The game-relative path the record named.
+        path: String,
+    },
+    /// A record-after install named an original that is no longer on disk.
+    #[error("the original `{original}` recorded for `{path}` is gone")]
+    MissingOriginal {
+        /// The game-relative path whose original is missing.
+        path: String,
+        /// The path the original was supposed to be at.
+        original: PathBuf,
+    },
 }
 
 fn io_error(action: &'static str, path: &Path, source: io::Error) -> ModError {
@@ -102,6 +117,35 @@ impl ModSource {
         Self {
             path: path.into(),
             source: source.into(),
+        }
+    }
+}
+
+/// One path a *record-after* install wrote, and where its original now lives.
+///
+/// Not every mod goes through [`ModManifest::install`]. A mod whose own installer
+/// writes the tree (HelixSR, DLSSNR-AMD) has already written its files and moved
+/// the originals into its **own** backup directory by the time the launcher sees
+/// the game folder, so there is nothing left to copy. The launcher records what
+/// happened afterwards with [`ModManifest::record_after`]: `path` is the file the
+/// installer wrote (hashed as `created`), and `backup` is where the original it
+/// preserved sits on disk *right now* (moved into `.gl-backup/` and hashed as
+/// `backup`). A file the installer added with nothing to replace has
+/// `backup: None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedFile {
+    /// Destination relative to the game directory, with forward slashes.
+    pub path: String,
+    /// The original the installer preserved, at its current path on disk.
+    pub backup: Option<PathBuf>,
+}
+
+impl RecordedFile {
+    /// A recorded path and, optionally, where its preserved original now sits.
+    pub fn new(path: impl Into<String>, backup: Option<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            backup,
         }
     }
 }
@@ -272,6 +316,98 @@ impl ModManifest {
             pre_install_tree_hash: pre,
             post_install_tree_hash: post,
             created_dirs,
+            entries,
+        };
+        manifest.save(root)?;
+        Ok(manifest)
+    }
+
+    /// Record a mod whose **own installer** wrote the tree — the "record-after"
+    /// shape (`docs/mods-manifest.md`).
+    ///
+    /// The caller hashed the game directory *before* the installer ran
+    /// (`pre_install_tree_hash`) and lists, per path, the file the installer wrote
+    /// and where the original it preserved now lives ([`RecordedFile`]). This does
+    /// **not** write the mod's files — the installer already did. It moves each
+    /// original into `.gl-backup/`, hashes it, hashes the installed file, and
+    /// writes the manifest last, so `verify` and `restore` treat a record-after
+    /// install exactly like a file-based one. A path the installer did not
+    /// actually write is refused, because a ledger that names a file which is not
+    /// there could not be restored.
+    pub fn record_after(
+        root: &Path,
+        mod_name: &str,
+        pre_install_tree_hash: &str,
+        files: &[RecordedFile],
+    ) -> Result<Self, ModError> {
+        if let Some(existing) = Self::load(root)? {
+            return Err(ModError::AlreadyInstalled(existing.mod_name));
+        }
+        // Validate every path before moving anything, so a refused record cannot
+        // half-move an original out of the installer's own backup directory.
+        for file in files {
+            if !safe_relative(&file.path) {
+                return Err(ModError::UnsafePath(file.path.clone()));
+            }
+        }
+
+        // Deduplicate by destination, first mention winning, so a record that
+        // lists a path twice cannot try to move one original two times.
+        let mut seen = std::collections::BTreeSet::new();
+        let unique: Vec<&RecordedFile> = files
+            .iter()
+            .filter(|file| seen.insert(file.path.as_str()))
+            .collect();
+
+        let backup_root = root.join(BACKUP_DIR);
+        let mut entries = Vec::new();
+        for file in unique {
+            let dest = join_relative(root, &file.path);
+            if !dest.is_file() {
+                return Err(ModError::RecordedMissing {
+                    path: file.path.clone(),
+                });
+            }
+            let created = file_hash(&dest)?;
+            let backup = match &file.backup {
+                Some(source) => {
+                    if !source.is_file() {
+                        return Err(ModError::MissingOriginal {
+                            path: file.path.clone(),
+                            original: source.clone(),
+                        });
+                    }
+                    let bytes =
+                        fs::read(source).map_err(|error| io_error("read", source, error))?;
+                    let hash = blake3::hash(&bytes).to_hex().to_string();
+                    let target = join_relative(&backup_root, &file.path);
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|error| io_error("create directory", parent, error))?;
+                    }
+                    fs::rename(source, &target)
+                        .map_err(|error| io_error("move to backup", source, error))?;
+                    Some(hash)
+                }
+                None => None,
+            };
+            entries.push(ModEntry {
+                path: file.path.clone(),
+                created: Some(created),
+                backup,
+            });
+        }
+
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+
+        let post = tree_hash(root)?;
+        let manifest = Self {
+            version: MANIFEST_VERSION,
+            mod_name: mod_name.to_string(),
+            installed_at: OffsetDateTime::now_utc(),
+            pre_install_tree_hash: pre_install_tree_hash.to_string(),
+            post_install_tree_hash: post,
+            created_dirs: Vec::new(),
             entries,
         };
         manifest.save(root)?;
@@ -614,7 +750,10 @@ fn relative_forward(root: &Path, path: &Path) -> String {
 
 /// Whether `relative` is a safe mod path: one relative component chain with no
 /// `..`, no escape, and nothing inside [`BACKUP_DIR`].
-fn safe_relative(relative: &str) -> bool {
+///
+/// Public so a mod that records its own install (HelixSR, `platform::helixsr_install`)
+/// validates the paths its installer wrote against the same rule.
+pub fn safe_relative(relative: &str) -> bool {
     if relative.is_empty() || relative.starts_with('/') || relative.ends_with('/') {
         return false;
     }
@@ -1040,5 +1179,130 @@ mod tests {
             b"tampered"
         );
         assert!(ModManifest::is_installed(&root));
+    }
+
+    // -- the record-after shape (a mod whose own installer wrote the tree) ----
+
+    /// A game tree a mod's *own* installer has already written: it replaced
+    /// `dxgi.dll` (leaving the original in its own `installer-backup/` dir) and
+    /// added `OptiScaler.ini`. Returns the pre-install hash and the record.
+    fn installer_wrote(dir: &Path) -> (PathBuf, String, Vec<RecordedFile>) {
+        let root = dir.join("game");
+        fs::create_dir_all(&root).unwrap();
+        write(&root.join("game.exe"), b"the game");
+        write(&root.join("dxgi.dll"), b"the game's own dxgi");
+        let pre = tree_hash(&root).unwrap();
+
+        // The installer runs off its own bat: it moves the original into *its*
+        // backup directory, writes its replacement, and adds a new file.
+        write(
+            &root.join("installer-backup/dxgi.dll"),
+            b"the game's own dxgi",
+        );
+        write(&root.join("dxgi.dll"), b"the mod's dxgi");
+        write(
+            &root.join("OptiScaler.ini"),
+            b"[OptiScaler]\nEnabled=true\n",
+        );
+
+        let files = vec![
+            RecordedFile::new("dxgi.dll", Some(root.join("installer-backup/dxgi.dll"))),
+            RecordedFile::new("OptiScaler.ini", None),
+        ];
+        (root, pre, files)
+    }
+
+    #[test]
+    fn record_after_derives_a_manifest_and_restores_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, pre, files) = installer_wrote(dir.path());
+
+        let manifest = ModManifest::record_after(&root, "helixsr", &pre, &files).unwrap();
+
+        assert!(ModManifest::is_installed(&root));
+        assert_eq!(ModManifest::load(&root).unwrap().as_ref(), Some(&manifest));
+        assert_eq!(manifest.mod_name, "helixsr");
+        assert_eq!(manifest.pre_install_tree_hash, pre);
+        // The post-install hash is the tree as *our* ledger sees it: the
+        // installer's own backup directory has been emptied into `.gl-backup/`
+        // and so no longer contributes.
+        assert_eq!(manifest.post_install_tree_hash, tree_hash(&root).unwrap());
+
+        // The replaced file is created *and* backed up: its original now lives in
+        // our `.gl-backup/`, out of the installer's own directory.
+        let dll = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.path == "dxgi.dll")
+            .expect("dxgi.dll is recorded");
+        assert!(dll.created.is_some());
+        assert_eq!(
+            fs::read(root.join(BACKUP_DIR).join("dxgi.dll")).unwrap(),
+            b"the game's own dxgi"
+        );
+        assert!(!root.join("installer-backup/dxgi.dll").exists());
+        // The added file is created only.
+        let ini = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.path == "OptiScaler.ini")
+            .expect("OptiScaler.ini is recorded");
+        assert!(ini.created.is_some());
+        assert_eq!(ini.backup, None);
+
+        // The derived ledger restores the tree byte-for-byte.
+        assert!(manifest.verify(&root).ok(), "{:?}", manifest.verify(&root));
+        let report = ModManifest::restore(&root).unwrap();
+        assert!(report.tree_hash_ok, "{report:?}");
+        assert_eq!(report.tree_hash, pre);
+        assert_eq!(
+            fs::read(root.join("dxgi.dll")).unwrap(),
+            b"the game's own dxgi"
+        );
+        assert!(!root.join("OptiScaler.ini").exists());
+        assert_eq!(tree_hash(&root).unwrap(), pre);
+    }
+
+    #[test]
+    fn record_after_refuses_a_path_the_installer_did_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, pre, _files) = installer_wrote(dir.path());
+        let files = vec![RecordedFile::new("never-written.dll", None)];
+
+        let error = ModManifest::record_after(&root, "helixsr", &pre, &files).unwrap_err();
+        assert!(
+            matches!(&error, ModError::RecordedMissing { path } if path == "never-written.dll"),
+            "{error}"
+        );
+        assert!(!ModManifest::is_installed(&root), "nothing was recorded");
+    }
+
+    #[test]
+    fn record_after_refuses_an_unsafe_path_and_a_missing_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, pre, _files) = installer_wrote(dir.path());
+
+        let unsafe_files = vec![RecordedFile::new("../escape.dll", None)];
+        let error = ModManifest::record_after(&root, "helixsr", &pre, &unsafe_files).unwrap_err();
+        assert!(matches!(error, ModError::UnsafePath(path) if path == "../escape.dll"));
+
+        let gone = vec![RecordedFile::new(
+            "dxgi.dll",
+            Some(root.join("installer-backup/gone.dll")),
+        )];
+        let error = ModManifest::record_after(&root, "helixsr", &pre, &gone).unwrap_err();
+        assert!(matches!(error, ModError::MissingOriginal { .. }), "{error}");
+        // The tampered attempt left the original where the installer put it.
+        assert!(root.join("installer-backup/dxgi.dll").is_file());
+    }
+
+    #[test]
+    fn record_after_refuses_a_second_install_until_the_first_is_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, pre, files) = installer_wrote(dir.path());
+        ModManifest::record_after(&root, "helixsr", &pre, &files).unwrap();
+
+        let error = ModManifest::record_after(&root, "helixsr", &pre, &files).unwrap_err();
+        assert!(matches!(error, ModError::AlreadyInstalled(name) if name == "helixsr"));
     }
 }
