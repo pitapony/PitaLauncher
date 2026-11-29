@@ -35,6 +35,7 @@ use handoff::Handoff;
 use library::{Library, OWNED_METADATA_PER_RUN};
 use overlay::{Overlay, OverlayChoice, OverlayContext, OverlayGame};
 use play::{Play, PlayEvent};
+use splash::{SPLASH_DURATION, Splash};
 use steam_account::Account;
 use store_installs::{InstallEvent, Installs};
 
@@ -83,6 +84,8 @@ mod session;
 mod session_entry;
 mod settings;
 mod shell;
+mod splash;
+mod splash_view;
 mod steam_account;
 mod store_installs;
 mod store_sync;
@@ -327,6 +330,10 @@ fn App() -> Element {
         }
     });
     let library_state = use_signal(|| None::<Library>);
+    // The startup splash: a brief brand greeting over the library while it
+    // loads. Safe mode and a reduced-animation preference suppress it; the
+    // framework-free model decides (see `crate::splash`).
+    let splash = use_signal(|| Splash::new(start.safe_mode, start.display.reduce_animations));
     let db_state = use_signal(|| None::<pitagames_db::Db>);
     let mut board = use_signal(Downloads::default);
     let events = use_signal(|| None::<UnboundedSender<DownloadEvent>>);
@@ -535,6 +542,33 @@ fn App() -> Element {
             }
         });
     }
+
+    // The splash dismisses itself: the library landing (in the effect below) or
+    // the cap, whichever comes first. A suppressed run never draws it, so no
+    // timer is armed and the suppression is reported once for the smoke run.
+    {
+        use_future(move || {
+            let mut splash = splash;
+            async move {
+                if splash.read().suppressed() {
+                    eprintln!("[pitagames] splash suppressed (safe mode / reduced animations)");
+                    return;
+                }
+                tokio::time::sleep(SPLASH_DURATION).await;
+                splash.write().dismiss();
+            }
+        });
+    }
+
+    // The library landing is the splash's reason to exist, so it is dismissed
+    // the moment the first paint is ready rather than waiting out the cap. The
+    // `visible` guard stops the write from re-triggering this effect.
+    use_effect(move || {
+        let mut splash = splash;
+        if library_state.read().is_some() && splash.read().visible() {
+            splash.write().dismiss();
+        }
+    });
 
     // The overlay's wall clock. It only ticks while the menu is open, so a
     // closed overlay never re-renders the window for a minute change.
@@ -1619,6 +1653,14 @@ fn App() -> Element {
                         }
                     }
                 }
+            }
+
+            // The splash is the last child and a fixed full-window backdrop, so
+            // it covers the library while it loads and uncovers it the instant
+            // it is dismissed. The grid is already painted underneath, so the
+            // greeting never delays the cold start.
+            if splash.read().visible() {
+                splash_view::SplashView {}
             }
         }
     }
