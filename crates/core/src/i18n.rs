@@ -187,6 +187,19 @@ mod tests {
     }
 
     #[test]
+    fn the_display_name_is_pita_launcher() {
+        // The acceptance criterion: user-facing copy says "Pita Launcher" even
+        // though every identifier stays `pitagames` (ADR-0032).
+        assert_eq!(t("app.name"), "Pita Launcher");
+        for (key, value) in en().entries.iter() {
+            assert!(
+                !value.contains("PitaGames"),
+                "`{key}` still says the old display name: {value}"
+            );
+        }
+    }
+
+    #[test]
     fn every_language_catalog_has_the_same_keys_as_en() {
         // Adding a language must not be able to ship a half-translated catalog:
         // every shipped language names exactly the `en` key set.

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Version=1.5
-Name=PitaGames
+Name=Pita Launcher
 GenericName=Game launcher
 Comment=Launch and configure your Steam library
 Exec=pitagames

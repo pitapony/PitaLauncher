@@ -144,8 +144,9 @@ impl SessionEntry {
     /// The launcher's own session entry, generated from the display config.
     pub fn default_for(display: &DisplayConfig) -> Self {
         Self {
-            name: "PitaGames (console)".to_string(),
-            comment: "Boot straight into the PitaGames console shell under gamescope".to_string(),
+            name: "Pita Launcher (console)".to_string(),
+            comment: "Boot straight into the Pita Launcher console shell under gamescope"
+                .to_string(),
             exec: session_exec(display),
         }
     }
@@ -198,7 +199,7 @@ impl SystemdUnit {
     /// The launcher's own unit, running `exec` under systemd.
     pub fn default_for(exec: Vec<String>) -> Self {
         Self {
-            description: "PitaGames console session".to_string(),
+            description: "Pita Launcher console session".to_string(),
             exec,
         }
     }
@@ -478,7 +479,7 @@ mod tests {
             .unwrap();
         assert!(rendered.starts_with("[Desktop Entry]\nType=Application\n"));
         assert!(
-            rendered.contains("Name=PitaGames (console)\n"),
+            rendered.contains("Name=Pita Launcher (console)\n"),
             "{rendered}"
         );
         assert!(rendered.contains("Exec=gamescope "), "{rendered}");

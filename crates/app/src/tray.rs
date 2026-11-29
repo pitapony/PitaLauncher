@@ -35,12 +35,12 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// The id of "Show PitaGames".
+    /// The id of "Show Pita Launcher".
     pub fn show_id(&self) -> &MenuId {
         &self.show
     }
 
-    /// The id of "Quit PitaGames".
+    /// The id of "Quit Pita Launcher".
     pub fn quit_id(&self) -> &MenuId {
         &self.quit
     }

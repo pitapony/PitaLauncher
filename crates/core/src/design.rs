@@ -214,7 +214,9 @@ pub const TEXT_SECONDARY: Rgb = Rgb::new(0xc8, 0xc8, 0xd4);
 /// nearest value that passes 4.5:1 on the card.
 pub const TEXT_MUTED: Rgb = Rgb::new(0x9a, 0x9a, 0xac);
 pub const TEXT_DISABLED: Rgb = Rgb::new(0x5a, 0x5a, 0x68);
-pub const ACCENT: Rgb = Rgb::new(0x7a, 0x9a, 0xd6);
+/// The logo's accent pink (`#f78f9f`), sampled from the mascot art. It replaces
+/// the old steel blue and still clears 4.5:1 on the card (see the contrast test).
+pub const ACCENT: Rgb = Rgb::new(0xf7, 0x8f, 0x9f);
 pub const WARNING: Rgb = Rgb::new(0xd8, 0xb0, 0x70);
 pub const DANGER: Rgb = Rgb::new(0xe8, 0xa0, 0xa0);
 pub const SUCCESS: Rgb = Rgb::new(0xb8, 0xdc, 0xc4);
@@ -252,6 +254,13 @@ mod tests {
                 Rgb::new(0x1e, 0x2a, 0x24),
             ),
         ]
+    }
+
+    #[test]
+    fn the_accent_is_the_logo_pink() {
+        // The mascot's accent pink, sampled from the art. Kept as a literal so
+        // changing the brand colour without re-checking AA is a red test.
+        assert_eq!(ACCENT.hex(), "#f78f9f");
     }
 
     #[test]

@@ -17,7 +17,7 @@ know it":
    (`docs/m1-single-instance.md`) correctly refuses to start a second copy, but
    until now it printed a line and exited — nothing the user clicked on.
 3. **No way back from a game.** The launcher is usually behind Steam or a game;
-   a tray icon with "Show PitaGames" / "Quit PitaGames" is the shortest path
+   a tray icon with "Show Pita Launcher" / "Quit Pita Launcher" is the shortest path
    back without a taskbar hunt.
 
 ## The `.desktop` entry (`core::desktop`)
@@ -28,7 +28,7 @@ know it":
 [Desktop Entry]
 Type=Application
 Version=1.5
-Name=PitaGames
+Name=Pita Launcher
 GenericName=Game launcher
 Comment=Launch and configure your Steam library
 Exec=pitagames
@@ -159,12 +159,12 @@ Dioxus forwards tray and menu events into its event loop, but its
 die because a status-notifier host is missing, so the icon is built here with
 `TrayIconBuilder` instead:
 
-- menu: **Show PitaGames** and **Quit PitaGames** (with a separator),
+- menu: **Show Pita Launcher** and **Quit Pita Launcher** (with a separator),
 - left click: Dioxus's built-in handler makes the window visible and focuses it
   (`tray_icon_show_window_on_click`, on by default) — the menu is on the right
   click,
-- tooltip: `PitaGames`,
-- icon: the painted mark (see below).
+- tooltip: `Pita Launcher`,
+- icon: the mascot mark (see below).
 
 `tray::build_optional` returns `Option<Tray>` and prints
 `[pitagames] no tray icon: …` when the platform refuses. The menu handler is
@@ -188,21 +188,22 @@ the launcher resident.
 
 ### Icon (`app::icon`)
 
-The icon is painted in code: a rounded tile (`#2e3a56` → `#1a1f2e` gradient) with
-a play triangle (`#8fb0e8`), at any size (`DEFAULT_SIZE = 64`). There is no SVG
-rasteriser in the dependency set and no PNG asset to ship, so the same geometry
-drives both the window icon (`tao::window::Icon`) and the tray icon
-(`trayicon::Icon`). `packaging/pitagames.svg` is the hand-written 256 px twin;
-its geometry (`8/52/100,74 → 100,182 → 186,128`) and the three colours are the
-same constants. Tests assert the buffer shape, transparent corners, the gradient
-direction, the accent-coloured triangle and that a 32 px icon is still the same
-mark.
+The brand mark is the designer's raster mascot
+(`assets/branding/pita-launcher-mascot-256.png`); no vector exists. `app::icon`
+embeds that PNG (`include_bytes!`), decodes it once with the `image` crate and
+resizes it to any size (`DEFAULT_SIZE = 64`), so one source drives both the
+window icon (`tao::window::Icon`) and the tray icon (`trayicon::Icon`). Tests
+pin the embedded PNG's size, the RGBA buffer shape, that the source size is
+returned unresampled, and that the mark keeps transparent corners and a drawn
+centre.
 
 `Icon=pitagames` in the entry is a **theme** name: `packaging/PKGBUILD` installs
-the SVG into `hicolor/scalable/apps` (see `docs/m1-packaging.md`), so an
-installed launcher shows the painted mark in menus and docks too. An uninstalled
-checkout has no theme icon yet and falls back to the desktop's missing-icon
-placeholder, while its window and tray already use the painted RGBA version.
+`packaging/pitagames.svg` into `hicolor/scalable/apps` (see
+`docs/m1-packaging.md`), so an installed launcher shows the mascot in menus and
+docks too. That SVG embeds the same PNG as a data URL (`packaging/embed-icon.sh`
+regenerates it). An uninstalled checkout has no theme icon yet and falls back to
+the desktop's missing-icon placeholder, while its window and tray already use
+the embedded RGBA version.
 
 ## Guarantees and limits
 
@@ -236,7 +237,7 @@ placeholder, while its window and tray already use the painted RGBA version.
   (66 before this slice; the new ones cover the `icon` buffer geometry and the
   `activation` channel round trip).
 - **Xvfb smoke run** in the container (`Xvfb :99` + `dbus-run-session`, an empty
-  `PITAGAMES_STEAM_ROOT`): the window came up titled `PitaGames`, the startup
+  `PITAGAMES_STEAM_ROOT`): the window came up titled `Pita Launcher`, the startup
   wrote `$XDG_DATA_HOME/applications/pitagames.desktop` with
   `Exec=/target/debug/pitagames` and it matched the renderer
   (`desktop-entry --json` reports `"current": true` for that `--exec`), a second
