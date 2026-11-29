@@ -750,7 +750,10 @@ fn relative_forward(root: &Path, path: &Path) -> String {
 
 /// Whether `relative` is a safe mod path: one relative component chain with no
 /// `..`, no escape, and nothing inside [`BACKUP_DIR`].
-fn safe_relative(relative: &str) -> bool {
+///
+/// Public so a mod that records its own install (HelixSR, `platform::helixsr_install`)
+/// validates the paths its installer wrote against the same rule.
+pub fn safe_relative(relative: &str) -> bool {
     if relative.is_empty() || relative.starts_with('/') || relative.ends_with('/') {
         return false;
     }

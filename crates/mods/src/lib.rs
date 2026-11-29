@@ -47,7 +47,7 @@ pub use ini::{
 };
 pub use manifest::{
     BACKUP_DIR, MANIFEST_NAME, MANIFEST_VERSION, ModEntry, ModError, ModIssue, ModManifest,
-    ModSource, RecordedFile, RestoreReport, VerifyReport, file_hash, tree_hash,
+    ModSource, RecordedFile, RestoreReport, VerifyReport, file_hash, safe_relative, tree_hash,
 };
 pub use release::{
     ArchiveKind, FetchError, Fetched, FetchedRelease, Fetcher, LinkPolicy, MapFetcher,

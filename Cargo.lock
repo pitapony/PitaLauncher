@@ -4479,6 +4479,7 @@ dependencies = [
  "libc",
  "pitagames-core",
  "pitagames-mods",
+ "pitagames-stores",
  "serde",
  "serde_json",
  "tar",
