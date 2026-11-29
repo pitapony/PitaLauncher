@@ -17,13 +17,13 @@
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
 
-  <name>PitaGames</name>
+  <name>Pita Launcher</name>
   <summary>Launch and configure your Steam library</summary>
 
   <description>
     <p>
-      PitaGames is a game launcher for Steam on CachyOS and Arch Linux. It reads
-      the installed Steam library directly, shows cover art, playtime and
+      Pita Launcher is a game launcher for Steam on CachyOS and Arch Linux. It
+      reads the installed Steam library directly, shows cover art, playtime and
       install state, and starts games through its own shim instead of a shell
       command line.
     </p>
@@ -31,8 +31,8 @@
       Per-game runtime profiles pick a Proton build, a wrapper chain (gamemode,
       MangoHud, gamescope) and diagnostics, then route the game through
       pitagames-shim from Steam's launch options. The launcher also carries the
-      PitaGames compatibility database, anti-cheat detection with an injection
-      gate, and a logs viewer.
+      Pita Launcher compatibility database, anti-cheat detection with an
+      injection gate, and a logs viewer.
     </p>
     <p>
       Validated by the project on the Radeon RX 9070 (RDNA 4) and RX 5700 XT

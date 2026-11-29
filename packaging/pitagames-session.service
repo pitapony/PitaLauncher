@@ -1,5 +1,5 @@
 [Unit]
-Description=PitaGames console session
+Description=Pita Launcher console session
 After=graphical-session.target
 PartOf=graphical-session.target
 
