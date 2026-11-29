@@ -265,7 +265,7 @@ launched game, including this console path — is [`docs/beta-testing.md`](beta-
 
 The checklist has two halves. The first is **in-app console mode**
 (`pitagames --console`, or `F11`/`Guide`): the couch shell on an ordinary
-desktop session. The second is the **console session** — `PitaGames (console)`
+desktop session. The second is the **console session** — `Pita Launcher (console)`
 picked at the login screen, `gamescope` owning the output (`docs/v1.1-session.md`).
 The session is the TV path proper; run both, then the **EAC entry** block if a
 protected game is installed.
@@ -320,7 +320,7 @@ protected game is installed.
 
 **The console session (the login-screen path, `docs/v1.1-session.md`)**
 
-- [ ] Pick **PitaGames (console)** in the display manager's session list. One
+- [ ] Pick **Pita Launcher (console)** in the display manager's session list. One
       `gamescope` takes the output fullscreen and starts the launcher's systemd
       unit (`pitagames --console --session`); a launched game renders in that one
       compositor — **no nested gamescope**.

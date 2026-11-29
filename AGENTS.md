@@ -35,6 +35,9 @@ ID before acting:
 - Binaries `pitagames`, `pitagames-cli`, `pitagames-shim`; XDG dir `pitagames`. Never
   introduce `gamel` or `game-launcher-*` identifiers. The working directory is `pitagames`
   (renamed from `game-launcher` on 2026-11-07).
+- The **display name** a user reads is **Pita Launcher** (the mascot); every
+  **identifier** stays `pitagames` — the XDG dir, the binaries, `pitagames-git`,
+  `pitagames.desktop`, AppStream id `io.github.pitapony.PitaGames` (ADR-0032).
 
 ## Environment
 
@@ -94,7 +97,7 @@ in `Cargo.toml` at 1.89 or higher.
 | `pitagames-art` | Art download → cover-crop → 2× WebP cache → token-guarded loopback server | `docs/m1-art.md` |
 | `pitagames-shim` | The Steam launch-options shim: reads `profiles/steam-<appid>.json`, flattens wrappers, `--explain` | `docs/m1-profile.md` |
 | `pitagames-cli` | The headless diagnostic/ops CLI (`pitagames-cli …`) | see below |
-| `pitagames-app` | The Dioxus GUI — **the only crate allowed to touch Dioxus/RSX** | `docs/console-mode.md`, `m2.5-home.md`, `m2.5-overlay.md`, `m2.5-safe-mode.md`, `m3-graphics.md`, `m3-settings.md`, `m2.5-console-library.md` |
+| `pitagames-app` | The Dioxus GUI — **the only crate allowed to touch Dioxus/RSX** | `docs/console-mode.md`, `m2.5-home.md`, `m2.5-overlay.md`, `m2.5-safe-mode.md`, `m3-graphics.md`, `m3-settings.md`, `m2.5-console-library.md`, `v1-splash.md` |
 
 `pitagames-cli` subcommands: `scan`, `install`, `metadata`, `proton`, `gpu`, `capability`,
 `nr`, `support {verify,bundle}`, `compat`, `anticheat`, `eac`, `profile`, `logs`, `import`,
