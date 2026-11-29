@@ -15,6 +15,7 @@ pitagames-core.workspace = true
 pitagames-db.workspace = true
 pitagames-metadata.workspace = true
 pitagames-mods.workspace = true
+pitagames-net.workspace = true
 pitagames-platform.workspace = true
 pitagames-repair.workspace = true
 pitagames-secrets.workspace = true
