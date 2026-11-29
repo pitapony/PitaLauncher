@@ -15,7 +15,8 @@
 #
 # Usage:
 #   scripts/perf-smoke.sh [--require <metrics>] [--games <n>] [--display <:N>]
-#                         [--target <dir>] [--json] [--keep]
+#                         [--target <dir>] [--memory-ceiling <bytes>]
+#                         [--json] [--keep]
 #
 #   --require   Metrics to enforce (default: memory). The container can only
 #               trust memory — a software renderer cannot show 60 fps and its
@@ -25,6 +26,12 @@
 #   --display   Use an existing X display instead of starting Xvfb (hardware).
 #   --target    Cargo target dir holding the built binaries
 #               (default: $CARGO_TARGET_DIR, else `target`).
+#   --memory-ceiling
+#               Resident-memory ceiling passed to `perf check` (plain bytes or
+#               a MiB/GiB suffix). Default: the CLI's 300 MiB hardware budget.
+#               CI passes `1GiB` because WebKit's process floor in the container
+#               cannot meet 300 MiB; the report then prints both numbers. See
+#               docs/m4-perf-budgets.md.
 #   --json      Print the CLI report as JSON.
 #   --keep      Keep the work directory (fixtures, logs) for inspection.
 #
@@ -40,6 +47,7 @@ GAMES=500
 REQUIRE="memory"
 DISPLAY_ARG=""
 TARGET="${CARGO_TARGET_DIR:-target}"
+MEMORY_CEILING=""
 JSON=0
 KEEP=0
 
@@ -53,9 +61,11 @@ while [ $# -gt 0 ]; do
         --display=*) DISPLAY_ARG="${1#--display=}"; shift ;;
         --target) TARGET="${2:?--target needs a dir}"; shift 2 ;;
         --target=*) TARGET="${1#--target=}"; shift ;;
+        --memory-ceiling) MEMORY_CEILING="${2:?--memory-ceiling needs a byte count}"; shift 2 ;;
+        --memory-ceiling=*) MEMORY_CEILING="${1#--memory-ceiling=}"; shift ;;
         --json) JSON=1; shift ;;
         --keep) KEEP=1; shift ;;
-        -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "perf-smoke: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -168,9 +178,28 @@ sample_memory "$APP_ROOT" "$WORK/rss_kb" &
 SAMPLER_PID=$!
 
 # --- drive a scroll burst -----------------------------------------------------
+# Find the window by the launcher's PID, not its title: the title is
+# `t("app.name")` and can change (another branch renames it to "Pita Launcher")
+# without this harness noticing. The launcher runs as a supervisor plus a GUI
+# child, so try every pid whose command line matches the binary. The fallback
+# drops `--onlyvisible` for a window that is not yet mapped.
+find_window() {
+    local pid found
+    while read -r pid; do
+        [ -n "$pid" ] || continue
+        found="$(xdotool search --onlyvisible --pid "$pid" 2>/dev/null | head -1 || true)"
+        [ -n "$found" ] || found="$(xdotool search --pid "$pid" 2>/dev/null | head -1 || true)"
+        if [ -n "$found" ]; then
+            printf '%s' "$found"
+            return 0
+        fi
+    done < <(pgrep -f "$BIN" || true)
+    return 1
+}
+
 WINDOW=""
 for _ in $(seq 1 100); do
-    WINDOW="$(xdotool search --onlyvisible --name '^PitaGames$' 2>/dev/null | head -1 || true)"
+    WINDOW="$(find_window || true)"
     [ -n "$WINDOW" ] && break
     sleep 0.1
 done
@@ -197,6 +226,7 @@ fi
 
 # --- judge --------------------------------------------------------------------
 ARGS=(perf check --file "$PITAGAMES_PERF_FILE" --memory "$MEM_BYTES" --require "$REQUIRE")
+[ -n "$MEMORY_CEILING" ] && ARGS+=(--memory-ceiling "$MEMORY_CEILING")
 [ "$JSON" -eq 1 ] && ARGS+=(--json)
 set +e
 "$CLI" "${ARGS[@]}"
