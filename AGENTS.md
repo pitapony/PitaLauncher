@@ -53,8 +53,8 @@ ID before acting:
 
 ```
 cargo test -p pitagames-core -p pitagames-db -p pitagames-art -p pitagames-metadata \
-  -p pitagames-platform -p pitagames-stores -p pitagames-mods -p pitagames-repair \
-  -p pitagames-secrets -p pitagames-input -p pitagames-shim -p pitagames-cli
+  -p pitagames-platform -p pitagames-stores -p pitagames-mods -p pitagames-net \
+  -p pitagames-repair -p pitagames-secrets -p pitagames-input -p pitagames-shim -p pitagames-cli
 ```
 
 plus `cargo clippy --all-targets` and `cargo fmt --all` over the same list. **Do not build
@@ -87,6 +87,7 @@ in `Cargo.toml` at 1.89 or higher.
 | `pitagames-metadata` | Steam `appdetails` fetch + `IPlayerService/GetOwnedGames`, rate limiting, cache policy | `docs/m1-metadata.md`, `m1-owned-games.md` |
 | `pitagames-platform` | Host detection + compilation: Proton, GPU, compat DB, capability matrix, `envc`, prefixes/disk, launch hand-off, NR, EAC, power, logs, verify/support | `docs/m1-proton.md`, `m3-gpu.md`, `m3-capability.md`, `m3-tiera.md`, `m1-compat-db.md`, `dlssnr.md`, `m3.5-nr-*.md`, `eac-v2.md`, `m1-anticheat.md`, `m2-launch.md`, `m2-prefixes.md`, `v1.1-power.md`, `m1-diagnostics.md` |
 | `pitagames-mods` | Mod primitives: manifest + backup/restore, release fetch + SHA-256 verify, INI patch, launch-option capture, Tier B deploy, conflict scan | `docs/mods-manifest.md`, `mods-primitives.md`, `m3-tierb.md`, `m3-injection-slot.md` |
+| `pitagames-net` | The production network client behind `mods::release::Fetcher`: a blocking rustls HTTP fetch (User-Agent, redirects, timeout, response-size cap) mapping every failure to a `FetchError` | `docs/v1-fetcher.md` |
 | `pitagames-repair` | Repair installation and the local settings export | `docs/m4-repair.md` |
 | `pitagames-secrets` | The Steam Web API key chain (env → keyring → `0600` file) | `docs/m1-owned-games.md` |
 | `pitagames-input` | Controller + keyboard input: `Input`, bindings/`InputMap`, focus graph, ragged layout, on-screen keyboard, remap session, pad-permission probe, glyph hints | `docs/m2.5-input.md`, `m2.5-focus.md`, `m2.5-remap.md`, `m2.5-osk.md`, `m2.5-pad-permission.md`, `m2.5-hints.md` |
