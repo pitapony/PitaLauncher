@@ -1764,7 +1764,7 @@ fn LibraryGrid(props: LibraryGridProps) -> Element {
         .map(|index| &state.games[index])
         .collect();
     let console = shell().is_console();
-    let geometry = grid::GridGeometry::for_shell(shell(), viewport_width());
+    let geometry = library_geometry(shell(), viewport_width());
     let window = grid::window(
         matches.len(),
         geometry,
@@ -2142,6 +2142,16 @@ fn commit_search(
     osk_open.set(false);
 }
 
+/// The library grid's geometry for a shell at the display's scale.
+///
+/// The render, the focus graph and the scroll arithmetic all build from this one
+/// call, so a 4K display's tile count is the same in all three — a mismatch
+/// would let the ring walk to a column the grid does not draw. The scale comes
+/// from [`crate::shell::display_scale`], recorded when the window was placed.
+fn library_geometry(shell: Shell, viewport_width: f64) -> grid::GridGeometry {
+    grid::GridGeometry::for_shell_scaled(shell, viewport_width, crate::shell::display_scale())
+}
+
 /// Apply one action to the library's focus graph.
 ///
 /// Both the keyboard pump and the gamepad pump call this, so `Confirm` opens the
@@ -2196,7 +2206,7 @@ fn perform_action(
         let indices = session.read().filter().apply(state);
         (chip_row, indices)
     };
-    let columns = grid::GridGeometry::for_shell(shell(), viewport_width()).columns;
+    let columns = library_geometry(shell(), viewport_width()).columns;
     let graph = chip_row.graph(indices.len(), columns);
     if graph.is_empty() {
         return;
@@ -2210,7 +2220,7 @@ fn perform_action(
         let Some(tile) = chip_row.tile_index(id) else {
             return;
         };
-        let geometry = grid::GridGeometry::for_shell(shell(), viewport_width());
+        let geometry = library_geometry(shell(), viewport_width());
         let target = grid::scroll_into_view(
             scroll_top(),
             viewport_height(),

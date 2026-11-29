@@ -71,10 +71,29 @@ impl GridGeometry {
     /// shows fewer, larger tiles than the desktop grid. Both shells share this
     /// one model, so the scroll arithmetic cannot drift between them.
     pub fn for_shell(shell: Shell, viewport_width: f64) -> Self {
+        Self::for_shell_scaled(shell, viewport_width, 1.0)
+    }
+
+    /// Fit as many tiles as possible on a display with this scale.
+    ///
+    /// `display_scale` comes from `pitagames_core::ui::display_scale`: `1.0` for
+    /// a 1080p panel (identical to [`for_shell`](Self::for_shell)) and `2.0` for
+    /// a 4K panel the compositor is not already scaling. The per-shell tile
+    /// floor is multiplied by it, so a 4K display fits the same few large
+    /// 10-foot tiles a 1080p one does rather than twice as many small ones —
+    /// the pass the 4K/HiDPI closeout asks for. The number of rows a tile
+    /// occupies changes with it, which is why the focus graph and the scroll
+    /// arithmetic must be built from the same geometry the render uses.
+    pub fn for_shell_scaled(shell: Shell, viewport_width: f64, display_scale: f64) -> Self {
         if shell.is_console() {
-            Self::with_floor(viewport_width, TILE_MIN_WIDTH_CONSOLE, TILE_CHROME_CONSOLE)
+            Self::with_floor_scaled(
+                viewport_width,
+                TILE_MIN_WIDTH_CONSOLE,
+                TILE_CHROME_CONSOLE,
+                display_scale,
+            )
         } else {
-            Self::for_width(viewport_width)
+            Self::with_floor_scaled(viewport_width, TILE_MIN_WIDTH, TILE_CHROME, display_scale)
         }
     }
 
@@ -84,8 +103,24 @@ impl GridGeometry {
     /// A zero or unknown width falls back to a single column so the first paint
     /// (before the resize observer reports) still shows something.
     pub fn with_floor(viewport_width: f64, min_tile_width: f64, chrome: f64) -> Self {
+        Self::with_floor_scaled(viewport_width, min_tile_width, chrome, 1.0)
+    }
+
+    /// [`with_floor`](Self::with_floor) at a display scale; the construction
+    /// [`for_shell_scaled`](Self::for_shell_scaled) shares.
+    fn with_floor_scaled(
+        viewport_width: f64,
+        min_tile_width: f64,
+        chrome: f64,
+        display_scale: f64,
+    ) -> Self {
         let available = (viewport_width - 2.0 * H_PADDING).max(min_tile_width);
-        let columns = pitagames_input::fit_columns(available, min_tile_width, COLUMN_GAP);
+        let columns = pitagames_input::fit_columns_scaled(
+            available,
+            min_tile_width,
+            COLUMN_GAP,
+            display_scale,
+        );
         let tile_width = (available - (columns as f64 - 1.0) * COLUMN_GAP) / columns as f64;
         let row_height = tile_width * ART_RATIO + chrome + ROW_GAP;
         Self {
@@ -317,6 +352,35 @@ mod tests {
         assert_eq!(GridGeometry::for_shell(Shell::Desktop, 1920.0).columns, 7);
         assert_eq!(GridGeometry::for_shell(Shell::Console, 3840.0).columns, 11);
         assert_eq!(GridGeometry::for_shell(Shell::Desktop, 3840.0).columns, 16);
+    }
+
+    #[test]
+    fn a_4k_display_scales_the_grid_back_to_the_1080p_tile_count() {
+        // Scale 1 is the design: identical to `for_shell`.
+        assert_eq!(
+            GridGeometry::for_shell_scaled(Shell::Console, 3840.0, 1.0),
+            GridGeometry::for_shell(Shell::Console, 3840.0)
+        );
+        // Scale 2 is a 4K panel: the console floor doubles, so it shows the same
+        // five large 10-foot tiles a 1080p couch sees, not eleven small ones.
+        let console_1080 = GridGeometry::for_shell(Shell::Console, 1920.0);
+        let console_4k = GridGeometry::for_shell_scaled(Shell::Console, 3840.0, 2.0);
+        assert_eq!(console_4k.columns, console_1080.columns);
+        assert_eq!(console_4k.columns, 5);
+        // The tile is far wider too, so it fills roughly the same fraction of
+        // the panel rather than the same CSS pixels.
+        assert!(console_4k.tile_width > 1.9 * console_1080.tile_width);
+
+        // A nonsense scale falls back to the design.
+        assert_eq!(
+            GridGeometry::for_shell_scaled(Shell::Console, 3840.0, f64::NAN),
+            GridGeometry::for_shell(Shell::Console, 3840.0)
+        );
+        // The desktop grid scales too, so a 4K window keeps its column count.
+        assert!(
+            GridGeometry::for_shell_scaled(Shell::Desktop, 3840.0, 2.0).columns
+                < GridGeometry::for_shell(Shell::Desktop, 3840.0).columns
+        );
     }
 
     #[test]
