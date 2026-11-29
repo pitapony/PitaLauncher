@@ -17,8 +17,9 @@ pub const USER_AGENT: &str = concat!("PitaGames/", env!("CARGO_PKG_VERSION"));
 
 /// The default response-size cap: 2 GiB.
 ///
-/// Sized above the largest asset the launcher pins (a multi-hundred-MB Proton
-/// build) and far below what would exhaust a machine's memory.
+/// Sized comfortably above the largest asset the launcher pins (a
+/// multi-hundred-MB Proton build) and low enough to bound a whole-body read; a
+/// caller may lower it with [`HttpFetcherBuilder::max_bytes`].
 pub const DEFAULT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The default overall timeout: 30 minutes.
