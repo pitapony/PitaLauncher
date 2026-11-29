@@ -64,7 +64,9 @@ pub use hint::{
     GAME_PAGE_HINTS, GRAPHICS_HINTS, HINT_ACTIONS, Hint, SETTINGS_HINTS, ScreenHint, action_label,
     binding_label, hints, hints_for,
 };
-pub use layout::{COLUMN_GAP, H_PADDING, TILE_MIN_WIDTH, TILE_MIN_WIDTH_CONSOLE, fit_columns};
+pub use layout::{
+    COLUMN_GAP, H_PADDING, TILE_MIN_WIDTH, TILE_MIN_WIDTH_CONSOLE, fit_columns, fit_columns_scaled,
+};
 pub use map::{
     DEFAULT_DEADZONE, DEFAULT_REPEAT_DELAY_MS, DEFAULT_REPEAT_INTERVAL_MS, InputMap, InputMaps,
     InputMapsError, KEYBOARD_DEVICE,
