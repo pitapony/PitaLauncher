@@ -15,6 +15,7 @@
 
 use pitagames_input::{
     Band, COLUMN_GAP, FocusGraph, H_PADDING, TILE_MIN_WIDTH, TILE_MIN_WIDTH_CONSOLE, fit_columns,
+    fit_columns_scaled,
 };
 
 /// The two resolutions the 10-foot pass validates against, in CSS pixels.
@@ -67,6 +68,46 @@ fn the_console_library_layout_at_4k() {
     insta::assert_snapshot!(
         "console-library-4k",
         render(&console_library(3_840.0, 5, 12))
+    );
+}
+
+#[test]
+fn a_4k_tv_console_library_fits_the_same_tiles_as_1080p() {
+    // The 4K snapshot above is the scale-1 case: a genuinely 3840-pixel-wide
+    // logical viewport, which on a real 4K TV is a small 10-foot tile. A 4K TV
+    // has a display scale of 2 (`pitagames_core::ui::display_scale(3840, 1.0)`),
+    // so the console floor doubles and the couch sees the same five large tiles
+    // a 1080p panel shows — the tile-count half of the 4K/HiDPI pass.
+    let console_1080 = fit_columns(
+        1_920.0 - 2.0 * H_PADDING,
+        TILE_MIN_WIDTH_CONSOLE,
+        COLUMN_GAP,
+    );
+    let console_4k_scaled = fit_columns_scaled(
+        3_840.0 - 2.0 * H_PADDING,
+        TILE_MIN_WIDTH_CONSOLE,
+        COLUMN_GAP,
+        2.0,
+    );
+    assert_eq!(console_1080, 5);
+    assert_eq!(console_4k_scaled, console_1080);
+    // A 4K HiDPI panel (compositor scale 2) is a 1920 logical width, so its
+    // display scale is 1 and the fit is the plain 1080p one.
+    assert_eq!(
+        fit_columns_scaled(
+            1_920.0 - 2.0 * H_PADDING,
+            TILE_MIN_WIDTH_CONSOLE,
+            COLUMN_GAP,
+            1.0
+        ),
+        console_1080,
+    );
+    insta::assert_snapshot!(
+        "console-library-4k-scaled",
+        render(&FocusGraph::ragged(&[
+            Band::new(5, 5),
+            Band::new(12, console_4k_scaled),
+        ]))
     );
 }
 

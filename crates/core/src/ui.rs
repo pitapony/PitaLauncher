@@ -29,6 +29,12 @@ pub const MAX_UI_SCALE: f32 = 3.0;
 pub const MAX_SAFE_AREA_PCT: f32 = 12.0;
 /// The longest cursor-hide delay accepted, in milliseconds.
 pub const MAX_HIDE_CURSOR_MS: u64 = 60_000;
+/// The logical width the shells' sizes and tile floors are designed against
+/// (1080p). [`display_scale`] measures every display against it.
+pub const REFERENCE_WIDTH: f64 = 1920.0;
+/// The largest display scale a window or a tile floor grows to. A panel beyond
+/// this would overrun a 1080p-sized working area, so the scale is clamped.
+pub const MAX_DISPLAY_SCALE: f64 = 4.0;
 
 /// The default desktop window size.
 pub const DESKTOP_WIDTH: f64 = 1_280.0;
@@ -269,13 +275,40 @@ impl DisplayConfig {
     }
 }
 
+/// The display's scale relative to the 1080p design reference.
+///
+/// A display is "2×" when it is twice as wide as the reference: a 4K panel with
+/// the compositor at scale 1 is `2.0`, and the same 4K panel with the compositor
+/// already scaling by 2 (a 1920-pixel logical width) is `1.0`. The shells measure
+/// their window size and their tile floors against this factor, so a coarse,
+/// 10-foot layout keeps the same *fraction* of the screen on every panel: a 4K TV
+/// shows the same few large tiles as a 1080p one instead of twice as many small
+/// ones. Values below the reference clamp up to `1.0` (a small panel never shrinks
+/// the design) and absurdly large ones clamp to [`MAX_DISPLAY_SCALE`]; a nonsense
+/// scale factor is treated as `1`.
+pub fn display_scale(physical_width: u32, scale_factor: f64) -> f64 {
+    let logical_width = physical_width as f64 / sane_scale_factor(scale_factor);
+    (logical_width / REFERENCE_WIDTH).clamp(1.0, MAX_DISPLAY_SCALE)
+}
+
+/// A compositor scale factor, with a nonsense value treated as 1.
+fn sane_scale_factor(scale_factor: f64) -> f64 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    }
+}
+
 /// A monitor the window may open on, in the shape the placement logic needs.
 ///
 /// The geometry is in physical pixels, which is what the window layer reports;
-/// the startup placement compares a logical window size against it, so a HiDPI
-/// scale factor other than 1 is not accounted for. That is part of the deferred
-/// 4K/HiDPI pass (see `docs/m2.5-shells.md`), not a bug.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// [`scale_factor`](Self::scale_factor) is the compositor's ratio of physical to
+/// logical pixels, so [`center`](Self::center) grows a logical window size to
+/// physical before centring it and [`display_scale`](Self::display_scale)
+/// measures the panel against the 1080p reference. The two together are what
+/// makes placement, window sizing and the tile-count pass correct on HiDPI.
+#[derive(Debug, Clone, PartialEq)]
 pub struct MonitorInfo {
     /// The connector name, e.g. `HDMI-A-1`; `None` when the platform has none.
     pub name: Option<String>,
@@ -285,10 +318,16 @@ pub struct MonitorInfo {
     /// The monitor's size in physical pixels.
     pub width: u32,
     pub height: u32,
+    /// The compositor's scale factor (physical pixels per logical pixel) as the
+    /// window layer reports it. `1.0` for an unscaled display.
+    pub scale_factor: f64,
 }
 
 impl MonitorInfo {
     /// Build a monitor from the values the window layer reports.
+    ///
+    /// The scale factor defaults to `1.0`; a caller that knows the compositor's
+    /// factor chains [`with_scale_factor`](Self::with_scale_factor).
     pub fn new(name: Option<String>, x: i32, y: i32, width: u32, height: u32) -> Self {
         Self {
             name,
@@ -296,14 +335,43 @@ impl MonitorInfo {
             y,
             width,
             height,
+            scale_factor: 1.0,
         }
+    }
+
+    /// The same monitor with the compositor's scale factor.
+    pub fn with_scale_factor(mut self, scale_factor: f64) -> Self {
+        self.scale_factor = scale_factor;
+        self
+    }
+
+    /// This display measured against the 1080p reference; see [`display_scale`].
+    pub fn display_scale(&self) -> f64 {
+        display_scale(self.width, self.scale_factor)
+    }
+
+    /// A logical window size in this monitor's physical pixels.
+    ///
+    /// A `1280 × 800` window on a panel at scale factor 2 is `2560 × 1600`
+    /// physical, which is the size the placement has to fit. A nonsense scale
+    /// factor is treated as 1.
+    fn physical_size(&self, width: u32, height: u32) -> (u32, u32) {
+        let scale = sane_scale_factor(self.scale_factor);
+        (
+            (width as f64 * scale).round() as u32,
+            (height as f64 * scale).round() as u32,
+        )
     }
 
     /// The top-left a `width × height` window needs to sit centred here.
     ///
-    /// A window larger than the monitor is pinned to the monitor's origin
-    /// rather than pushed off its top-left edge.
+    /// `width`/`height` are the window's *logical* size; they are grown to this
+    /// monitor's physical pixels first, so a HiDPI panel centres a HiDPI-sized
+    /// window rather than one measured as if the scale factor were 1. A window
+    /// larger than the monitor is pinned to the monitor's origin rather than
+    /// pushed off its top-left edge.
     pub fn center(&self, width: u32, height: u32) -> (i32, i32) {
+        let (width, height) = self.physical_size(width, height);
         let dx = (self.width.saturating_sub(width) / 2) as i32;
         let dy = (self.height.saturating_sub(height) / 2) as i32;
         (self.x + dx, self.y + dy)
@@ -854,6 +922,58 @@ mod tests {
         assert_eq!(monitor.center(1280, 800), (100, 50));
         // An exact fit is the origin too.
         assert_eq!(monitor.center(800, 600), (100, 50));
+    }
+
+    #[test]
+    fn a_scaled_monitor_centres_a_logical_window_on_its_physical_geometry() {
+        // A 4K panel at a compositor scale of 2: a 1280×800 *logical* window is
+        // 2560×1600 physical, so it centres at 640,280. Comparing the logical
+        // size against the physical geometry (the scale-1 assumption) would put
+        // it at 1280,680 instead.
+        let hidpi =
+            MonitorInfo::new(Some("eDP-1".to_string()), 0, 0, 3840, 2160).with_scale_factor(2.0);
+        assert_eq!(hidpi.center(1280, 800), (640, 280));
+
+        // The same panel reported at scale 1 (a 4K TV) keeps the scale-1 answer.
+        let bare = MonitorInfo::new(Some("HDMI-A-1".to_string()), 0, 0, 3840, 2160);
+        assert_eq!(
+            bare.center(1280, 800),
+            ((3840 - 1280) / 2, (2160 - 800) / 2)
+        );
+
+        // A nonsense scale factor is treated as 1, never as a divide-by-zero or a
+        // zero-sized window.
+        let broken =
+            MonitorInfo::new(Some("DP-9".to_string()), 0, 0, 3840, 2160).with_scale_factor(0.0);
+        assert_eq!(broken.center(1280, 800), bare.center(1280, 800));
+    }
+
+    #[test]
+    fn the_display_scale_is_measured_against_the_1080p_reference() {
+        // 1080p is the reference: scale 1, so the design tiles and the design
+        // window are already right.
+        assert_eq!(display_scale(1920, 1.0), 1.0);
+        // A 4K TV running the compositor at scale 1 is twice as wide as the
+        // reference, so its tiles must double to keep their 10-foot size.
+        assert_eq!(display_scale(3840, 1.0), 2.0);
+        // The same 4K panel with the compositor already scaling by 2 has a
+        // 1920-pixel logical width: nothing left to do.
+        assert_eq!(display_scale(3840, 2.0), 1.0);
+        // A 1440p panel: one and a third.
+        assert!((display_scale(2560, 1.0) - 2560.0 / 1920.0).abs() < 1e-9);
+        // Below the reference clamps up, so a small panel never shrinks the
+        // design; absurdly large clamps down.
+        assert_eq!(display_scale(1366, 1.0), 1.0);
+        assert_eq!(display_scale(7680, 1.0), MAX_DISPLAY_SCALE);
+        // A nonsense scale factor is treated as 1.
+        assert_eq!(display_scale(1920, 0.0), 1.0);
+        assert_eq!(display_scale(1920, f64::NAN), 1.0);
+
+        // The monitor reports its own scale.
+        let monitor = MonitorInfo::new(Some("HDMI-A-1".to_string()), 0, 0, 3840, 2160);
+        assert_eq!(monitor.display_scale(), 2.0);
+        let hidpi = monitor.clone().with_scale_factor(2.0);
+        assert_eq!(hidpi.display_scale(), 1.0);
     }
 
     #[test]

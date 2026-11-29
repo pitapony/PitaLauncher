@@ -35,6 +35,23 @@ pub fn fit_columns(available: f64, min_width: f64, gap: f64) -> usize {
     (((available + gap) / (min_width + gap)).floor() as usize).max(1)
 }
 
+/// Fit as many columns as a display scale allows.
+///
+/// `scale` is a display's size relative to the 1080p design reference (see
+/// `pitagames_core::ui::display_scale`): `1.0` is a 1080p panel and leaves
+/// [`fit_columns`] untouched, `2.0` is a 4K panel at compositor scale 1. The
+/// tile floor is multiplied by it, so a 10-foot grid keeps the same *fraction*
+/// of the screen — the same few large tiles on a 4K TV as on a 1080p one,
+/// rather than twice as many small ones. A nonsense scale is treated as `1`.
+pub fn fit_columns_scaled(available: f64, min_width: f64, gap: f64, scale: f64) -> usize {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    fit_columns(available, min_width * scale, gap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +83,69 @@ mod tests {
         let console = fit_columns(available, TILE_MIN_WIDTH_CONSOLE, COLUMN_GAP);
         let desktop = fit_columns(available, TILE_MIN_WIDTH, COLUMN_GAP);
         assert!(console < desktop, "console {console} vs desktop {desktop}");
+    }
+
+    #[test]
+    fn the_unscaled_fit_is_the_1080p_design() {
+        // `fit_columns` is the scale-1 case: a 1.0 display scale leaves it alone.
+        let available = 1_920.0 - 2.0 * H_PADDING;
+        assert_eq!(
+            fit_columns_scaled(available, TILE_MIN_WIDTH_CONSOLE, COLUMN_GAP, 1.0),
+            fit_columns(available, TILE_MIN_WIDTH_CONSOLE, COLUMN_GAP),
+        );
+        assert_eq!(
+            fit_columns_scaled(available, TILE_MIN_WIDTH, COLUMN_GAP, 1.0),
+            fit_columns(available, TILE_MIN_WIDTH, COLUMN_GAP),
+        );
+    }
+
+    #[test]
+    fn a_scaled_floor_keeps_the_4k_column_count_at_the_1080p_one() {
+        // On a 4K display the scale is 2, so the floor doubles and the tiles stay
+        // the same fraction of the screen. Without it a 4K console would fit 11
+        // small tiles; with it, the five a 1080p couch sees.
+        let console_1080 = fit_columns(
+            1_920.0 - 2.0 * H_PADDING,
+            TILE_MIN_WIDTH_CONSOLE,
+            COLUMN_GAP,
+        );
+        let console_4k_scaled = fit_columns_scaled(
+            3_840.0 - 2.0 * H_PADDING,
+            TILE_MIN_WIDTH_CONSOLE,
+            COLUMN_GAP,
+            2.0,
+        );
+        assert_eq!(console_1080, 5);
+        assert_eq!(console_4k_scaled, console_1080);
+
+        // A *windowed* desktop grid keeps its count too: the design window on a
+        // 1080p panel and the same window grown for a 4K panel fit the same 5.
+        let desktop_window_1080 =
+            fit_columns(1_280.0 - 2.0 * H_PADDING, TILE_MIN_WIDTH, COLUMN_GAP);
+        let desktop_window_4k =
+            fit_columns_scaled(2_560.0 - 2.0 * H_PADDING, TILE_MIN_WIDTH, COLUMN_GAP, 2.0);
+        assert_eq!(desktop_window_1080, desktop_window_4k);
+
+        // A full-width desktop grid scales down rather than doubling to sixteen.
+        let desktop_full_4k =
+            fit_columns_scaled(3_840.0 - 2.0 * H_PADDING, TILE_MIN_WIDTH, COLUMN_GAP, 2.0);
+        assert!(
+            desktop_full_4k < fit_columns(3_840.0 - 2.0 * H_PADDING, TILE_MIN_WIDTH, COLUMN_GAP)
+        );
+
+        // A nonsense scale is treated as 1, never as a zero-column grid.
+        assert_eq!(
+            fit_columns_scaled(1_920.0, TILE_MIN_WIDTH, COLUMN_GAP, 0.0),
+            fit_columns(1_920.0, TILE_MIN_WIDTH, COLUMN_GAP),
+        );
+        assert_eq!(
+            fit_columns_scaled(1_920.0, TILE_MIN_WIDTH, COLUMN_GAP, f64::NAN),
+            fit_columns(1_920.0, TILE_MIN_WIDTH, COLUMN_GAP),
+        );
+        // And it still never bottoms out at zero columns.
+        assert_eq!(
+            fit_columns_scaled(100.0, TILE_MIN_WIDTH_CONSOLE, COLUMN_GAP, 2.0),
+            1
+        );
     }
 }

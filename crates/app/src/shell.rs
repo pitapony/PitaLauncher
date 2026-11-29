@@ -13,6 +13,7 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use dioxus::desktop::tao::dpi::{LogicalSize, PhysicalPosition};
 use dioxus::desktop::tao::monitor::MonitorHandle;
@@ -22,7 +23,7 @@ use pitagames_core::design::{self, DesignTokens};
 use pitagames_core::i18n::t;
 use pitagames_core::ui::{
     AppConfig, DESKTOP_HEIGHT, DESKTOP_MIN_HEIGHT, DESKTOP_MIN_WIDTH, DESKTOP_WIDTH, DisplayConfig,
-    MonitorInfo, Placement, Shell, UiConfig,
+    MAX_DISPLAY_SCALE, MonitorInfo, Placement, Shell, UiConfig,
 };
 
 /// The base type size of each shell, before the UI scale is applied.
@@ -163,6 +164,22 @@ impl WindowConfig {
     pub fn startup_placement(&self, monitors: &[MonitorInfo]) -> Placement {
         pitagames_core::ui::placement(self.monitor.as_deref(), self.width, self.height, monitors)
     }
+
+    /// The window's logical size on a display with this scale.
+    ///
+    /// The design frame is the 1080p size: at scale `1` it is returned
+    /// unchanged, and on a larger display it grows by the display scale
+    /// (`pitagames_core::ui::display_scale`), so the window holds the same
+    /// content the 1080p design does — a 4K panel gets a 4K-sized window rather
+    /// than a 1080p-sized one in the corner. A nonsense scale is treated as `1`.
+    pub fn logical_size(&self, display_scale: f64) -> (f64, f64) {
+        let scale = if display_scale.is_finite() {
+            display_scale.clamp(1.0, MAX_DISPLAY_SCALE)
+        } else {
+            1.0
+        };
+        (self.width as f64 * scale, self.height as f64 * scale)
+    }
 }
 
 /// The window config for a shell.
@@ -211,19 +228,22 @@ pub fn window_builder(config: &WindowConfig) -> WindowBuilder {
     builder
 }
 
-/// Place a freshly built window on the configured monitor.
+/// Place a freshly built window on the configured monitor and size it for the
+/// display.
 ///
 /// A monitor handle only exists once the window is built, so the named monitor
 /// cannot be resolved in [`window_builder`] (which runs before the event loop
 /// reports any monitor). `main` runs this from Dioxus's `with_on_window` hook,
 /// which fires after `Window::build` and before the webview is created, so the
-/// window is placed before it is ever painted. With no configured monitor — or
-/// a name that is not attached — the window is left on the primary, which is
-/// the platform default.
+/// window is placed — and sized — before it is ever painted. With no configured
+/// monitor (or a name that is not attached) the window is left on the primary,
+/// which is the platform default.
 ///
-/// The centring compares the logical window size against the monitor's physical
-/// geometry, so it assumes a scale factor of 1. A HiDPI display is part of the
-/// deferred 4K pass (`docs/m2.5-shells.md`).
+/// Each monitor carries its compositor scale factor, so the placement centres a
+/// *HiDPI-sized* window on a HiDPI panel and the windowed shell opens at the
+/// design frame grown by the display scale — a 4K panel gets a 4K-sized window.
+/// The display scale is recorded in [`display_scale`] for the app to size its
+/// grid with, since the first render is the next thing to happen.
 pub fn place_at_startup(window: &Window, config: &WindowConfig) {
     // Keep the handle beside its geometry: the fullscreen path needs the handle
     // itself, and re-enumerating would assume the two calls agree on order.
@@ -238,21 +258,39 @@ pub fn place_at_startup(window: &Window, config: &WindowConfig) {
                 position.y,
                 size.width,
                 size.height,
-            );
+            )
+            .with_scale_factor(handle.scale_factor());
             (handle, info)
         })
         .collect();
     let infos: Vec<MonitorInfo> = attached.iter().map(|(_, info)| info.clone()).collect();
 
+    // The monitor the window is opening on: the configured one when it is
+    // attached, otherwise whatever the window manager put the window on.
+    let target = pitagames_core::ui::select_monitor(config.monitor.as_deref(), &infos);
+    let scale = match target {
+        Some(index) => infos[index].display_scale(),
+        None => monitor_display_scale(window),
+    };
+    // The app reads this in its first render to size the grid. `set` is
+    // best-effort: a second window in one process keeps the first's scale.
+    let _ = DISPLAY_SCALE.set(scale);
+
     // A fullscreen window is put on a monitor by handle, not by position.
     if config.fullscreen {
-        let Some(index) = pitagames_core::ui::select_monitor(config.monitor.as_deref(), &infos)
-        else {
-            return;
-        };
-        let handle = attached[index].0.clone();
-        window.set_fullscreen(Some(Fullscreen::Borderless(Some(handle))));
+        if let Some(index) = target {
+            let handle = attached[index].0.clone();
+            window.set_fullscreen(Some(Fullscreen::Borderless(Some(handle))));
+        }
         return;
+    }
+
+    // The windowed shell opens at the design frame grown for the display, so a
+    // 4K panel gets a 4K-sized window rather than one measured as if it were
+    // 1080p. A 1080p (or smaller) panel keeps the frame the builder already set.
+    if scale > 1.0 {
+        let (width, height) = config.logical_size(scale);
+        window.set_inner_size(LogicalSize::new(width, height));
     }
 
     // The windowed placement is the pure model, so the startup seam and its
@@ -261,6 +299,34 @@ pub fn place_at_startup(window: &Window, config: &WindowConfig) {
     if let Placement::Center { x, y } = config.startup_placement(&infos) {
         window.set_outer_position(PhysicalPosition::new(x, y));
     }
+}
+
+/// The display scale the window opened at, recorded by [`place_at_startup`].
+///
+/// A monitor handle only exists once the window is built, so the scale is
+/// resolved where the window is placed and kept here for the first render (the
+/// `ShellStart` context is built before the window exists). `1.0` until
+/// `place_at_startup` runs, and for a run that never places a window.
+static DISPLAY_SCALE: OnceLock<f64> = OnceLock::new();
+
+/// The display scale the shells lay themselves out at.
+///
+/// See [`pitagames_core::ui::display_scale`]: `1.0` for a 1080p panel, `2.0` for
+/// a 4K one. Recorded at startup by [`place_at_startup`].
+pub fn display_scale() -> f64 {
+    DISPLAY_SCALE.get().copied().unwrap_or(1.0)
+}
+
+/// The display scale of the monitor a window is currently on, `1.0` if unknown.
+fn monitor_display_scale(window: &Window) -> f64 {
+    window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+        .map(|handle| {
+            let size = handle.size();
+            pitagames_core::ui::display_scale(size.width, handle.scale_factor())
+        })
+        .unwrap_or(1.0)
 }
 
 /// Reconfigure the live window for a config.
@@ -688,6 +754,61 @@ mod tests {
             window_config(Shell::Desktop, &DisplayConfig::default()).startup_placement(&monitors),
             Placement::Default
         );
+    }
+
+    #[test]
+    fn a_hidpi_monitor_centres_the_hidpi_sized_window() {
+        // A 4K panel with the compositor at scale 2: the 1280×800 logical frame
+        // is 2560×1600 physical, so the centring has to fit *that*, not the
+        // logical size against physical geometry.
+        let monitors = [
+            MonitorInfo::new(Some("eDP-1".to_string()), 0, 0, 3840, 2160).with_scale_factor(2.0),
+        ];
+        let config = window_config(
+            Shell::Desktop,
+            &DisplayConfig {
+                monitor: Some("eDP-1".to_string()),
+                ..DisplayConfig::default()
+            },
+        );
+        assert_eq!(
+            config.startup_placement(&monitors),
+            Placement::Center { x: 640, y: 280 }
+        );
+        // And the display scale the app sizes its grid with: the compositor
+        // already scaled a 4K panel to 1920 logical, so nothing left to do.
+        assert_eq!(monitors[0].display_scale(), 1.0);
+
+        // A 4K TV (scale 1) is twice the reference, so the window doubles.
+        let tv = [MonitorInfo::new(
+            Some("HDMI-A-1".to_string()),
+            0,
+            0,
+            3840,
+            2160,
+        )];
+        assert_eq!(tv[0].display_scale(), 2.0);
+        let (width, height) = config.logical_size(tv[0].display_scale());
+        assert_eq!((width, height), (2560.0, 1600.0));
+    }
+
+    #[test]
+    fn the_window_grows_for_the_display_scale() {
+        let config = window_config(Shell::Desktop, &DisplayConfig::default());
+        // Scale 1 is the design frame, unchanged.
+        assert_eq!(config.logical_size(1.0), (1_280.0, 800.0));
+        // Scale 2 doubles it (a 4K panel).
+        assert_eq!(config.logical_size(2.0), (2_560.0, 1_600.0));
+        // A nonsense scale falls back to the design, and an absurd one clamps.
+        assert_eq!(config.logical_size(f64::NAN), (1_280.0, 800.0));
+        assert_eq!(config.logical_size(0.0), (1_280.0, 800.0));
+        assert_eq!(
+            config.logical_size(99.0),
+            (1_280.0 * MAX_DISPLAY_SCALE, 800.0 * MAX_DISPLAY_SCALE)
+        );
+        // The console fallback frame grows the same way.
+        let console = window_config(Shell::Console, &DisplayConfig::default());
+        assert_eq!(console.logical_size(2.0), (2_560.0, 1_600.0));
     }
 
     #[test]
