@@ -5,8 +5,10 @@ fake installer on macOS. `release` gained its first consumer with ticket #34:
 `platform::proton_update` fetches a pinned GE-Proton build through it (and needed
 `ArchiveKind::TarGz` and `LinkPolicy` for it). The Tier B OptiScaler deployment
 (M3), the HelixSR installer (M3) and the DLSSNR-AMD installer (M3.5) are the
-three systems the three primitives exist for. No real release has been fetched and
-no real installer transcript parsed yet.
+three systems the three primitives exist for. The production HTTP `Fetcher`
+(`pitagames-net`, tickets #47/#50) plugs into the same seam and every consumer
+now downloads through it, but no real release has been fetched and no real
+installer transcript parsed yet.
 
 ## Why this slice exists
 
@@ -33,7 +35,7 @@ network, no game and no webview.
 
 | Item | Role |
 |---|---|
-| `release::Fetcher` | the network seam: `get(url) -> Result<Vec<u8>, FetchError>` |
+| `release::Fetcher` | the network seam: `get(url) -> Result<Vec<u8>, FetchError>` (production: `pitagames_net::HttpFetcher`) |
 | `release::MapFetcher` | the fixture fetcher: an in-memory URL → bytes map (tests, CLI) |
 | `release::ReleaseSource` | `GitLab` / `GitHub`: the release API URL and its JSON shape |
 | `release::Release` / `ReleaseAsset` | a tag and its downloadable assets, host-agnostic |
@@ -203,7 +205,9 @@ driver with a `#!/bin/sh` fake installer.
   screen and the generalized terminal (the shared `app::terminal`) are later
   tickets; the tool pins registry and per-game `compat/<game>.toml` overlays are
   M3/M3.5.
-- A live HTTP `Fetcher`. Production plugs one in; this slice ships the trait, the
-  fixture fetcher and the CLI's fixture diagnostic.
+- A live HTTP `Fetcher`. This slice shipped the trait, the fixture fetcher and
+  the CLI's fixture diagnostic; the production client is `pitagames-net`'s
+  `HttpFetcher` (tickets #47/#50, see `docs/v1-fetcher.md`), and the CLI fetch
+  paths drive it whenever no fixture is given.
 - `mods::conflict`, `mods::verify` (log markers) and `mods::bundle`; the model
   sourcing and the per-arch DLSSNR backend registry (M3.5).

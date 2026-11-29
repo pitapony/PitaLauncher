@@ -7,8 +7,9 @@ The GUI offers the same update: a CLI row the store flags as needing one shows
 **Update** on its grid card, the home hero and the game page, and enqueues
 `installer::update_plan(&game)` on the same queue (see *The GUI offers the
 update too*). **Not driven against a real store CLI or a real GE-Proton
-download** — no target machine has been reachable, and the live HTTP `Fetcher`
-is the shared open item from ticket #12.
+download** — no target machine has been reachable; the live HTTP `Fetcher`
+landed later (`pitagames-net`, tickets #47/#50), so `proton update --apply`
+downloads for real rather than needing a `--fixture`.
 
 ## Why this slice exists
 
@@ -181,15 +182,17 @@ its own files; there is no CLI to drive and no verify to run.
 ```bash
 pitagames-cli proton update                 # list the pins and their state
 pitagames-cli proton update --json
-pitagames-cli proton update --apply GE-Proton11-14-x86_64 --fixture <dir>
+pitagames-cli proton update --apply GE-Proton11-14-x86_64            # download it
+pitagames-cli proton update --apply GE-Proton11-14-x86_64 --fixture <dir>  # offline
 ```
 
-`proton update --apply` takes a `--fixture <dir>` (the `mods release` shape:
-`release.json` plus the pinned asset's bytes) because the live HTTP `Fetcher` is
-the shared open item from ticket #12 — `mods::release` ships the trait, the
-`MapFetcher` fixture and the CLI diagnostic, and the production client plugs in
-once. A `--user <file>` registry lets a user move a build to a newer release
-without waiting for a PitaGames update.
+`proton update --apply` downloads the pinned archive through the production HTTP
+client ([`pitagames-net`](v1-fetcher.md), ticket #47) and unpacks it into our own
+`proton/` dir; a `--fixture <dir>` (the `mods release` shape: `release.json` plus
+the pinned asset's bytes) runs the whole fetch → verify → unpack pipeline
+offline. A digest that is not the pin is refused either way. A `--user <file>`
+registry lets a user move a build to a newer release without waiting for a
+PitaGames update.
 
 ## Verification
 

@@ -1,11 +1,14 @@
 # The release fetcher (`pitagames-net`) — a real download behind the seam
 
 Status: implemented and verified on macOS against a test-only loopback HTTP
-server. Ticket #47 (spec #46). The consumers are retrofitted in the follow-up
-wiring ticket: `platform::proton_update::apply`, `platform::nr::BackendPin::fetch_and_unpack`
-and `mods::tierb::deploy` already take a `&dyn Fetcher`; the GUI DLSSNR panel
-stops asking for a package directory. No asset has been fetched from the real
-hosts yet — only the `#[ignore]`d live smoke test runs against `api.github.com`.
+server. Ticket #47 (spec #46), and its consumers are retrofitted by ticket #50:
+`platform::proton_update::apply`, `platform::nr::BackendPin::fetch_and_unpack`
+and `mods::tierb::deploy` already take a `&dyn Fetcher`, and the CLI fetch paths
+(`proton update --apply`, `nr --fetch`, `mods tierb`) now drive it with
+`HttpFetcher` when no fixture is given. The GUI DLSSNR panel no longer asks for a
+package directory — it fetches, verifies and unpacks the pinned package itself on
+the shared terminal. No asset has been fetched from the real hosts yet — only the
+`#[ignore]`d live smoke test runs against `api.github.com`.
 
 ## Why this slice exists
 
