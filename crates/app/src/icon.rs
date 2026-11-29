@@ -86,7 +86,7 @@ mod tests {
         // a solid tile the way a placeholder would be.
         let pixels = rgba(256);
         assert!(
-            pixels.chunks_exact(4).any(|px| px[3] == 0),
+            pixels.as_chunks::<4>().0.iter().any(|px| px[3] == 0),
             "at least one pixel is fully transparent"
         );
     }
