@@ -2149,7 +2149,7 @@ fn commit_search(
 /// would let the ring walk to a column the grid does not draw. The scale comes
 /// from [`crate::shell::display_scale`], recorded when the window was placed.
 fn library_geometry(shell: Shell, viewport_width: f64) -> grid::GridGeometry {
-    grid::GridGeometry::for_shell_scaled(shell, viewport_width, crate::shell::display_scale())
+    grid::GridGeometry::for_shell(shell, viewport_width, crate::shell::display_scale())
 }
 
 /// Apply one action to the library's focus graph.

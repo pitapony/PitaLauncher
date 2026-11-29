@@ -287,9 +287,11 @@ pub fn place_at_startup(window: &Window, config: &WindowConfig) {
 
     // The windowed shell opens at the design frame grown for the display, so a
     // 4K panel gets a 4K-sized window rather than one measured as if it were
-    // 1080p.
-    let (width, height) = config.logical_size(scale);
-    window.set_inner_size(LogicalSize::new(width, height));
+    // 1080p. A 1080p (or smaller) panel keeps the frame the builder already set.
+    if scale > 1.0 {
+        let (width, height) = config.logical_size(scale);
+        window.set_inner_size(LogicalSize::new(width, height));
+    }
 
     // The windowed placement is the pure model, so the startup seam and its
     // tests share one answer. `Placement::Default` leaves the window where the
