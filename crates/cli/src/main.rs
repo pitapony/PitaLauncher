@@ -24,7 +24,7 @@ use pitagames_core::{
 };
 use pitagames_db::{Db, GameRepository, HistoryRepository, StoredLaunch};
 use pitagames_mods::ini::{IniSetting, IniSurface};
-use pitagames_mods::release::{MapFetcher, PinnedRelease};
+use pitagames_mods::release::{FetchError, Fetcher, MapFetcher, PinnedRelease};
 use pitagames_mods::tierb;
 use pitagames_mods::{ModManifest, RestoreReport, VerifyReport};
 use pitagames_net::HttpFetcher;
@@ -73,6 +73,41 @@ const DEFAULT_INSTALL_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// Sessions `history` shows unless told otherwise.
 const DEFAULT_HISTORY_LIMIT: usize = 20;
+
+/// Which fetcher a CLI fetch command uses.
+///
+/// The release seam (`mods::release::Fetcher`) is the one network boundary. A
+/// command drives it with an **offline fixture** when one was given — a local
+/// `release.json` plus the pinned asset — and with the **production client**
+/// ([`pitagames_net::HttpFetcher`], ticket #47) otherwise, so a pinned Proton
+/// build, DLSSNR package or OptiScaler release can be downloaded for real. CI
+/// only ever builds the fixture arm, so the tests stay network-free; a unit
+/// test asserts the selection, so the live client cannot quietly drop out.
+enum FetchSource {
+    /// An offline fixture: the CI/diagnostic arm.
+    Fixture(MapFetcher),
+    /// The production HTTP client.
+    Live(HttpFetcher),
+}
+
+impl FetchSource {
+    /// The fixture when one was prepared, else the live client.
+    fn new(fixture: Option<MapFetcher>) -> Self {
+        match fixture {
+            Some(map) => Self::Fixture(map),
+            None => Self::Live(HttpFetcher::new()),
+        }
+    }
+}
+
+impl Fetcher for FetchSource {
+    fn get(&self, url: &str) -> Result<Vec<u8>, FetchError> {
+        match self {
+            Self::Fixture(map) => map.get(url),
+            Self::Live(http) => http.get(url),
+        }
+    }
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -658,9 +693,9 @@ fn format_install(install: &ProtonInstall, name_width: usize) -> String {
 /// Opt-in and pinned: `--list` (the default) shows the shipped pins and whether
 /// each is already on disk; `--apply <name>` fetches the pinned tag, verifies
 /// its SHA-256 and unpacks it. The fetch is a fixture (`--fixture <dir>`, the
-/// same shape `mods release` uses) because the live HTTP fetcher is still the
-/// shared open item (ticket #12); a wrong digest is refused, never reported as
-/// installed.
+/// same shape `mods release` uses) when one is given, and the production HTTP
+/// client ([`pitagames_net::HttpFetcher`]) otherwise; a wrong digest is refused,
+/// never reported as installed.
 fn proton_update(args: &[String]) -> Result<()> {
     let parsed = parse_proton_update_args(args)?;
     if parsed.help {
@@ -686,13 +721,14 @@ fn proton_update(args: &[String]) -> Result<()> {
         .get(&name)
         .with_context(|| format!("no pin named `{name}` in the registry"))?
         .clone();
-    let fixture = parsed.fixture.with_context(|| {
-        format!(
-            "`--apply` needs --fixture <dir>\n\n{}",
-            proton_update_usage()
-        )
-    })?;
-    let fetcher = pinned_fixture_fetcher(&pin, &fixture)?;
+    // A fixture runs the whole fetch → verify → unpack pipeline offline;
+    // without one the pinned archive is downloaded for real through the
+    // production HTTP client (a wrong digest is refused either way).
+    let fixture = match &parsed.fixture {
+        Some(fixture) => Some(pinned_fixture_fetcher(&pin, fixture)?),
+        None => None,
+    };
+    let fetcher = FetchSource::new(fixture);
 
     let report = proton_update::apply(&pin, &dir, &fetcher)?;
 
@@ -740,7 +776,10 @@ fn proton_list(dir: &Path, registry: &Registry, json: bool) -> Result<()> {
             state
         );
     }
-    println!("\nApply one with `pitagames-cli proton update --apply <name> --fixture <dir>`.");
+    println!(
+        "\nApply one with `pitagames-cli proton update --apply <name>` \
+         (add `--fixture <dir>` to run offline)."
+    );
     Ok(())
 }
 
@@ -1221,10 +1260,11 @@ fn capability_usage() -> String {
 
 /// Resolve the neural-rendering backend, its pinned release and the cost preset.
 ///
-/// Read-only: it folds the detected GPU, the game's curated compat entry and the
-/// backend registry into `nr::plan`, prints the default `model_scale` and cost
-/// for the chosen resolution, and — with `--fetch <dir>` — runs the whole
-/// fetch → verify → unpack pipeline from a fixture, with no network.
+/// Without `--fetch` it is read-only: it folds the detected GPU, the game's
+/// curated compat entry and the backend registry into `nr::plan`, and prints the
+/// default `model_scale` and cost for the chosen resolution. With `--fetch` it
+/// runs the whole fetch → verify → unpack pipeline — through the production HTTP
+/// client, or from a `--fixture <dir>` offline.
 fn nr(args: &[String]) -> Result<()> {
     let parsed = parse_nr_args(args)?;
     if parsed.help {
@@ -1363,18 +1403,31 @@ fn nr(args: &[String]) -> Result<()> {
         }
     }
 
-    if let Some(fixture) = &parsed.fixture {
+    if parsed.fetch {
         let Some(plan) = verdict.plan() else {
             bail!(
                 "nothing to fetch: the plan is hidden ({})",
                 verdict.reason().unwrap_or("unknown")
             );
         };
-        let fetcher = nr_release_fixture(&plan.pin, fixture)?;
-        let dest = parsed
-            .dest
-            .clone()
-            .unwrap_or_else(|| fixture.join("unpacked"));
+        // A fixture runs the pipeline offline; without one the package is
+        // downloaded through the production HTTP client. A live download must
+        // be told where to unpack rather than guessing a location.
+        let dest = match &parsed.dest {
+            Some(dest) => dest.clone(),
+            None => match &parsed.fixture {
+                Some(fixture) => fixture.join("unpacked"),
+                None => bail!(
+                    "`--dest <dir>` is required to unpack a live download\n\n{}",
+                    nr_usage()
+                ),
+            },
+        };
+        let fixture = match &parsed.fixture {
+            Some(fixture) => Some(nr_release_fixture(&plan.pin, fixture)?),
+            None => None,
+        };
+        let fetcher = FetchSource::new(fixture);
         let report = plan
             .pin
             .fetch_and_unpack(&fetcher, &dest)
@@ -1482,6 +1535,7 @@ struct NrArgs {
     resolution: Resolution,
     vram: Option<u64>,
     game_exe: Option<PathBuf>,
+    fetch: bool,
     fixture: Option<PathBuf>,
     dest: Option<PathBuf>,
     json: bool,
@@ -1499,9 +1553,10 @@ fn parse_nr_args(args: &[String]) -> Result<NrArgs> {
         let arg = args[index].as_str();
         match arg {
             "--json" => parsed.json = true,
+            "--fetch" => parsed.fetch = true,
             "-h" | "--help" => parsed.help = true,
             "--root" | "--vulkaninfo" | "--proton" | "--registry" | "--shipped" | "--user"
-            | "--backend" | "--resolution" | "--vram" | "--game-exe" | "--fetch" | "--dest" => {
+            | "--backend" | "--resolution" | "--vram" | "--game-exe" | "--fixture" | "--dest" => {
                 index += 1;
                 let value = args
                     .get(index)
@@ -1552,8 +1607,9 @@ fn set_nr_arg(parsed: &mut NrArgs, flag: &str, value: &str) -> Result<()> {
             parsed.vram = Some((gb * 1_000_000_000.0).round() as u64);
         }
         "--game-exe" => parsed.game_exe = Some(PathBuf::from(value)),
-        "--fetch" => parsed.fixture = Some(PathBuf::from(value)),
+        "--fixture" => parsed.fixture = Some(PathBuf::from(value)),
         "--dest" => parsed.dest = Some(PathBuf::from(value)),
+        "--fetch" => bail!("`--fetch` takes no value; add `--fixture <dir>` to fetch offline"),
         other => bail!("internal error: unknown nr flag `{other}`"),
     }
     Ok(())
@@ -1582,7 +1638,7 @@ fn nr_usage() -> String {
      pitagames-cli nr [<store> <id>] [--root <dir>] [--vulkaninfo <file>]\n    \
      \x20                 [--proton <dir>] [--registry <file>] [--shipped <dir>] [--user <dir>]\n    \
      \x20                 [--backend <rdna4-upstream|rdna3-fork>] [--resolution <1080p|1440p|4k>]\n    \
-     \x20                 [--vram <gb>] [--game-exe <path>] [--fetch <dir>] [--dest <dir>] [--json]\n\n\
+     \x20                 [--vram <gb>] [--game-exe <path>] [--fetch] [--fixture <dir>] [--dest <dir>] [--json]\n\n\
      ARGS:\n    \
      <store> <id>           Resolve against one game's compat entry, e.g. `steam 1091500`\n\n\
      OPTIONS:\n    \
@@ -1596,16 +1652,18 @@ fn nr_usage() -> String {
      --resolution <name>    The resolution for the preset (1080p, 1440p or 4k)\n    \
      --vram <gb>            Override the card's VRAM size for the preset\n    \
      --game-exe <path>      Read this game executable's PE header for the 64-bit gate\n    \
-     --fetch <dir>          Fetch, verify and unpack the resolved pin from a fixture dir\n    \
-     --dest <dir>           Where --fetch unpacks (default `<dir>/unpacked`)\n    \
+     --fetch                Fetch, verify and unpack the resolved pin\n    \
+     --fixture <dir>        Fetch from a fixture instead of the network: release.json + <asset>\n    \
+     --dest <dir>           Where --fetch unpacks (default `<fixture>/unpacked`)\n    \
      --json                 Print the plan and the cost as JSON\n    \
      -h, --help             Show this help\n\n\
      The plan resolves one backend per card — RDNA 4 gets the upstream package,\n\
      RDNA 3 the experimental fork — never the other's. A card with no NR path, a\n\
      cross-offer, a 32-bit game and a pinned release behind the game's\n\
      dlssnr_min_version are each hidden with a reason; see docs/dlssnr.md. --fetch\n\
-     reads a fixture (release.json + the pinned asset) so the fetch → verify →\n\
-     unpack pipeline runs with no network; a wrong digest is refused."
+     downloads the resolved pin through the production HTTP client; add --fixture\n\
+     (a release.json + the pinned asset) to run the fetch → verify → unpack\n\
+     pipeline offline. A wrong digest is refused either way."
         .to_string()
 }
 
@@ -1688,14 +1746,14 @@ fn helixsr_fetch(args: &[String]) -> Result<()> {
         },
     };
 
-    let report = match &parsed.fixture {
-        Some(fixture) => {
-            let fetcher = helixsr_release_fixture(&pin, fixture)?;
-            pin.fetch_and_unpack(&fetcher, &dest)
-        }
-        None => pin.fetch_and_unpack(&HttpFetcher::new(), &dest),
-    }
-    .with_context(|| format!("cannot fetch {}", pin.asset))?;
+    let fixture = match &parsed.fixture {
+        Some(fixture) => Some(helixsr_release_fixture(&pin, fixture)?),
+        None => None,
+    };
+    let fetcher = FetchSource::new(fixture);
+    let report = pin
+        .fetch_and_unpack(&fetcher, &dest)
+        .with_context(|| format!("cannot fetch {}", pin.asset))?;
 
     if parsed.json {
         let payload = serde_json::json!({
@@ -4135,10 +4193,10 @@ fn mods_capture_usage() -> String {
 ///
 /// The diagnostic for `mods::tierb`: it resolves the game's exe directory
 /// (including an Unreal `*/Binaries/Win64`), chooses the first free DLL name,
-/// fetches and SHA-256-verifies a pinned release from a fixture directory (so
-/// the whole pipeline runs offline), patches the ini, writes the manifest, and
-/// prints the `WINEDLLOVERRIDES` env vector. `--uninstall` restores the tree
-/// from the manifest instead.
+/// fetches and SHA-256-verifies a pinned release — from a fixture directory
+/// (offline) or a `--pin <file>` through the production HTTP client — patches
+/// the ini, writes the manifest, and prints the `WINEDLLOVERRIDES` env vector.
+/// `--uninstall` restores the tree from the manifest instead.
 fn mods_tierb(args: &[String]) -> Result<()> {
     let parsed = parse_mods_tierb_args(args)?;
     if parsed.help {
@@ -4170,20 +4228,41 @@ fn mods_tierb(args: &[String]) -> Result<()> {
         );
     }
 
-    let fixture = parsed.fixture.clone().with_context(|| {
-        format!(
-            "`--fixture` is required to deploy\n\n{}",
-            mods_tierb_usage()
-        )
-    })?;
-    if !fixture.is_dir() {
-        bail!("{} is not a directory", fixture.display());
-    }
-    let (pin, fetcher) = load_release_fixture(&fixture)?;
+    // A fixture runs the pipeline offline; a `--pin <file>` (with no fixture)
+    // downloads the pinned release through the production HTTP client.
+    let (pin, fixture_fetcher, default_staging) = match &parsed.fixture {
+        Some(fixture) => {
+            if !fixture.is_dir() {
+                bail!("{} is not a directory", fixture.display());
+            }
+            let (pin, fetcher) = load_release_fixture(fixture)?;
+            (pin, Some(fetcher), Some(fixture.join("unpacked")))
+        }
+        None => {
+            let pin_path = parsed.pin.clone().with_context(|| {
+                format!(
+                    "`--pin <file>` or `--fixture <dir>` is required to deploy\n\n{}",
+                    mods_tierb_usage()
+                )
+            })?;
+            let text = fs::read_to_string(&pin_path)
+                .with_context(|| format!("cannot read {}", pin_path.display()))?;
+            let pin: PinnedRelease = serde_json::from_str(&text)
+                .with_context(|| format!("cannot parse {}", pin_path.display()))?;
+            (pin, None, None)
+        }
+    };
+    let fetcher = FetchSource::new(fixture_fetcher);
     let staging = parsed
         .staging
         .clone()
-        .unwrap_or_else(|| fixture.join("unpacked"));
+        .or(default_staging)
+        .with_context(|| {
+            format!(
+                "`--staging <dir>` is required for a live download\n\n{}",
+                mods_tierb_usage()
+            )
+        })?;
     let deployment = tierb::deploy(&target, &pin, &fetcher, &staging, &parsed.settings)?;
 
     if parsed.json {
@@ -4232,6 +4311,7 @@ fn mods_tierb(args: &[String]) -> Result<()> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ModsTierbArgs {
     target: Option<PathBuf>,
+    pin: Option<PathBuf>,
     fixture: Option<PathBuf>,
     staging: Option<PathBuf>,
     settings: Vec<IniSetting>,
@@ -4247,6 +4327,7 @@ fn parse_mods_tierb_args(args: &[String]) -> Result<ModsTierbArgs> {
         let arg = args[index].as_str();
         match arg {
             "--fixture" => parsed.fixture = Some(PathBuf::from(flag_value(args, &mut index, arg)?)),
+            "--pin" => parsed.pin = Some(PathBuf::from(flag_value(args, &mut index, arg)?)),
             "--staging" => parsed.staging = Some(PathBuf::from(flag_value(args, &mut index, arg)?)),
             "--set" => parsed
                 .settings
@@ -4256,6 +4337,9 @@ fn parse_mods_tierb_args(args: &[String]) -> Result<ModsTierbArgs> {
             "-h" | "--help" => parsed.help = true,
             other if other.starts_with("--fixture=") => {
                 parsed.fixture = Some(PathBuf::from(after_eq(other)));
+            }
+            other if other.starts_with("--pin=") => {
+                parsed.pin = Some(PathBuf::from(after_eq(other)));
             }
             other if other.starts_with("--staging=") => {
                 parsed.staging = Some(PathBuf::from(after_eq(other)));
@@ -4284,18 +4368,21 @@ fn parse_mods_tierb_args(args: &[String]) -> Result<ModsTierbArgs> {
 fn mods_tierb_usage() -> String {
     "USAGE:\n    \
      pitagames-cli mods tierb <target> --fixture <dir> [--staging <dir>] [--set Section.Key=Value]... [--json]\n    \
+     pitagames-cli mods tierb <target> --pin <file> --staging <dir> [--set Section.Key=Value]... [--json]\n    \
      pitagames-cli mods tierb <target> --uninstall [--json]\n\n\
      Deploys a managed Tier B OptiScaler into <target> — a game executable or its\n\
      directory, including an Unreal `*/Binaries/Win64` — or, with `--uninstall`,\n\
      restores the tree from its manifest. The DLL name is chosen from the ordered list\n\
      dxgi -> d3d12 -> dbghelp -> winmm -> version, skipping names the game owns. The\n\
-     release comes from a fixture directory (fixture.json/release.json/<asset>) so the\n\
-     whole fetch -> verify -> unpack pipeline runs offline. `WINEDLLOVERRIDES` is\n\
-     reported as an env vector, never a shell string.\n\n\
+     release is a fixture directory (fixture.json/release.json/<asset>) so the whole\n\
+     fetch -> verify -> unpack pipeline runs offline, or a `--pin <file>` release that\n\
+     is downloaded through the production HTTP client. `WINEDLLOVERRIDES` is reported\n\
+     as an env vector, never a shell string.\n\n\
      ARGS:\n    \
      <target>               The game executable or install directory\n\n\
      OPTIONS:\n    \
-     --fixture <dir>        The release fixture directory (required to deploy)\n    \
+     --fixture <dir>        The release fixture directory (offline; holds the pin)\n    \
+     --pin <file>           A pinned release JSON to download instead of a fixture\n    \
      --staging <dir>        Where to unpack the release (default `<fixture>/unpacked`)\n    \
      --set <Section.Key=Value>  An OptiScaler.ini value to patch (repeatable)\n    \
      --uninstall            Restore <target> from its manifest instead of deploying\n    \
@@ -9588,15 +9675,16 @@ fn proton_update_usage() -> String {
      OPTIONS:\n    \
      --dir <dir>            Where builds land (default: $XDG_DATA_HOME/pitagames/proton)\n    \
      --user <file>          A user pin registry (default: <config>/pitagames/proton/updates.toml)\n    \
-     --fixture <dir>        Fixture for --apply: release.json + <asset> (the mods release shape)\n    \
+     --fixture <dir>        Fetch from a fixture instead of the network: release.json + <asset>\n    \
      --json                 Print the result as JSON\n    \
      -h, --help             Show this help\n\n\
      A pin is shipped data: host, tag, asset and SHA-256. --apply verifies the\n\
      bytes against that pin before unpacking into our own proton/ dir, which\n\
-     `pitagames-cli proton` then lists and selects like any other build. Nothing\n\
-     is automatic: no startup, no schedule. Store CLIs are the package manager's\n\
-     job and are never touched here. The live HTTP fetch is the shared open item\n\
-     (ticket #12), so --apply reads a fixture today; a wrong digest is refused."
+     `pitagames-cli proton` then lists and selects like any other build. Without\n\
+     --fixture the pinned archive is downloaded through the production HTTP\n\
+     client; a wrong digest is refused either way. Nothing is automatic: no\n\
+     startup, no schedule. Store CLIs are the package manager's job and are never\n\
+     touched here."
         .to_string()
 }
 
@@ -11309,8 +11397,18 @@ mod tests {
 
         mods_tierb(&["--help".to_string()]).unwrap();
         assert!(mods_tierb(&[]).is_err());
-        // Deploy needs a fixture.
+        // Deploy needs a fixture or a pin.
         assert!(mods_tierb(&[game.display().to_string()]).is_err());
+        // A live deploy needs a staging dir; the pin alone never reaches the
+        // network by accident.
+        assert!(
+            mods_tierb(&[
+                game.display().to_string(),
+                "--pin".to_string(),
+                fixture.join("fixture.json").display().to_string(),
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -12146,6 +12244,23 @@ mod tests {
     }
 
     #[test]
+    fn a_fetch_command_selects_the_live_client_without_a_fixture() {
+        // The retrofit (#50): with no fixture the fetch commands download
+        // through the production HTTP client — the ticket-#47 `HttpFetcher`,
+        // never a reimplementation. CI only ever builds the fixture arm, so
+        // this assertion is what keeps the live client wired in.
+        let FetchSource::Live(http) = FetchSource::new(None) else {
+            panic!("no fixture must select the live client");
+        };
+        assert_eq!(http.max_bytes(), pitagames_net::DEFAULT_MAX_BYTES);
+        // A prepared fixture stays offline.
+        assert!(matches!(
+            FetchSource::new(Some(MapFetcher::new())),
+            FetchSource::Fixture(_)
+        ));
+    }
+
+    #[test]
     fn proton_update_lists_and_applies_a_pinned_fixture() {
         use sha2::{Digest as _, Sha256};
         use std::io::Write as _;
@@ -12237,7 +12352,7 @@ mod tests {
         assert!(proton_update(&apply).is_err());
 
         assert!(proton_update(&["--bogus".to_string()]).is_err());
-        // `--apply` without a fixture is not a silent no-op.
+        // An unknown pin is refused before anything is fetched.
         assert!(proton_update(&["--apply".to_string(), name.to_string()]).is_err());
         // The dispatcher routes `proton update` to it.
         assert!(proton(&["update".to_string(), "--help".to_string()]).is_ok());
@@ -12955,6 +13070,7 @@ GPU0:
             "--registry".to_string(),
             registry.display().to_string(),
             "--fetch".to_string(),
+            "--fixture".to_string(),
             release.display().to_string(),
             "--dest".to_string(),
             temp.path().join("unpacked").display().to_string(),
@@ -12983,6 +13099,28 @@ GPU0:
             !temp.path().join("unpacked/dlssnr-amd.asi").exists(),
             "nothing is unpacked when the digest is refused"
         );
+    }
+
+    #[test]
+    fn nr_fetch_needs_a_destination_without_a_fixture() {
+        // A live `--fetch` (no fixture) must be told where to unpack rather
+        // than reach for the network and guess a location.
+        let digest = pitagames_mods::release::sha256_hex(&nr_tar());
+        let (_temp, args) = nr_fixture(&digest);
+        let mut cleaned: Vec<String> = Vec::new();
+        let mut skip_next = false;
+        for arg in &args {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            match arg.as_str() {
+                "--fixture" | "--dest" => skip_next = true,
+                _ => cleaned.push(arg.clone()),
+            }
+        }
+        let error = nr(&cleaned).unwrap_err().to_string();
+        assert!(error.contains("unpack a live download"), "{error}");
     }
 
     #[test]
