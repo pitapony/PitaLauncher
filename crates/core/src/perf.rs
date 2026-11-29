@@ -24,7 +24,23 @@ pub const COLD_START_BUDGET_MS: f64 = 2000.0;
 pub const FRAME_TIME_BUDGET_MS: f64 = 1000.0 / 60.0;
 
 /// Resident memory ceiling with the webview, in bytes (300 MiB).
+///
+/// This is the **hardware** budget: the number the plan accepts on the two
+/// target machines. It is asserted on hardware, not in CI.
 pub const MEMORY_CEILING_BYTES: u64 = 300 * 1024 * 1024;
+
+/// The container's resident-memory ceiling, in bytes (1 GiB).
+///
+/// This is a **container regression guard**, *not* the hardware budget
+/// ([`MEMORY_CEILING_BYTES`], 300 MiB). The CI `gui` job runs the launcher under
+/// Xvfb in `archlinux:latest`, where WebKitGTK's process model has a floor the
+/// 300 MiB budget cannot meet: with **zero** games seeded the process group
+/// still measures ~562 MiB RSS (the sum the harness takes) and ~382 MiB PSS
+/// (shared pages counted once). 1 GiB is roughly 1.6–1.8× that floor, so it
+/// catches a launcher regression — the whole 500-game library costs only
+/// ~76 MiB — without asserting a number the container cannot reach. A hardware
+/// run keeps asserting [`MEMORY_CEILING_BYTES`] (ADR-0004).
+pub const CONTAINER_MEMORY_CEILING_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The library size the cold-start budget is measured against.
 pub const LIBRARY_GAMES: usize = 500;
@@ -217,6 +233,17 @@ impl Default for Budget {
 }
 
 impl Budget {
+    /// The same budget with a different resident-memory ceiling.
+    ///
+    /// The container asserts [`CONTAINER_MEMORY_CEILING_BYTES`] because WebKit's
+    /// process floor there exceeds the hardware budget; a hardware run keeps
+    /// [`MEMORY_CEILING_BYTES`]. Every other ceiling is unchanged, so a run
+    /// still judges cold start and frame time the same way.
+    pub fn with_memory_ceiling(mut self, bytes: u64) -> Self {
+        self.memory_bytes = bytes;
+        self
+    }
+
     /// The ceiling for one metric.
     pub fn limit(&self, metric: Metric) -> f64 {
         match metric {
@@ -409,6 +436,47 @@ mod tests {
         assert_eq!(budget.frame_time_ms, 1000.0 / 60.0);
         assert_eq!(budget.memory_bytes, 300 * 1024 * 1024);
         assert_eq!(budget.games, 500);
+    }
+
+    #[test]
+    fn the_container_ceiling_exceeds_the_hardware_one() {
+        // A compile-time invariant: the container guard has to sit above the
+        // hardware budget, or it would re-introduce the assertion WebKit's
+        // process floor cannot meet there.
+        const { assert!(CONTAINER_MEMORY_CEILING_BYTES > MEMORY_CEILING_BYTES) };
+        let guard = Budget::default().with_memory_ceiling(CONTAINER_MEMORY_CEILING_BYTES);
+        assert_eq!(guard.memory_bytes, 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn with_memory_ceiling_changes_the_limit_and_the_verdict() {
+        // 727 MiB: over the 300 MiB hardware budget, under the 1 GiB guard.
+        let measurement = Measurement {
+            games: 500,
+            cold_start_ms: None,
+            frame_ms: Vec::new(),
+            memory_bytes: Some(727 * 1024 * 1024),
+        };
+        let hardware = Budget::default();
+        assert_eq!(hardware.limit(Metric::Memory), MEMORY_CEILING_BYTES as f64);
+        assert!(matches!(
+            hardware.check(&measurement, &[Metric::Memory]),
+            Verdict::Fail(_)
+        ));
+
+        let container = hardware.with_memory_ceiling(CONTAINER_MEMORY_CEILING_BYTES);
+        assert_eq!(
+            container.limit(Metric::Memory),
+            CONTAINER_MEMORY_CEILING_BYTES as f64
+        );
+        assert_eq!(
+            container.check(&measurement, &[Metric::Memory]),
+            Verdict::Pass
+        );
+        // Nothing but the memory ceiling moved.
+        assert_eq!(container.cold_start_ms, hardware.cold_start_ms);
+        assert_eq!(container.frame_time_ms, hardware.frame_time_ms);
+        assert_eq!(container.games, hardware.games);
     }
 
     #[test]

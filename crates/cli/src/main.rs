@@ -18,9 +18,9 @@ use pitagames_core::desktop::{self, DesktopEntry};
 use pitagames_core::paths;
 use pitagames_core::session::{SessionEntry, SystemdUnit, launcher_argv};
 use pitagames_core::{
-    AntiCheat, Budget, Game, GameId, GameMetadata, LaunchSpec, Measurement, Metric, Platforms,
-    Profile, ProtonRef, ShimProfile, Store, Verdict, read_shim_profile, shim_launch_options,
-    shim_profile_path, steam_install,
+    AntiCheat, Budget, Game, GameId, GameMetadata, LaunchSpec, MEMORY_CEILING_BYTES, Measurement,
+    Metric, Platforms, Profile, ProtonRef, ShimProfile, Store, Verdict, read_shim_profile,
+    shim_launch_options, shim_profile_path, steam_install,
 };
 use pitagames_db::{Db, GameRepository, HistoryRepository, StoredLaunch};
 use pitagames_mods::ini::{IniSetting, IniSurface};
@@ -2874,11 +2874,13 @@ fn perf(args: &[String]) -> Result<()> {
     }
 }
 
-/// Check one measurement JSON against the hardware budgets.
+/// Check one measurement JSON against the performance budgets.
 ///
 /// The harness (`scripts/perf-smoke.sh`) writes the measurement; this command
 /// is the one place the numbers are judged, so the container and the hardware
-/// runs cannot disagree about what "pass" means.
+/// runs cannot disagree about what "pass" means. The ceiling is the 300 MiB
+/// hardware budget unless `--memory-ceiling` overrides it (the container
+/// asserts its own 1 GiB regression guard).
 fn perf_check(args: &[String]) -> Result<()> {
     let parsed = parse_perf_args(args)?;
     if parsed.help {
@@ -2909,7 +2911,12 @@ fn perf_check(args: &[String]) -> Result<()> {
         .required
         .clone()
         .unwrap_or_else(|| Metric::ALL.to_vec());
-    let budget = Budget::default();
+    // The container asserts its own regression guard; a hardware run leaves the
+    // ceiling at the 300 MiB hardware budget.
+    let budget = match parsed.memory_ceiling {
+        Some(bytes) => Budget::default().with_memory_ceiling(bytes),
+        None => Budget::default(),
+    };
     let verdict = budget.check(&measurement, &required);
 
     if parsed.json {
@@ -2949,6 +2956,10 @@ struct PerfArgs {
     /// Peak resident memory the harness measured, in bytes. Injected into the
     /// measurement because the launcher cannot see the webview's other processes.
     memory: Option<u64>,
+    /// Resident-memory ceiling to judge against, in bytes. Defaults to the
+    /// hardware budget ([`MEMORY_CEILING_BYTES`]); the container passes
+    /// `--memory-ceiling 1GiB` to assert its own regression guard instead.
+    memory_ceiling: Option<u64>,
     json: bool,
     help: bool,
 }
@@ -2988,6 +2999,16 @@ fn parse_perf_args(args: &[String]) -> Result<PerfArgs> {
             }
             _ if arg.starts_with("--memory=") => {
                 parsed.memory = Some(parse_byte_count(&arg["--memory=".len()..])?);
+            }
+            "--memory-ceiling" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .with_context(|| "--memory-ceiling requires a byte count")?;
+                parsed.memory_ceiling = Some(parse_byte_count(value)?);
+            }
+            _ if arg.starts_with("--memory-ceiling=") => {
+                parsed.memory_ceiling = Some(parse_byte_count(&arg["--memory-ceiling=".len()..])?);
             }
             "-h" | "--help" => parsed.help = true,
             other => bail!(
@@ -3042,8 +3063,16 @@ fn perf_report_lines(
     for metric in Metric::ALL {
         let enforced = required.contains(&metric);
         let budget_text = match metric {
-            Metric::Memory => disk::human_bytes(budget.limit(metric) as u64),
-            _ => format!("{:.1} {}", budget.limit(metric), metric.unit()),
+            // When the ceiling was overridden (the container's regression
+            // guard), keep the hardware budget visible alongside it so the two
+            // numbers are both on the record.
+            Metric::Memory if budget.memory_bytes != MEMORY_CEILING_BYTES => format!(
+                "container guard {}; hardware budget {}",
+                disk::human_bytes(budget.memory_bytes),
+                disk::human_bytes(MEMORY_CEILING_BYTES),
+            ),
+            Metric::Memory => format!("budget {}", disk::human_bytes(budget.limit(metric) as u64)),
+            _ => format!("budget {:.1} {}", budget.limit(metric), metric.unit()),
         };
         let line = match measurement.value(metric) {
             Some(value) => {
@@ -3059,7 +3088,7 @@ fn perf_report_lines(
                     "PASS"
                 };
                 format!(
-                    "  {:<12} {:>12}  (budget {budget_text})  {status}",
+                    "  {:<12} {:>12}  ({budget_text})  {status}",
                     metric.as_str(),
                     measured
                 )
@@ -3067,7 +3096,7 @@ fn perf_report_lines(
             None => {
                 let status = if enforced { "MISSING" } else { "skipped" };
                 format!(
-                    "  {:<12} {:>12}  (budget {budget_text})  {status}",
+                    "  {:<12} {:>12}  ({budget_text})  {status}",
                     metric.as_str(),
                     "not measured"
                 )
@@ -3113,6 +3142,7 @@ fn perf_report_json(
             "cold_start_ms": budget.cold_start_ms,
             "frame_time_ms": budget.frame_time_ms,
             "memory_bytes": budget.memory_bytes,
+            "hardware_memory_ceiling_bytes": MEMORY_CEILING_BYTES,
             "games": budget.games,
         },
         "required": required.iter().map(|metric| metric.as_str()).collect::<Vec<_>>(),
@@ -9753,7 +9783,7 @@ fn disk_usage() -> String {
 }
 
 fn perf_usage() -> String {
-    "USAGE:\n    pitagames-cli perf check [--file <path>] [--require <metrics>] [--memory <bytes>] [--json]\n\n\
+    "USAGE:\n    pitagames-cli perf check [--file <path>] [--require <metrics>] [--memory <bytes>] [--memory-ceiling <bytes>] [--json]\n\n\
      ARGS:\n    \
      --file <path>          Measurement JSON (default: stdin)\n    \
      --require <metrics>    Metrics to enforce, comma-separated: cold-start,\n                           \
@@ -9763,6 +9793,12 @@ fn perf_usage() -> String {
                             bytes, or a MiB/GiB suffix); injected into the\n                           \
                             measurement because the launcher cannot see the\n                           \
                             webview's other processes\n    \
+     --memory-ceiling <bytes>\n                           \
+                            Resident-memory ceiling to judge against (plain\n                           \
+                            bytes, or a MiB/GiB suffix; default: the 300 MiB\n                           \
+                            hardware budget). The container passes `1GiB` to\n                           \
+                            assert its regression guard instead; the report then\n                           \
+                            prints both ceilings.\n    \
      --json                 Print the report as JSON\n    \
      -h, --help             Show this help\n\n\
      Checks a harness measurement (scripts/perf-smoke.sh) against the plan's\n\
@@ -13319,5 +13355,57 @@ GPU0:
         // The dispatcher routes `helixsr fetch` to the fetch parser.
         assert!(helixsr(&["--help".to_string()]).is_ok());
         assert!(helixsr(&["fetch".to_string(), "--help".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn perf_args_parse_the_memory_ceiling() {
+        let parsed =
+            parse_perf_args(&["--memory-ceiling".to_string(), "1GiB".to_string()]).unwrap();
+        assert_eq!(parsed.memory_ceiling, Some(1024 * 1024 * 1024));
+        let parsed = parse_perf_args(&["--memory-ceiling=2GiB".to_string()]).unwrap();
+        assert_eq!(parsed.memory_ceiling, Some(2 * 1024 * 1024 * 1024));
+        // Absent means "use the hardware budget".
+        assert_eq!(parse_perf_args(&[]).unwrap().memory_ceiling, None);
+        assert!(parse_perf_args(&["--memory-ceiling".to_string()]).is_err());
+        assert!(parse_perf_args(&["--memory-ceiling".to_string(), "lots".to_string()]).is_err());
+    }
+
+    #[test]
+    fn perf_check_judges_memory_against_the_container_ceiling() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_measurement(temp.path(), r#"{ "games": 500 }"#);
+        // 727 MiB is over the 300 MiB hardware budget but under the 1 GiB guard.
+        let measured = (727 * 1024 * 1024u64).to_string();
+        let base = [
+            "--file".to_string(),
+            path.display().to_string(),
+            "--memory".to_string(),
+            measured,
+            "--require".to_string(),
+            "memory".to_string(),
+        ];
+
+        let error = perf_check(&base).unwrap_err().to_string();
+        assert!(error.contains("performance budget not met"), "{error}");
+
+        let mut with_ceiling = base.to_vec();
+        with_ceiling.extend(["--memory-ceiling".to_string(), "1GiB".to_string()]);
+        perf_check(&with_ceiling).unwrap();
+    }
+
+    #[test]
+    fn perf_report_lines_show_both_ceilings_when_overridden() {
+        let measurement = Measurement {
+            games: 500,
+            cold_start_ms: None,
+            frame_ms: Vec::new(),
+            memory_bytes: Some(727 * 1024 * 1024),
+        };
+        let budget = Budget::default().with_memory_ceiling(1024 * 1024 * 1024);
+        let verdict = budget.check(&measurement, &[Metric::Memory]);
+        let text = perf_report_lines(&measurement, &budget, &[Metric::Memory], &verdict).join("\n");
+        assert!(text.contains("container guard"), "{text}");
+        assert!(text.contains("hardware budget"), "{text}");
+        assert!(text.contains("verdict: PASS"), "{text}");
     }
 }
