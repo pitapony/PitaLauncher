@@ -35,6 +35,9 @@ ID before acting:
 - Binaries `pitagames`, `pitagames-cli`, `pitagames-shim`; XDG dir `pitagames`. Never
   introduce `gamel` or `game-launcher-*` identifiers. The working directory is `pitagames`
   (renamed from `game-launcher` on 2026-11-07).
+- The **display name** a user reads is **Pita Launcher** (the mascot); every
+  **identifier** stays `pitagames` — the XDG dir, the binaries, `pitagames-git`,
+  `pitagames.desktop`, AppStream id `io.github.pitapony.PitaGames` (ADR-0032).
 
 ## Environment
 

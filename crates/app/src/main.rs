@@ -203,8 +203,8 @@ fn run_gui(args: &shell::ShellArgs) {
         // no use for it (navigation lives in the left rail), so pass an empty
         // menu.
         .with_menu(None);
-    // The window icon is painted in code (`icon::rgba`); without one the
-    // window falls back to the toolkit's default placeholder.
+    // The window icon is decoded from the embedded mascot (`icon::rgba`);
+    // without one the window falls back to the toolkit's default placeholder.
     if let Some(icon) = icon::window_icon(icon::DEFAULT_SIZE) {
         config = config.with_icon(icon);
     }

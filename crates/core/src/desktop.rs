@@ -67,7 +67,7 @@ impl DesktopEntry {
     /// PitaGames' own entry, launching `exec` (an argv, never a shell word).
     pub fn default_for(exec: Vec<String>) -> Self {
         Self {
-            name: "PitaGames".to_string(),
+            name: "Pita Launcher".to_string(),
             generic_name: Some("Game launcher".to_string()),
             comment: "Launch and configure your Steam library".to_string(),
             exec,
@@ -405,7 +405,7 @@ mod tests {
     fn the_default_entry_is_a_launchable_application() {
         let rendered = entry().render().unwrap();
         assert!(rendered.starts_with("[Desktop Entry]\nType=Application\n"));
-        assert!(rendered.contains("Name=PitaGames\n"));
+        assert!(rendered.contains("Name=Pita Launcher\n"));
         assert!(rendered.contains("Exec=pitagames\n"));
         assert!(rendered.contains("Icon=pitagames\n"));
         assert!(rendered.contains("Categories=Game;\n"));

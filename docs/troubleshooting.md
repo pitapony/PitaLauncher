@@ -303,7 +303,7 @@ switching shells. See [`docs/m2.5-handoff.md`](m2.5-handoff.md).
 
 ### The console session is black or does not start
 
-The login-screen session (pick **PitaGames (console)**) runs the launcher inside
+The login-screen session (pick **Pita Launcher (console)**) runs the launcher inside
 one `gamescope`. First checks:
 
 ```bash

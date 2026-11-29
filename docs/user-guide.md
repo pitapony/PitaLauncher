@@ -188,7 +188,7 @@ The full reference — controls, remapping, the top bar, the TV checklist — is
 
 ## The console session (v1.1)
 
-PitaGames can be a login-screen session: pick **PitaGames (console)** in the
+PitaGames can be a login-screen session: pick **Pita Launcher (console)** in the
 display manager and one `gamescope` owns the output and runs the launcher's
 systemd unit. A launched game renders in that one compositor — **no nested
 gamescope**. The session is never the default session. `pitagames-cli session`

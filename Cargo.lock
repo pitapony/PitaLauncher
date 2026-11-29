@@ -4334,6 +4334,7 @@ dependencies = [
  "dioxus",
  "futures-channel",
  "futures-util",
+ "image",
  "libc",
  "pitagames-art",
  "pitagames-core",

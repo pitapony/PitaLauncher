@@ -111,12 +111,15 @@ so it is left alone.
 
 ## The theme icon
 
-`packaging/pitagames.svg` is the 256 px twin of the icon painted at runtime
-(`crates/app/src/icon.rs`): the same rounded tile, gradient and play triangle,
-with the geometry in the SVG's comment. The desktop entry's `Icon=pitagames`
-finds it under `hicolor/scalable/apps`, the window/tray keep using the painted
-RGBA version (no SVG rasteriser in the dependency set), and the two are kept in
-step by hand — the icon module's tests pin the painter's shape and colours.
+`packaging/pitagames.svg` embeds the brand mascot PNG
+(`assets/branding/pita-launcher-mascot-256.png`) as a data URL, so the icon
+theme's single file still answers `Icon=pitagames` under
+`hicolor/scalable/apps`. Only a raster of the mark exists, and the release
+contract pins that path (`core::release::INSTALL_PATHS`), so wrapping the PNG in
+an SVG keeps the install layout and both PKGBUILDs unchanged.
+`packaging/embed-icon.sh` regenerates the SVG from the PNG. The window and tray
+icons decode the same PNG at runtime (`crates/app/src/icon.rs`), so the menu, the
+window and the tray show one mark.
 
 ## Behaviour once installed
 
