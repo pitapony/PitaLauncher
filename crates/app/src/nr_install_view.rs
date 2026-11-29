@@ -55,9 +55,6 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
     let mut picked = use_signal(String::new);
     let mut status = use_signal(String::new);
 
-    let default_package = default_package_path(&plan);
-    let mut package = use_signal(|| default_package.to_string_lossy().into_owned());
-
     let mut terminal = use_signal(|| None::<Terminal>);
     let mut inputs = use_signal(|| None::<TerminalInputs>);
     let mut typed = use_signal(String::new);
@@ -148,34 +145,40 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
     };
 
     let install_entry = entry.clone();
+    let install_plan = plan.clone();
     let install = move |_| {
         let Some(exe) = install_entry.game.exe.clone() else {
             status.set(t("nr.no_exe_install").to_string());
             return;
         };
         let form_value = form.read().clone();
-        let package_dir = std::path::PathBuf::from(package.read().as_str());
-        match nr_install::plan(&form_value, &package_dir, &exe) {
-            Ok(plan) => {
-                let Some(sender) = (*events.read()).clone() else {
-                    return;
-                };
-                let label = runner::title(install_entry.title());
-                let run = terminal::next_run();
-                let started = runner::spawn(run, plan, sender);
-                captured.set(Some(Arc::clone(&started.captured)));
-                inputs.set(Some(started.inputs));
-                terminal.set(Some(Terminal::new(run, label)));
-                status.set(String::new());
-            }
-            Err(error) => status.set(error.to_string()),
-        }
+        // The package is downloaded into its per-release cache directory; the
+        // installer is composed and started only once it is on disk, so the
+        // download and the install stream on the one sheet. No package
+        // directory to point at: it fetches and verifies the pin itself.
+        let request = runner::InstallRequest {
+            pin: install_plan.pin.clone(),
+            package_dir: default_package_path(&install_plan),
+            form: form_value,
+            exe,
+        };
+        let Some(sender) = (*events.read()).clone() else {
+            return;
+        };
+        let label = runner::title(install_entry.title());
+        let run = terminal::next_run();
+        let started = runner::spawn_install(run, request, sender);
+        captured.set(Some(Arc::clone(&started.captured)));
+        inputs.set(Some(started.inputs));
+        terminal.set(Some(Terminal::new(run, label)));
+        status.set(String::new());
     };
 
     // Uninstall prefers upstream's own `remove` route (it knows files our
     // manifest cannot); when that is not on disk, the launcher's manifest
     // restores the tree. The check and the report are `platform::nr_uninstall`'s.
     let uninstall_entry = entry.clone();
+    let uninstall_plan = plan.clone();
     let uninstall = move |_| {
         let Some(exe) = uninstall_entry.game.exe.clone() else {
             status.set(t("nr.no_exe_uninstall").to_string());
@@ -185,7 +188,7 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
             .parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| exe.clone());
-        let package_dir = std::path::PathBuf::from(package.read().as_str());
+        let package_dir = default_package_path(&uninstall_plan);
         match nr_uninstall::strategy(&package_dir, &game_dir) {
             Strategy::UpstreamRemove => match nr_uninstall::remove_plan(&package_dir, &game_dir) {
                 Ok(plan) => {
@@ -219,7 +222,6 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
     // -- render ------------------------------------------------------------
 
     let current = form.read().clone();
-    let package_text = package.read().clone();
     let scan_snapshot = scanned.read().clone();
     let status_text = status.read().clone();
     let picked_text = picked.read().clone();
@@ -353,17 +355,15 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
             }
 
             div {
-                style: "display:flex;align-items:center;gap:8px;",
-                span { style: "font-size:var(--text-caption);color:var(--text-muted);", {t("nr.package")} }
-                input {
-                    value: "{package_text}",
-                    oninput: move |event| package.set(event.value()),
-                    style: "flex:1;padding:7px 10px;border-radius:8px;border:1px solid #2c2c38;background:#14141b;color:var(--text-secondary);font-family:monospace;font-size:var(--text-micro);outline:none;",
-                }
+                style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
                 button {
                     onclick: install,
                     style: "{button_style(true)}",
                     {t("nr.install")}
+                }
+                span {
+                    style: "font-size:var(--text-micro);color:var(--text-muted);",
+                    {t("nr.download_hint")}
                 }
             }
 

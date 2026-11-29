@@ -4342,13 +4342,16 @@ dependencies = [
  "pitagames-input",
  "pitagames-metadata",
  "pitagames-mods",
+ "pitagames-net",
  "pitagames-platform",
  "pitagames-repair",
  "pitagames-secrets",
  "pitagames-stores",
+ "serde_json",
  "tempfile",
  "time",
  "tokio",
+ "zip",
 ]
 
 [[package]]

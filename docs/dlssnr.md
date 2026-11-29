@@ -250,7 +250,8 @@ pitagames-cli nr                                     # this machine, no game
 pitagames-cli nr --game steam 1091500                # with a curated entry
 pitagames-cli nr --root /path/to/fixture/sys --json  # a fixture GPU tree
 pitagames-cli nr --resolution 4k --vram 8            # the preset and cost
-pitagames-cli nr --fetch /path/to/fixture --dest /tmp/nr   # verify the pin offline
+pitagames-cli nr --fetch --dest /tmp/nr              # download the pin for real
+pitagames-cli nr --fetch --fixture /path/to/fixture --dest /tmp/nr  # verify it offline
 ```
 
 ```
@@ -262,8 +263,11 @@ Model scale: 100 % at 4K (≈12.7 ms, 2.6 GB)
 ```
 
 `--json` prints `{ "gpu": …, "verdict": …, "resolution": …, "model_scale": …,
-"cost": … }`. `--fetch <dir>` loads the resolved pin's `release.json` and asset
-from a fixture directory, so the whole fetch → verify → unpack runs offline.
+"cost": … }`. `--fetch` downloads the resolved pin through the production HTTP
+client ([`pitagames-net`](v1-fetcher.md)) and unpacks it into `--dest`; add
+`--fixture <dir>` (the pin's `release.json` and asset) to run the whole
+fetch → verify → unpack pipeline offline. A digest that is not the pin is
+refused either way.
 
 ## The ini surface, the Proton choice and the merged env
 
@@ -313,11 +317,12 @@ reason string and naming every shipped pin.
 
 ## Known issues
 
-- **Not run against a real release or GPU.** The digests ship as placeholders
-  until the pins are first fetched against the real hosts, because the live HTTP
-  `Fetcher` is still ticket #12's open item; `pitagames-cli nr` on the RX 9070 is
-  the check once a target machine is reachable. `mods::release` refuses a byte
-  stream that does not match the pin, so a placeholder can never install.
+- **Not run against a real release or GPU.** The live HTTP `Fetcher` is in
+  (`pitagames-net`, ticket #47/#50), but the pins have not been fetched against
+  the real hosts yet, so the digests may still be placeholders;
+  `pitagames-cli nr --fetch --dest` on the RX 9070 is the check once a target
+  machine is reachable. `mods::release` refuses a byte stream that does not match
+  the pin, so a placeholder can never install.
 - **The cost figures are the plan's estimates, not measurements.** The per-scale
   scaling is a model (cost ∝ `model_scale²`), and the 50 % 4K fork figure lands
   near the plan's ≈16 ms rather than on it.
@@ -365,9 +370,9 @@ silently substituted:
   and `platform::nr_install` only ever installs the `optiscaler` route.
 - **32-bit (i686) NR packages.** v1 ships x86_64 only; a 32-bit game is hidden
   with `NR_32BIT`.
-- **The live HTTP fetcher** (ticket #12's open item). v1's tests and
-  `pitagames-cli nr --fetch` drive the fetch → verify → unpack pipeline from a
-  fixture directory with no network.
+- **A streaming or progress-reporting fetcher.** The download seam is
+  whole-body (`get(url) -> Vec<u8>`), so a fetch buffers the whole asset; the
+  size cap bounds it. See `docs/v1-fetcher.md` for the recorded limit.
 - **The RDNA 3 int4 Vulkan layer.** v1 exposes only the `[Int4Mixed]` ini
   switch; the layer itself is post-v1.
 - **The full upstream ini surface.** v1 exposes only the shipped allowlist

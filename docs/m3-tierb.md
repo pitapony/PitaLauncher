@@ -92,16 +92,19 @@ pre-install value.
 
 ```bash
 pitagames-cli mods tierb <target> --fixture <dir> [--staging <dir>] [--set Section.Key=Value]... [--json]
+pitagames-cli mods tierb <target> --pin <file> --staging <dir> [--set Section.Key=Value]... [--json]
 pitagames-cli mods tierb <target> --uninstall [--json]
 ```
 
 `<target>` is the game executable or install directory. `--fixture` is the same
 release fixture `mods release` uses (`fixture.json` + `release.json` + the
-archive), so the whole fetch → verify → unpack pipeline runs offline. `--set`
-patches an `OptiScaler.ini` value. The printed result names the exe dir, the
-chosen DLL and the env vector; the `--json` payload carries `env` as an array of
-`[key, value]` pairs. `--uninstall` restores from the manifest and exits non-zero
-when the tree hash does not return.
+archive), so the whole fetch → verify → unpack pipeline runs offline;
+alternatively `--pin <file>` is a `PinnedRelease` JSON that is downloaded through
+the production HTTP client ([`pitagames-net`](v1-fetcher.md), ticket #47) into
+`--staging`. `--set` patches an `OptiScaler.ini` value. The printed result names
+the exe dir, the chosen DLL and the env vector; the `--json` payload carries
+`env` as an array of `[key, value]` pairs. `--uninstall` restores from the
+manifest and exits non-zero when the tree hash does not return.
 
 ## Verification
 
@@ -138,11 +141,14 @@ uninstall back to the original hash, and the wrong-pin refusal.
 
 - **Not driven against a real OptiScaler release or a real game.** The archive
   layout (`OptiScaler.dll` / `OptiScaler.ini` / `OptiScaler/` at the root) is the
-  shape upstream publishes; the fixture is hand-built. The shipped pin registry
-  and the first real fetch are M3 (#24).
+  shape upstream publishes; the fixture is hand-built. The CLI can now download a
+  release for real (`--pin <file>`), but no real fetch has been run yet, and the
+  shipped pin registry is still M3/M3.5 (#24).
 - **The pin is a caller parameter, not shipped data.** `deploy` verifies whatever
-  `PinnedRelease` it is given; the tool-pin registry (a shipped `Release` pin
-  with a user-override dir) is M3/M3.5 and is deliberately not in this slice.
+  `PinnedRelease` it is given; the CLI takes it from a fixture's `fixture.json`
+  or a `--pin <file>` for a live download. The tool-pin registry (a shipped
+  `Release` pin with a user-override dir) is M3/M3.5 and is deliberately not in
+  this slice.
 - **No graphics-screen wiring.** `crates/app` is untouched; the deploy is offered
   through the CLI only. Reading the resulting env into `platform::envc`, the
   "Apply & verify" flow and the pre-flight conflict scan are #24.
