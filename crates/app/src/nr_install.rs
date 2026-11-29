@@ -149,11 +149,18 @@ struct PackageInstallDriver {
 
 impl PackageInstallDriver {
     fn phase(&self) -> Phase {
-        *self.phase.lock().expect("the phase lock is not poisoned")
+        match self.phase.lock() {
+            Ok(phase) => *phase,
+            // A poisoned lock means a thread panicked holding it; the run is
+            // already failing, so stop rather than panic again.
+            Err(_) => Phase::Done,
+        }
     }
 
     fn set_phase(&self, phase: Phase) {
-        *self.phase.lock().expect("the phase lock is not poisoned") = phase;
+        if let Ok(mut slot) = self.phase.lock() {
+            *slot = phase;
+        }
     }
 
     /// The installer, once the package is on disk.
