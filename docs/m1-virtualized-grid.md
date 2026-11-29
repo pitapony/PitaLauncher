@@ -16,11 +16,14 @@ of overscan) are mounted.
 
 Framework-free and unit-testable without a webview.
 
-- `GridGeometry::for_width(viewport_width)` fits as many `TILE_MIN_WIDTH`
-  (220 px) columns as the content width allows, then grows the tiles to fill
-  the leftovers. It returns `columns`, `tile_width` and `row_height`
-  (tile height + `ROW_GAP`). A zero/unknown width falls back to one column so
-  the first paint still draws something.
+- `GridGeometry::for_shell(shell, viewport_width, display_scale)` fits as many
+  tile-floor columns as the content width allows, then grows the tiles to fill the
+  leftovers. The floor is `TILE_MIN_WIDTH` (220 px) for the desktop shell and the
+  larger `TILE_MIN_WIDTH_CONSOLE` (320 px) for the console one, and it is
+  multiplied by the display scale (1.0 at 1080p; see `docs/m2.5-shells.md`), so
+  the 10-foot tile count holds on a 4K panel. It returns `columns`, `tile_width`
+  and `row_height` (tile height + `ROW_GAP`). A zero/unknown width falls back to
+  one column so the first paint still draws something.
 - `window(item_count, geometry, scroll_top, viewport_height, overscan)`
   returns a `GridWindow`:
   - `first_row` / `last_row` (half-open),

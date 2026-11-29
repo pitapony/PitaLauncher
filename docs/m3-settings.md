@@ -110,8 +110,8 @@ picked up without opening Settings.
 ## Known limits
 
 - The monitor picker (`[ui.display] monitor`) is not on the screen yet: monitor
-  handles only exist after the window is built, and 4K/HiDPI placement is the
-  deferred pass (`docs/m2.5-shells.md`).
+  handles only exist after the window is built. The preference itself is honoured
+  at startup, with the HiDPI scale pass, in `docs/m2.5-shells.md`.
 - The wrapper default is a starting point only; there is no per-store default.
 - The runtime paths are informational — the CLI's `prefix`/`proton`/`disk`
   commands are still where a path override is set.
