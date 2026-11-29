@@ -53,7 +53,7 @@ directories is safe — they hold the launcher's cache and settings, not your
 games:
 
 ```bash
-# Quit PitaGames first (the single-instance lock must be free).
+# Quit Pita Launcher first (the single-instance lock must be free).
 rm -rf ~/.config/pitagames ~/.local/share/pitagames
 
 # Build and install the package (pulls the WebKitGTK/GTK runtime stack).
@@ -179,7 +179,7 @@ A TV is the one thing neither in-house machine has, so a tester with a TV is the
 only way a TV claim can be checked. The canonical checklist lives at the end of
 [`docs/console-mode.md`](console-mode.md#tv-checklist-not-yet-run); run every
 line there and record the result beside it. That checklist also carries the
-**console session** (pick `PitaGames (console)` at the login screen) with its
+**console session** (pick `Pita Launcher (console)` at the login screen) with its
 resolution/HDR/VRR/overscan/focus-return lines, and the **EAC-entry** block (our
 processes are user-space and run on the entry, DKMS modules do not —
 `docs/eac-v2.md`).
