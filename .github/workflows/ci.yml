@@ -75,8 +75,11 @@ jobs:
       # cannot show 60 fps and its cold start is not the machine's. Cold start
       # and frame time are recorded in the report; both are asserted on hardware
       # (`scripts/perf-smoke.sh --require cold-start,frame-time,memory`).
+      # Memory is asserted against a 1 GiB container regression guard, not the
+      # 300 MiB hardware budget: WebKit's process floor under Xvfb cannot meet
+      # 300 MiB. The report prints both ceilings. See docs/m4-perf-budgets.md.
       - name: Performance budget (container)
         env:
           # No user namespaces in the runner container.
           WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
-        run: scripts/perf-smoke.sh --require memory
+        run: scripts/perf-smoke.sh --require memory --memory-ceiling 1GiB
