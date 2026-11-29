@@ -16,7 +16,10 @@
 //! `Hidden(reason)` verdict and one reason string per field. M4 adds
 //! [`proton_update`]: opt-in, pinned GE-Proton builds fetched through
 //! `mods::release` into our own `proton/` directory, which [`proton`]
-//! discovery already scans. v1.1 adds [`power`]: suspend, restart, shutdown
+//! discovery already scans. The v1 closeout adds [`helixsr`]: the HelixSR
+//! release zip is pinned (shipped + user data) and verified by the shared
+//! fetcher before upstream's own installer ever runs. v1.1 adds [`power`]:
+//! suspend, restart, shutdown
 //! and end-session over logind's D-Bus API, behind a trait so the real backend
 //! (Linux-only) and its fake share one seam.
 
@@ -27,6 +30,7 @@ pub mod disk;
 pub mod eac;
 pub mod envc;
 pub mod gpu;
+pub mod helixsr;
 pub mod hints;
 pub mod launch;
 pub mod logs;
@@ -65,6 +69,7 @@ pub use envc::{
 // `detect` stays namespaced (`gpu::detect`) so it cannot collide with
 // `anticheat::detect`.
 pub use gpu::{GpuArch, GpuProbe, GpuProfile, GpuVendor, HdrSupport, arch_for};
+pub use helixsr::{HelixsrPin, HelixsrRegistry, RegistryError as HelixsrRegistryError};
 pub use hints::{
     HintData, HintError, HintSet, InGameHint, InjectionMode, ModeHints, hints_for, mode_of, set_for,
 };

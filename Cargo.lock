@@ -4376,6 +4376,7 @@ dependencies = [
  "pitagames-db",
  "pitagames-metadata",
  "pitagames-mods",
+ "pitagames-net",
  "pitagames-platform",
  "pitagames-repair",
  "pitagames-secrets",

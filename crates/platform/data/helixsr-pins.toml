@@ -1,0 +1,22 @@
+# Shipped HelixSR pins (ticket #51).
+#
+# HelixSR is the upscaler intended for the RX 5700 XT (RDNA 1) and offered as
+# `experimental` on RDNA 4 (ADR-0004). The launcher only ever runs upstream's
+# own `helixsr-setup.sh`; what it pins here is the **release zip** it downloads
+# and SHA-256-verifies before a byte lands (ADR-0024). Upstream's installer
+# fetches and builds its own NVIDIA/AMD inputs on first run — never reimplemented,
+# never bundled or redistributed.
+#
+# `source` is `github`. `project` is the stable identity a user override keys on:
+# a user file replacing the shipped pin for the same project lets a user move to a
+# newer release without waiting for a PitaGames update. The archive's SHA-256 is
+# checked against `sha256` before it is unpacked, so a moved tag or a swapped asset
+# is refused. A user replaces a pin in
+# `<XDG_CONFIG_HOME>/pitagames/helixsr/pins.toml`.
+
+[[pins]]
+source = "github"
+project = "lonewolf0622/HelixSR"
+tag = "v3.4.1"
+asset = "HelixSR-3.4.1.zip"
+sha256 = "31ab3fcee0aa385712c123c6717dc579c60aeaeff40f705dbe91753f96ac46da"
