@@ -27,6 +27,7 @@ use pitagames_mods::ini::{IniSetting, IniSurface};
 use pitagames_mods::release::{MapFetcher, PinnedRelease};
 use pitagames_mods::tierb;
 use pitagames_mods::{ModManifest, RestoreReport, VerifyReport};
+use pitagames_net::HttpFetcher;
 use pitagames_platform::anticheat::{
     AnticheatScan, AnticheatSource, EffectiveAnticheat, GateDecision,
 };
@@ -35,6 +36,7 @@ use pitagames_platform::compat::{CompatDb, CompatEntry};
 use pitagames_platform::disk;
 use pitagames_platform::eac::{self, EacProbe, EacReadiness, EacVerdict};
 use pitagames_platform::gpu::{self, GpuProbe, GpuProfile, HdrSupport};
+use pitagames_platform::helixsr::{self, HelixsrPin, HelixsrRegistry};
 use pitagames_platform::launch as handoff;
 use pitagames_platform::launch::{Outcome, Prepared};
 use pitagames_platform::logs as log_files;
@@ -97,6 +99,7 @@ fn run() -> Result<()> {
         "gpu" => gpu(&args.collect::<Vec<_>>()),
         "capability" => capability(&args.collect::<Vec<_>>()),
         "nr" => nr(&args.collect::<Vec<_>>()),
+        "helixsr" => helixsr(&args.collect::<Vec<_>>()),
         "support" => support(&args.collect::<Vec<_>>()),
         "compat" => compat(&args.collect::<Vec<_>>()),
         "anticheat" => anticheat(&args.collect::<Vec<_>>()),
@@ -1603,6 +1606,266 @@ fn nr_usage() -> String {
      dlssnr_min_version are each hidden with a reason; see docs/dlssnr.md. --fetch\n\
      reads a fixture (release.json + the pinned asset) so the fetch → verify →\n\
      unpack pipeline runs with no network; a wrong digest is refused."
+        .to_string()
+}
+
+// -- helixsr ----------------------------------------------------------------
+
+/// Show the pinned HelixSR release, or fetch, SHA-256-verify and unpack it.
+///
+/// HelixSR is a single upstream project; the launcher pins its **release zip** in
+/// shipped data (and a user override) and never reimplements upstream's installer.
+/// Without a subcommand it prints the resolved pin. `helixsr fetch` downloads that
+/// pin — over the network with [`HttpFetcher`], or from a fixture with
+/// `--fixture <dir>` — verifies its SHA-256 and unpacks it, refusing a digest
+/// mismatch before anything lands.
+fn helixsr(args: &[String]) -> Result<()> {
+    if args.first().map(String::as_str) == Some("fetch") {
+        return helixsr_fetch(&args[1..]);
+    }
+
+    let parsed = parse_helixsr_args(args)?;
+    if parsed.help {
+        println!("{}", helixsr_usage());
+        return Ok(());
+    }
+
+    let registry = helixsr_registry(parsed.pin.as_deref())?;
+    let Some(pin) = registry.pin() else {
+        if parsed.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "pins": [] }))?
+            );
+        } else {
+            println!("No HelixSR release is pinned.");
+        }
+        return Ok(());
+    };
+
+    if parsed.json {
+        let payload = serde_json::json!({ "pin": pin, "pinned": pin.pinned() });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("HelixSR pin:");
+        println!("  source     {}", pin.source.label());
+        println!("  project    {}", pin.project);
+        println!("  tag        {}", pin.tag);
+        println!("  asset      {}", pin.asset);
+        println!("  sha256     {}", pin.sha256);
+        println!(
+            "\nFetch it with `pitagames-cli helixsr fetch --dest <dir>` \
+             (or `--fixture <dir>` to verify a fixture offline)."
+        );
+    }
+    Ok(())
+}
+
+/// Fetch, verify and unpack the pinned HelixSR zip into `--dest`.
+fn helixsr_fetch(args: &[String]) -> Result<()> {
+    let parsed = parse_helixsr_fetch_args(args)?;
+    if parsed.help {
+        println!("{}", helixsr_fetch_usage());
+        return Ok(());
+    }
+
+    let registry = helixsr_registry(parsed.pin.as_deref())?;
+    let pin = registry
+        .pin()
+        .context("no HelixSR release is pinned")?
+        .clone();
+
+    let dest = match &parsed.dest {
+        Some(dest) => dest.clone(),
+        // A fixture has an obvious destination beside it; a real download must
+        // say where to unpack rather than guess a location.
+        None => match &parsed.fixture {
+            Some(fixture) => fixture.join("unpacked"),
+            None => bail!(
+                "`--dest <dir>` is required to unpack the HelixSR package\n\n{}",
+                helixsr_fetch_usage()
+            ),
+        },
+    };
+
+    let report = match &parsed.fixture {
+        Some(fixture) => {
+            let fetcher = helixsr_release_fixture(&pin, fixture)?;
+            pin.fetch_and_unpack(&fetcher, &dest)
+        }
+        None => pin.fetch_and_unpack(&HttpFetcher::new(), &dest),
+    }
+    .with_context(|| format!("cannot fetch {}", pin.asset))?;
+
+    if parsed.json {
+        let payload = serde_json::json!({
+            "asset": report.asset,
+            "sha256": report.sha256,
+            "archive": report.kind.label(),
+            "dest": report.dest,
+            "files": report.files,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "Fetched `{}` (sha256 {}) → {} file(s) in {}",
+            report.asset,
+            report.sha256,
+            report.files.len(),
+            report.dest.display()
+        );
+    }
+    Ok(())
+}
+
+/// The HelixSR registry: an explicit pin file, else the shipped + user one.
+fn helixsr_registry(explicit: Option<&Path>) -> Result<HelixsrRegistry> {
+    match explicit {
+        Some(path) => {
+            HelixsrRegistry::load(path).with_context(|| format!("cannot read {}", path.display()))
+        }
+        None => HelixsrRegistry::effective(helixsr::default_user_path().as_deref())
+            .context("cannot read the HelixSR pin registry"),
+    }
+}
+
+/// A [`MapFetcher`] over a `mods release`-shaped fixture for the HelixSR pin.
+///
+/// The directory holds `release.json` (the GitHub API body) and the pinned asset
+/// under its name, so a whole fetch → verify → unpack run needs no network.
+fn helixsr_release_fixture(pin: &HelixsrPin, fixture: &Path) -> Result<MapFetcher> {
+    if !fixture.is_dir() {
+        bail!("{} is not a directory", fixture.display());
+    }
+    let release_path = fixture.join("release.json");
+    let body = fs::read(&release_path)
+        .with_context(|| format!("cannot read {}", release_path.display()))?;
+    let release = pin
+        .source
+        .parse(std::str::from_utf8(&body).context("release.json is not UTF-8")?)
+        .with_context(|| format!("cannot parse {}", release_path.display()))?;
+    let asset = release.asset(&pin.asset).with_context(|| {
+        format!(
+            "{} lists no asset named `{}`",
+            release_path.display(),
+            pin.asset
+        )
+    })?;
+    let archive_path = fixture.join(&pin.asset);
+    Ok(MapFetcher::new()
+        .with(pin.source.release_url(&pin.project, &pin.tag), body)
+        .with(
+            asset.url.clone(),
+            fs::read(&archive_path)
+                .with_context(|| format!("cannot read {}", archive_path.display()))?,
+        ))
+}
+
+/// Parsed `helixsr` arguments.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HelixsrArgs {
+    pin: Option<PathBuf>,
+    json: bool,
+    help: bool,
+}
+
+fn parse_helixsr_args(args: &[String]) -> Result<HelixsrArgs> {
+    let mut parsed = HelixsrArgs::default();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--pin" => parsed.pin = Some(PathBuf::from(flag_value(args, &mut index, arg)?)),
+            "--json" => parsed.json = true,
+            "-h" | "--help" => parsed.help = true,
+            other if other.starts_with("--pin=") => {
+                let value = after_eq(other);
+                if value.is_empty() {
+                    bail!("--pin requires a path");
+                }
+                parsed.pin = Some(PathBuf::from(value));
+            }
+            other => bail!(
+                "unexpected argument `{other}` for `helixsr`\n\n{}",
+                helixsr_usage()
+            ),
+        }
+        index += 1;
+    }
+    Ok(parsed)
+}
+
+/// Parsed `helixsr fetch` arguments.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HelixsrFetchArgs {
+    pin: Option<PathBuf>,
+    dest: Option<PathBuf>,
+    fixture: Option<PathBuf>,
+    json: bool,
+    help: bool,
+}
+
+fn parse_helixsr_fetch_args(args: &[String]) -> Result<HelixsrFetchArgs> {
+    let mut parsed = HelixsrFetchArgs::default();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--pin" => parsed.pin = Some(PathBuf::from(flag_value(args, &mut index, arg)?)),
+            "--dest" => parsed.dest = Some(PathBuf::from(flag_value(args, &mut index, arg)?)),
+            "--fixture" => parsed.fixture = Some(PathBuf::from(flag_value(args, &mut index, arg)?)),
+            "--json" => parsed.json = true,
+            "-h" | "--help" => parsed.help = true,
+            other if other.starts_with("--pin=") => {
+                parsed.pin = Some(PathBuf::from(after_eq(other)));
+            }
+            other if other.starts_with("--dest=") => {
+                parsed.dest = Some(PathBuf::from(after_eq(other)));
+            }
+            other if other.starts_with("--fixture=") => {
+                parsed.fixture = Some(PathBuf::from(after_eq(other)));
+            }
+            other => bail!(
+                "unexpected argument `{other}` for `helixsr fetch`\n\n{}",
+                helixsr_fetch_usage()
+            ),
+        }
+        index += 1;
+    }
+    Ok(parsed)
+}
+
+fn helixsr_usage() -> String {
+    "USAGE:\n    \
+     pitagames-cli helixsr [--pin <file>] [--json]\n    \
+     pitagames-cli helixsr fetch [--pin <file>] [--dest <dir>] [--fixture <dir>] [--json]\n\n\
+     SUBCOMMANDS:\n    \
+     fetch                  Download, SHA-256-verify and unpack the pinned HelixSR zip\n\n\
+     OPTIONS:\n    \
+     --pin <file>           Use this pin file instead of the shipped + user one\n    \
+     --dest <dir>           Where fetch unpacks (required for a real download)\n    \
+     --fixture <dir>        Fetch from a fixture instead of the network: release.json + <asset>\n    \
+     --json                 Print the result as JSON\n    \
+     -h, --help             Show this help\n\n\
+     HelixSR is one project (lonewolf0622/HelixSR) pinned in shipped data\n\
+     (crates/platform/data/helixsr-pins.toml) with a user override at\n\
+     <config>/pitagames/helixsr/pins.toml. The launcher only ever downloads and\n\
+     verifies the zip; upstream's own installer fetches and builds its NVIDIA/AMD\n\
+     inputs. A digest that is not the pin is refused before anything is unpacked."
+        .to_string()
+}
+
+fn helixsr_fetch_usage() -> String {
+    "USAGE:\n    pitagames-cli helixsr fetch [--pin <file>] [--dest <dir>] [--fixture <dir>] [--json]\n\n\
+     OPTIONS:\n    \
+     --pin <file>           Use this pin file instead of the shipped + user one\n    \
+     --dest <dir>           Where the package unpacks (default with --fixture: <dir>/unpacked)\n    \
+     --fixture <dir>        Fetch from a fixture instead of the network: release.json + <asset>\n    \
+     --json                 Print the result as JSON\n    \
+     -h, --help             Show this help\n\n\
+     The pinned zip is SHA-256-verified before it is unpacked, so a tampered or\n\
+     wrong asset never lands. Without --fixture the download uses the live HTTP\n\
+     client (pitagames-net::HttpFetcher); a wrong digest is refused either way."
         .to_string()
 }
 
@@ -9297,7 +9560,7 @@ fn usage() -> String {
     format!(
         "pitagames-cli — developer CLI for PitaGames\n\n{}\n\n{}",
         "USAGE:\n    pitagames-cli <command> [options]\n    pitagames-cli --version",
-        "COMMANDS:\n    scan       Scan installed Steam games\n    install    Ask Steam to install a game, then poll the appmanifest\n    metadata   Fetch Steam store metadata for appids (live, uncached)\n    proton     List the Proton builds; `proton update` fetches a pinned one\n    gpu        Report the detected GPU, its architecture and VRAM\n    capability Report which graphics options this machine may offer\n    nr         Resolve the neural-rendering backend, its pin and cost preset\n    compat     List or validate the shipped compatibility database\n    anticheat  Detect a game's anti-cheat and show the injection gate\n    eac        Report EAC Linux v2 readiness and the game's verdict\n    profile    Show the compiled shim profile for one Steam appid\n    logs       List or tail the PitaGames log directory\n    import     List the games Heroic, Lutris and Bottles have installed\n    prefix     Show one non-Steam game's Wine/Proton prefix and umu env\n    disk       Report free space and check it against an install size\n    perf       Check a performance measurement against the plan's budgets\n    mods       Show a mod manifest, or run the release/ini/capture primitives\n    repair     Re-check mod trees, restore Steam config and check the database\n    history    List (or clear) the launch history PitaGames recorded\n    launch     Compose (and optionally run) one non-Steam game through umu\n    stores     Show each CLI store's status, updates, apply one update, or sync\n    desktop-entry  Print, install or remove the launcher's .desktop entry\n    session    Print, install or remove the console session entry + unit\n    activate   Ask a running PitaGames to come to the front\n    launch-options  Read, set, shim or restore one game's Steam launch options\n    compat-tool  Read, force, clear or restore one game's compatibility tool\n    steam-account  Read or manage the Steam Web API key and the owned-games list\n    epic       Epic Games Store through legendary (status, list, install, verify, launch)\n    amazon     Amazon Games through nile (status, list, installed, sync, install, verify, launch)\n    gog        GOG through lgogdownloader + gogdl (status, list, auth, install, verify, launch)\n\n         Run `pitagames-cli <command> --help` for command options."
+        "COMMANDS:\n    scan       Scan installed Steam games\n    install    Ask Steam to install a game, then poll the appmanifest\n    metadata   Fetch Steam store metadata for appids (live, uncached)\n    proton     List the Proton builds; `proton update` fetches a pinned one\n    gpu        Report the detected GPU, its architecture and VRAM\n    capability Report which graphics options this machine may offer\n    nr         Resolve the neural-rendering backend, its pin and cost preset\n    helixsr    Print the pinned HelixSR release, or fetch, verify and unpack it\n    compat     List or validate the shipped compatibility database\n    anticheat  Detect a game's anti-cheat and show the injection gate\n    eac        Report EAC Linux v2 readiness and the game's verdict\n    profile    Show the compiled shim profile for one Steam appid\n    logs       List or tail the PitaGames log directory\n    import     List the games Heroic, Lutris and Bottles have installed\n    prefix     Show one non-Steam game's Wine/Proton prefix and umu env\n    disk       Report free space and check it against an install size\n    perf       Check a performance measurement against the plan's budgets\n    mods       Show a mod manifest, or run the release/ini/capture primitives\n    repair     Re-check mod trees, restore Steam config and check the database\n    history    List (or clear) the launch history PitaGames recorded\n    launch     Compose (and optionally run) one non-Steam game through umu\n    stores     Show each CLI store's status, updates, apply one update, or sync\n    desktop-entry  Print, install or remove the launcher's .desktop entry\n    session    Print, install or remove the console session entry + unit\n    activate   Ask a running PitaGames to come to the front\n    launch-options  Read, set, shim or restore one game's Steam launch options\n    compat-tool  Read, force, clear or restore one game's compatibility tool\n    steam-account  Read or manage the Steam Web API key and the owned-games list\n    epic       Epic Games Store through legendary (status, list, install, verify, launch)\n    amazon     Amazon Games through nile (status, list, installed, sync, install, verify, launch)\n    gog        GOG through lgogdownloader + gogdl (status, list, auth, install, verify, launch)\n\n         Run `pitagames-cli <command> --help` for command options."
     )
 }
 
@@ -12964,5 +13227,97 @@ GPU0:
         assert_eq!(parsed.memory, Some(123));
         assert!(parse_perf_args(&["--memory".to_string()]).is_err());
         assert!(parse_perf_args(&["--memory".to_string(), "lots".to_string()]).is_err());
+    }
+
+    #[test]
+    fn helixsr_prints_and_fetches_a_pinned_fixture() {
+        use sha2::{Digest as _, Sha256};
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // A HelixSR-shaped zip: the scaler plus upstream's setup script.
+        let archive = {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut writer = zip::ZipWriter::new(&mut cursor);
+                writer
+                    .start_file(
+                        "HelixSR-Scaler/helixsr.dll",
+                        zip::write::SimpleFileOptions::default(),
+                    )
+                    .unwrap();
+                writer.write_all(b"the scaler").unwrap();
+                writer.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        let digest = format!("{:x}", Sha256::digest(&archive));
+
+        let fixture = temp.path().join("fixture");
+        fs::create_dir_all(&fixture).unwrap();
+        fs::write(fixture.join("HelixSR-9.9.9.zip"), &archive).unwrap();
+        fs::write(
+            fixture.join("release.json"),
+            serde_json::json!({
+                "tag_name": "v9.9.9",
+                "assets": [{
+                    "name": "HelixSR-9.9.9.zip",
+                    "browser_download_url": "https://dl.test/h.zip",
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let user = temp.path().join("pins.toml");
+        let write_registry = |digest: &str| {
+            fs::write(
+                &user,
+                format!(
+                    "[[pins]]\nsource = \"github\"\nproject = \"lonewolf0622/HelixSR\"\n\
+                     tag = \"v9.9.9\"\nasset = \"HelixSR-9.9.9.zip\"\nsha256 = \"{digest}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_registry(&digest);
+
+        let pin_arg = || vec!["--pin".to_string(), user.display().to_string()];
+
+        // Printing (plain and JSON) is the default and creates nothing.
+        let mut print = pin_arg();
+        helixsr(&print).unwrap();
+        print.push("--json".to_string());
+        helixsr(&print).unwrap();
+
+        // Fetch verifies the pin and unpacks into the destination.
+        let dest = temp.path().join("pkg");
+        let fetch = |dest: &std::path::Path| -> Vec<String> {
+            vec![
+                "--pin".to_string(),
+                user.display().to_string(),
+                "--dest".to_string(),
+                dest.display().to_string(),
+                "--fixture".to_string(),
+                fixture.display().to_string(),
+            ]
+        };
+        helixsr_fetch(&fetch(&dest)).unwrap();
+        assert!(dest.join("HelixSR-Scaler/helixsr.dll").is_file());
+
+        // A pin the bytes do not match is refused, and nothing lands.
+        let clean = temp.path().join("pkg2");
+        write_registry(&"0".repeat(64));
+        assert!(helixsr_fetch(&fetch(&clean)).is_err());
+        assert!(!clean.exists(), "a refused fetch must not create the dest");
+
+        assert!(helixsr(&["--bogus".to_string()]).is_err());
+        // `fetch` without --fixture or --dest refuses rather than hitting the
+        // network by accident.
+        assert!(helixsr_fetch(&pin_arg()).is_err());
+        // The dispatcher routes `helixsr fetch` to the fetch parser.
+        assert!(helixsr(&["--help".to_string()]).is_ok());
+        assert!(helixsr(&["fetch".to_string(), "--help".to_string()]).is_ok());
     }
 }
