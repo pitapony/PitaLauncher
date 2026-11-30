@@ -270,7 +270,7 @@ fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
 /// machine the probe could not read is honest about it.
 pub fn versions(gpu: Option<&GpuProfile>, proton: Option<&ProtonInstall>) -> String {
     let mut out = String::new();
-    out.push_str("PitaGames support bundle\n");
+    out.push_str("Pita Launcher support bundle\n");
 
     match gpu {
         Some(gpu) => {
