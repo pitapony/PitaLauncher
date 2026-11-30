@@ -62,6 +62,21 @@ verifier/unpacker) holds it again. The 2 GiB cap bounds the worst case. A
 streaming, progress-reporting fetcher is **deferred**; it would need a new seam,
 not a change to this one.
 
+### `unpack_zip` drops the Unix file mode (an extracted script is not executable)
+
+A second, separate limit lives in the unpacker, not the client:
+`mods::release::unpack_zip` writes each zip entry's bytes but **never restores its
+Unix mode**, so an extracted **script** arrives non-executable. Ticket #55 hit it
+with upstream's `helixsr-setup.sh`, which the HelixSR plan runs as a bare program
+resolved through `PATH`; the app adapter works around it by `chmod`-ing the script
+`0o755` before the run (`app::helixsr_install::make_setup_executable`, see
+[`docs/m3.5-helixsr.md`](m3.5-helixsr.md)). A script run through an explicit
+interpreter (`bash install.sh`) is unaffected today, but the gap is general: it
+affects **any** extracted script. The **better fix** is in `unpack_zip`: read
+`zip`'s `ZipFile::unix_mode()` and set it with `std::fs::set_permissions` (falling
+back to a sensible default) so every consumer gets a faithful tree; that is a
+change to `crates/mods`, deliberately not made in this documentation-only pass.
+
 ## Testing
 
 All behaviour is covered by a **test-only loopback server** built on

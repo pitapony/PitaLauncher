@@ -1,10 +1,11 @@
 # Mod manifests (`mods::manifest`) — one backup format for every mod
 
 Status: implemented and verified against `tempfile` trees on macOS and in
-`archlinux:latest`. Nothing consumes it yet — the Tier B OptiScaler deployment
-(M3), the HelixSR installer (M3) and the DLSSNR-AMD installer (M3.5) are the
-three systems it exists for, and M4's repair re-checks the same tree hashes. No
-real mod has been installed through it yet.
+`archlinux:latest`. The **HelixSR installer** (M3.5, ticket #53) is the first
+consumer — it derives its ledger with `record_after` and restores through the same
+`restore` — while the Tier B OptiScaler deployment (M3) and the DLSSNR-AMD
+installer (M3.5) are the other two systems it exists for, and M4's repair
+re-checks the same tree hashes. No real mod has been installed through it yet.
 
 ## Why this slice exists
 
@@ -38,6 +39,7 @@ pretending it succeeded.
 | `manifest::ModEntry` | one path: the hash of what the mod created and/or backed up |
 | `manifest::ModManifest` | the ledger: mod name, time, tree hashes, directories, entries |
 | `manifest::ModManifest::install` | hash → back up → write → hash → save the manifest |
+| `manifest::ModManifest::record_after` | the self-installing mod's shape: record the tree hash → run the installer → derive the ledger from its own record |
 | `manifest::ModManifest::restore` | verify backups, delete created, restore, compare tree hash |
 | `manifest::ModManifest::verify` | report every file that no longer matches, change nothing |
 | `manifest::ModError` / `ModIssue` / `VerifyReport` / `RestoreReport` | the failure and diagnostic shapes |
@@ -168,13 +170,17 @@ a `tempfile` tree, including a tampered backup failing both `--verify` and
 
 ## Known limits
 
-- **No consumer yet.** The three mod systems still install by hand (Tier B
-  OptiScaler), or not at all (HelixSR, DLSSNR); nothing calls `install`/`restore`
-  outside the tests. The first real caller is the M3 Tier B deployment.
+- **One consumer so far.** The HelixSR installer (`platform::helixsr_install`,
+  ticket #53) calls `record_after` and `restore`; the Tier B OptiScaler deployment
+  (M3) and the DLSSNR-AMD installer (M3.5) still install by hand or not at all, so
+  the first *file-based* caller is the M3 Tier B deployment. No real mod has been
+  installed through it yet.
 - **File-based installs only.** `install` copies files it is given. A mod whose
-  own installer writes the tree (HelixSR, DLSSNR) will need the record-after
-  shape: snapshot the pre-install hash, run the installer, then hash what it
-  created. That constructor is not in this slice.
+  own installer writes the tree (HelixSR, DLSSNR) uses the record-after shape:
+  snapshot the pre-install hash, run the installer, then record what it created.
+  That constructor is `ModManifest::record_after` (shipped in ticket #53; the
+  HelixSR installer is its first consumer — see
+  [`docs/m3.5-helixsr.md`](m3.5-helixsr.md)).
 - **Nothing verifies a mod's signature or origin.** The manifest proves *what*
   changed and that it can be undone; the SHA-256 release pin and "never
   redistribute" rules live in `mods::release` (ADR-0024), which is not here.

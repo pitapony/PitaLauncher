@@ -88,8 +88,8 @@ in `Cargo.toml` at 1.89 or higher.
 | `pitagames-db` | SQLite persistence: games / profiles / `game_metadata` / `owned_games`, the `launch_history` table, and the persisted install queue (migrations) | `docs/m2-launch-history.md`, `m4-crash-recovery.md` |
 | `pitagames-stores` | Steam VDF/ACF scan + writers, and the M2 backends (Epic/Amazon/GOG) on one shared PTY CLI driver; importers; install queue + installer | `docs/m2-cli-backend.md`, `m2-epic.md`, `m2-amazon.md`, `m2-gog.md`, `m2-importers.md`, `m2-store-sync.md`, `m2-store-installs.md`, `m2-cancel-install.md`, `m1-launch-options.md`, `m1-compat-tool.md` |
 | `pitagames-metadata` | Steam `appdetails` fetch + `IPlayerService/GetOwnedGames`, rate limiting, cache policy | `docs/m1-metadata.md`, `m1-owned-games.md` |
-| `pitagames-platform` | Host detection + compilation: Proton, GPU, compat DB, capability matrix, `envc`, prefixes/disk, launch hand-off, NR, EAC, power, logs, verify/support | `docs/m1-proton.md`, `m3-gpu.md`, `m3-capability.md`, `m3-tiera.md`, `m1-compat-db.md`, `dlssnr.md`, `m3.5-nr-*.md`, `eac-v2.md`, `m1-anticheat.md`, `m2-launch.md`, `m2-prefixes.md`, `v1.1-power.md`, `m1-diagnostics.md` |
-| `pitagames-mods` | Mod primitives: manifest + backup/restore, release fetch + SHA-256 verify, INI patch, launch-option capture, Tier B deploy, conflict scan | `docs/mods-manifest.md`, `mods-primitives.md`, `m3-tierb.md`, `m3-injection-slot.md` |
+| `pitagames-platform` | Host detection + compilation: Proton, GPU, compat DB, capability matrix, `envc`, prefixes/disk, launch hand-off, NR, HelixSR (pin/install/uninstall), EAC, power, logs, verify/support | `docs/m1-proton.md`, `m3-gpu.md`, `m3-capability.md`, `m3-tiera.md`, `m1-compat-db.md`, `dlssnr.md`, `m3.5-nr-*.md`, `m3.5-helixsr.md`, `m3.5-helixsr-uninstall.md`, `eac-v2.md`, `m1-anticheat.md`, `m2-launch.md`, `m2-prefixes.md`, `v1.1-power.md`, `m1-diagnostics.md` |
+| `pitagames-mods` | Mod primitives: manifest + backup/restore (file-based `install` and the record-after ledger), release fetch + SHA-256 verify, INI patch, launch-option capture, Tier B deploy, conflict scan | `docs/mods-manifest.md`, `mods-primitives.md`, `m3-tierb.md`, `m3-injection-slot.md` |
 | `pitagames-net` | The production network client behind `mods::release::Fetcher`: a blocking rustls HTTP fetch (User-Agent, redirects, timeout, response-size cap) mapping every failure to a `FetchError` | `docs/v1-fetcher.md` |
 | `pitagames-repair` | Repair installation and the local settings export | `docs/m4-repair.md` |
 | `pitagames-secrets` | The Steam Web API key chain (env → keyring → `0600` file) | `docs/m1-owned-games.md` |
@@ -100,7 +100,7 @@ in `Cargo.toml` at 1.89 or higher.
 | `pitagames-app` | The Dioxus GUI — **the only crate allowed to touch Dioxus/RSX** | `docs/console-mode.md`, `m2.5-home.md`, `m2.5-overlay.md`, `m2.5-safe-mode.md`, `m3-graphics.md`, `m3-settings.md`, `m2.5-console-library.md`, `v1-splash.md` |
 
 `pitagames-cli` subcommands: `scan`, `install`, `metadata`, `proton`, `gpu`, `capability`,
-`nr`, `support {verify,bundle}`, `compat`, `anticheat`, `eac`, `profile`, `logs`, `import`,
+`nr`, `helixsr`, `support {verify,bundle}`, `compat`, `anticheat`, `eac`, `profile`, `logs`, `import`,
 `prefix`, `disk`, `perf`, `mods {release,ini,capture,…}`, `repair`, `history`, `launch`,
 `stores {status,updates,sync,update}`, `desktop-entry`, `session`, `activate`,
 `launch-options`, `compat-tool`, `steam-account`, `epic`, `amazon`, `gog`.
@@ -179,11 +179,16 @@ Implemented and container-verified, all merged to `main`:
 - **M4** — updates on the install queue, repair + settings export, crash recovery,
   performance budgets, i18n, accessibility, release packaging and beta artifacts.
 - **v1.1** — the console session (gamescope + a systemd user unit) and logind power rows.
+- **v1 closeout (spec #46)** — the live release fetcher (`pitagames-net`, a blocking
+  rustls client behind the unchanged `mods::release::Fetcher`) and its retrofitted
+  consumers; the HelixSR orchestrator (pin, install, the record-derived ledger,
+  uninstall, and the Graphics panel); the startup splash; the 4K/HiDPI pass; and the
+  **Pita Launcher** display name, icon and accent.
 
 **Not hardware-validated** (ADR-0004): the M0 closer (`docs/M0-test.md` — one real Steam
-game with `DXVK_HUD=fps`), the graphics-validation paths, and the NR flow. No store backend
-has been driven against a real `legendary`/`nile`/`lgogdownloader`/`gogdl` yet; each slice's
-doc carries its own "not yet run against X" caveats.
+game with `DXVK_HUD=fps`), the graphics-validation paths, the NR flow, and the HelixSR
+flow. No store backend has been driven against a real `legendary`/`nile`/`lgogdownloader`/`gogdl`
+yet; each slice's doc carries its own "not yet run against X" caveats.
 
 **Next:** the M0 hardware closer — first in line as soon as either target machine is
 reachable. Release tagging, signatures, the AUR packages and the CachyOS repo proposal are
