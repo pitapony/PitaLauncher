@@ -17,7 +17,7 @@ use dioxus::prelude::*;
 use pitagames_core::AntiCheat;
 use pitagames_core::i18n::t;
 use pitagames_core::paths;
-use pitagames_core::profile::{NeuralRendering, Profile, ProtonRef};
+use pitagames_core::profile::{NeuralRendering, Profile, ProtonRef, Upscaler};
 use pitagames_core::ui::Shell;
 use pitagames_input::Action;
 use pitagames_platform::compat::{CompatDb, CompatEntry};
@@ -30,6 +30,7 @@ use crate::copy::CopyButton;
 use crate::detail::DbHandle;
 use crate::focus::{self, ActionChannel};
 use crate::graphics::{self, Control, DurableRevert, GraphicsEditor, OptionRow, Section};
+use crate::helixsr_install_view::HelixsrInstallPanel;
 use crate::library::GameEntry;
 use crate::nr_install_view::NrInstallPanel;
 use crate::persist;
@@ -396,6 +397,34 @@ pub fn Graphics(props: GraphicsProps) -> Element {
         _ => None,
     };
 
+    // The HelixSR panel's inputs, when the capability gates allow it: the
+    // resolved pin from the shipped + user registry, the modes the game
+    // curates, and the mode the entry preselects. The panel is the same one the
+    // capability matrix and the compiler consume, so it cannot disagree about
+    // whether HelixSR is offered.
+    let helixsr = match (gpu_snapshot.as_ref(), report.as_ref()) {
+        (Some(gpu), Some(report)) => {
+            let draft = editor_state.draft();
+            let proton = report.resolve(&draft.proton).ok().flatten();
+            if graphics::helixsr_offered(draft, gpu, compat_snapshot.as_ref(), proton.as_ref()) {
+                let registry = pitagames_platform::helixsr::HelixsrRegistry::effective(
+                    pitagames_platform::helixsr::default_user_path().as_deref(),
+                )
+                .unwrap_or_default();
+                registry.pin().cloned().map(|pin| {
+                    (
+                        pin,
+                        graphics::helixsr_modes(compat_snapshot.as_ref()),
+                        graphics::helixsr_default_mode(compat_snapshot.as_ref()),
+                    )
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
     // The engagement rows and the support-bundle actions. The re-check reads the
     // current draft's mode; the bundle collects the allowlisted files beside the
     // game and writes a zip into our own data directory.
@@ -659,6 +688,23 @@ pub fn Graphics(props: GraphicsProps) -> Element {
                             editor.enable_neural_rendering(nr, default_proton);
                         }
                         status.set(t("graphics.nr_added").to_string());
+                    },
+                }
+            }
+
+            if let Some((pin, modes, default_mode)) = helixsr {
+                HelixsrInstallPanel {
+                    entry: entry.clone(),
+                    pin,
+                    modes,
+                    default_mode,
+                    compat: compat_snapshot.clone(),
+                    gpu: gpu_snapshot.clone().unwrap_or_default(),
+                    on_installed: move |upscaler: Upscaler| {
+                        if let Some(editor) = editor.write().as_mut() {
+                            editor.enable_helixsr(upscaler);
+                        }
+                        status.set(t("helixsr.added").to_string());
                     },
                 }
             }
