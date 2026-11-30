@@ -23,7 +23,7 @@ use pitagames_mods::CapturedEnv;
 use pitagames_platform::compat::{CompatEntry, HelixsrMode};
 use pitagames_platform::gpu::GpuProfile;
 use pitagames_platform::helixsr::HelixsrPin;
-use pitagames_platform::helixsr_install::{InstallForm, MODE_HINT};
+use pitagames_platform::helixsr_install::InstallForm;
 use pitagames_platform::helixsr_uninstall::{self, Strategy};
 
 use crate::graphics;
@@ -125,7 +125,7 @@ pub fn HelixsrInstallPanel(props: HelixsrInstallProps) -> Element {
             status.set(t("helixsr.no_game_dir").to_string());
             return;
         };
-        let package_dir = default_package_path(&install_pin);
+        let package_dir = runner::default_package_path(&install_pin);
         let form = InstallForm::new(*mode.read(), &package_dir, &game_dir);
         let request = runner::InstallRequest {
             pin: install_pin.clone(),
@@ -154,7 +154,7 @@ pub fn HelixsrInstallPanel(props: HelixsrInstallProps) -> Element {
             status.set(t("helixsr.no_game_dir").to_string());
             return;
         };
-        let package_dir = default_package_path(&uninstall_pin);
+        let package_dir = runner::default_package_path(&uninstall_pin);
         match helixsr_uninstall::strategy(&package_dir, &game_dir) {
             Strategy::UpstreamRemove => {
                 match helixsr_uninstall::remove_plan(&package_dir, &game_dir) {
@@ -242,7 +242,7 @@ pub fn HelixsrInstallPanel(props: HelixsrInstallProps) -> Element {
 
             span {
                 style: "font-size:var(--text-caption);color:var(--text-muted);line-height:1.5;",
-                "{MODE_HINT}"
+                {t("helixsr.mode_hint")}
             }
 
             div {
@@ -351,12 +351,6 @@ fn game_dir(entry: &GameEntry) -> Option<PathBuf> {
         .as_deref()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .or_else(|| entry.game.install_dir.clone())
-}
-
-/// The per-release package directory, retained after an install so upstream's
-/// engine `remove` can still run.
-fn default_package_path(pin: &HelixsrPin) -> PathBuf {
-    runner::default_package_path(pin)
 }
 
 fn sheet_status(status: &TerminalStatus) -> &'static str {

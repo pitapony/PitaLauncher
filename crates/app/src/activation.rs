@@ -79,7 +79,10 @@ pub fn focus_running() {
     match pitagames_core::activation::request_focus(&path) {
         Ok(()) => println!("{}", t("app.already_running_raised")),
         Err(error) => {
-            eprintln!("PitaGames is already running, but it could not be raised: {error}");
+            eprintln!(
+                "{}",
+                t("app.already_running_focus_failed").replace("{error}", &error.to_string())
+            );
         }
     }
 }
