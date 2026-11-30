@@ -6,9 +6,10 @@
 //! [`Relay`](pitagames_platform::helixsr_install::Relay) over it. This test wires
 //! the two together with a **fake `helixsr-setup.sh` on `PATH`** (the house
 //! fake-CLI pattern in `stores::cli`): it asserts the argv (the game directory
-//! reached the script), the prompt policy (an ENTER courtesy answered by the
-//! relay, an unrecognised question surfaced rather than guessed), the mode
-//! answer, and the manifest derived from upstream's own record.
+//! reached the script), the three-way prompt policy (an ENTER courtesy answered
+//! by the relay, a routine `[y/n]` question answered with the default, the mode
+//! answer, and an unrecognised question surfaced rather than guessed), and the
+//! manifest derived from upstream's own record.
 //!
 //! A `tempfile` tree and POSIX `sh` only — no GPU, no game, no package download
 //! and no network.
@@ -29,18 +30,21 @@ use pitagames_stores::cli::CliOptions;
 use pitagames_stores::mod_install::{InstallRun, InstallStep};
 
 /// A fake upstream setup: it takes the game directory as `$1`, prints an ENTER
-/// courtesy and the per-game mode question, echoes the mode answer, then writes
-/// the tree and upstream's **own** record — the Scaler's `.files` ledger, or the
-/// drop-in's JSON plus a `.original.dll`.
+/// courtesy, a routine `[y/n]` consent question and the per-game mode question,
+/// echoes the answers, then writes the tree and upstream's **own** record — the
+/// Scaler's `.files` ledger, or the drop-in's JSON plus a `.original.dll`.
 ///
-/// The courtesy ("press ENTER") is answered by the relay itself; the mode prompt
-/// is the one question the flow answers. No other question is emitted, because
-/// the flow refuses to guess one (see [`FAKE_SETUP_UNKNOWN_PROMPT`]).
+/// The courtesy ("press ENTER") is answered by the relay itself; the routine
+/// question gets upstream's default and the mode prompt the pick. A shape the
+/// flow cannot place is surfaced instead (see [`FAKE_SETUP_UNKNOWN_PROMPT`]).
 const FAKE_SETUP: &str = r#"#!/bin/sh
 game="$1"
 echo "HelixSR setup target $game"
 printf 'Press ENTER to continue'
 read _enter
+printf 'Download the NVIDIA network now? [y/n]: '
+read download
+echo "download=$download"
 printf 'Install HelixSR? [s/f/r/n]: '
 read mode
 echo "you chose: $mode"
@@ -193,12 +197,16 @@ fn the_flow_installs_through_the_pty_relay_and_writes_the_derived_ledger() {
             .any(|line| line.contains(&format!("HelixSR setup target {}", game.display()))),
         "the fake saw the game dir argv: {collected:?}"
     );
-    // The mode prompt was answered with the pick. The ENTER courtesy was
-    // answered by the relay: the script only reached the mode prompt because the
-    // courtesy's `read` returned.
+    // The mode prompt was answered with the pick; the routine `[y/n]` question
+    // got upstream's default (an empty line), which is what keeps the install
+    // from stalling (story 13). The ENTER courtesy was answered by the relay.
     assert!(
         collected.iter().any(|line| line.contains("you chose: s")),
         "the mode answer reached the installer: {collected:?}"
+    );
+    assert!(
+        collected.iter().any(|line| line == "download="),
+        "the routine prompt was answered with the default: {collected:?}"
     );
 
     // The derived ledger restores the game directory byte-for-byte.

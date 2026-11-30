@@ -19,11 +19,12 @@
 //!
 //! - **Upstream runs unmodified and we never guess its modes.** The plan passes
 //!   no `--yes` (which would install the *recommended* way only and drop the
-//!   choice); the mode is answered at the installer's **own** prompt. Every other
-//!   *question* the installer asks stops the flow with [`InstallError::UnrecognisedPrompt`]
-//!   rather than being answered with a default, so a reworded mode prompt can
-//!   never be silently accepted. Acknowledgments ("press ENTER") are the one
-//!   courtesy the relay answers, before the flow ever sees them.
+//!   choice). The prompt policy is **three-way**: the **mode prompt** is answered
+//!   with the pick; a **routine prompt** (an acknowledgment, or a `[y/n]` consent
+//!   question) is answered with upstream's own default so the install does not
+//!   stall; and **any other question** stops the flow with
+//!   [`InstallError::UnrecognisedPrompt`], so a reworded mode prompt can never be
+//!   silently accepted as the recommended one.
 //! - **The fetcher only unpacks the zip.** Upstream's setup fetches and builds
 //!   its own NVIDIA/AMD inputs on first run; nothing here reimplements that.
 //! - **The ledger is derived after the fact.** Upstream writes the tree itself
@@ -71,6 +72,28 @@ pub const ORIGINAL_DLL_SUFFIX: &str = ".original.dll";
 /// choices; if upstream rewords it the question is **surfaced** rather than
 /// answered, so a rename can never become a silent wrong mode.
 pub const MODE_PROMPT_MARKERS: [&str; 1] = ["[s/f"];
+
+/// Markers that identify an acknowledgment-only prompt ("press ENTER").
+///
+/// The same shapes `stores::mod_install` treats as a courtesy. The relay
+/// normally answers one itself, before the flow sees it; a `Relay` that hands
+/// one back as a question still gets upstream's default here, so the flow never
+/// stalls on it.
+pub const CONTINUE_MARKERS: [&str; 3] = ["press enter", "press return", "press any key"];
+
+/// Whether a line is a *routine* prompt the flow may answer with upstream's
+/// default.
+///
+/// Two shapes, both of which upstream answers non-interactively under its own
+/// `--yes`: an acknowledgment ("press ENTER"), and a `[y/n]`-style consent
+/// question (`[y/n]`, `[Y/n]`, `? [y/n]:`). The mode prompt is never routine —
+/// it is checked first.
+pub fn is_routine_prompt(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    CONTINUE_MARKERS.iter().any(|marker| lower.contains(marker))
+        || lower.contains("[y/n]")
+        || lower.contains("[n/y]")
+}
 
 // ---------------------------------------------------------------------------
 // The pre-flight form and the command
@@ -193,16 +216,23 @@ pub const fn mode_answer(mode: HelixsrMode) -> &'static str {
     }
 }
 
-/// The answer the flow types for a surfaced line, or `None` when the line is a
-/// question it must **not** answer.
+/// The answer the flow types for a line it will answer, or `None` when the line
+/// is a question it must **not** answer.
 ///
-/// The mode prompt is answered with the user's pick; anything else is `None`,
-/// because the flow never guesses an installer's choice (answering a reworded
-/// mode prompt with ENTER would silently accept the *recommended* mode — the
-/// exact thing `--yes` was rejected for). [`drive`] turns a `None` answer for a
-/// question into [`InstallError::UnrecognisedPrompt`].
+/// The mode prompt gets the user's pick; a routine prompt gets upstream's
+/// default — an empty line, the answer its own `--yes` gives — so the install
+/// does not stall. Anything else is `None`, because the flow never guesses a
+/// real choice: [`drive`] turns a `None` answer for a question into
+/// [`InstallError::UnrecognisedPrompt`], so a reworded mode prompt is surfaced
+/// rather than silently accepted as the recommended mode.
 pub fn prompt_answer(text: &str, mode: HelixsrMode) -> Option<String> {
-    is_mode_prompt(text).then(|| mode_answer(mode).to_string())
+    if is_mode_prompt(text) {
+        Some(mode_answer(mode).to_string())
+    } else if is_routine_prompt(text) {
+        Some(String::new())
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -470,23 +500,26 @@ pub enum InstallError {
     UnrecognisedPrompt { line: String },
 }
 
-/// Drive a relay to the end of its stream, answering only the mode prompt.
+/// Drive a relay to the end of its stream, answering the mode and routine
+/// prompts.
 ///
 /// The mode prompt is answered with the pick whether the relay surfaced it as a
-/// question or as plain output (upstream's prompt may not end in `:`/`?`). Any
-/// other **question** stops the flow with [`InstallError::UnrecognisedPrompt`]:
-/// the flow never guesses, so a reworded mode prompt is surfaced to the user
-/// rather than answered with a default. An acknowledgment ("press ENTER") is
-/// already answered by the relay and arrives as plain output, so it is ignored
-/// here.
+/// question or as plain output (upstream's prompt may not end in `:`/`?`). A
+/// routine question (an acknowledgment, or a `[y/n]` consent) is answered with
+/// upstream's default so the install does not stall. Any other **question**
+/// stops the flow with [`InstallError::UnrecognisedPrompt`]: the flow never
+/// guesses a real choice, so a reworded mode prompt is surfaced to the user
+/// rather than answered with a default. Plain output is ignored.
 pub fn drive<R: Relay>(relay: &R, mode: HelixsrMode) -> Result<(), InstallError> {
     while let Some(line) = relay.next_line().map_err(InstallError::Relay)? {
+        // Answer only a question, or the mode prompt (which upstream may print
+        // as plain output rather than a `:`/`?`-terminated question).
+        if !line.question && !is_mode_prompt(&line.text) {
+            continue;
+        }
         match prompt_answer(&line.text, mode) {
             Some(answer) => relay.answer(&answer).map_err(InstallError::Relay)?,
-            None if line.question => {
-                return Err(InstallError::UnrecognisedPrompt { line: line.text });
-            }
-            None => {}
+            None => return Err(InstallError::UnrecognisedPrompt { line: line.text }),
         }
     }
     Ok(())
@@ -619,15 +652,37 @@ mod tests {
         assert_eq!(mode_answer(HelixsrMode::Scaler), "s");
         assert_eq!(mode_answer(HelixsrMode::Fsr31Dropin), "f");
 
-        // The mode prompt gets the pick; any other question is not answered.
+        // A mode prompt gets the pick, and is never treated as routine.
         assert_eq!(
             prompt_answer("Install HelixSR? [s/f/r/n]:", HelixsrMode::Fsr31Dropin),
             Some("f".to_string())
         );
+        assert!(!is_routine_prompt("Install HelixSR? [s/f/r/n]:"));
+    }
+
+    #[test]
+    fn a_routine_prompt_is_answered_with_the_default() {
+        // The two shapes upstream answers non-interactively under `--yes`: an
+        // acknowledgment and a `[y/n]` consent question.
+        assert!(is_routine_prompt("Press ENTER to continue"));
+        assert!(is_routine_prompt("press return when ready"));
+        assert!(is_routine_prompt("Download the NVIDIA network now? [y/n]:"));
+        assert!(is_routine_prompt("[Y/n]"));
+
+        // A routine prompt gets upstream's default (an empty line = ENTER).
         assert_eq!(
             prompt_answer("Download now? [y/n]:", HelixsrMode::Scaler),
-            None,
-            "an unrecognised question is never guessed"
+            Some(String::new()),
+            "a routine prompt is answered, not errored"
+        );
+        assert_eq!(
+            prompt_answer("Press ENTER to continue", HelixsrMode::Scaler),
+            Some(String::new())
+        );
+        // A question shape the flow does not recognise is not answered.
+        assert_eq!(
+            prompt_answer("Choose a render backend [a/b]:", HelixsrMode::Scaler),
+            None
         );
     }
 
@@ -815,6 +870,30 @@ mod tests {
             text: text.to_string(),
             question: false,
         }
+    }
+
+    #[test]
+    fn the_flow_answers_the_routine_download_prompt() {
+        // Story 13: the installer's routine prompts are answered for the gamer,
+        // so a real install does not stall. A `[y/n]` consent gets the default.
+        let relay = Scripted::new(
+            vec![
+                output("HelixSR setup"),
+                question("Download the NVIDIA network now? [y/n]:"),
+                output("Downloading…"),
+                question("Install HelixSR? [s/f/r/n]:"),
+                output("Done."),
+            ],
+            true,
+        );
+        drive(&relay, HelixsrMode::Fsr31Dropin).unwrap();
+
+        let answers = relay.answers.lock().unwrap().clone();
+        assert_eq!(
+            answers,
+            vec![String::new(), "f".to_string()],
+            "the routine prompt gets the default; the mode prompt the pick"
+        );
     }
 
     #[test]
