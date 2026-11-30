@@ -259,12 +259,16 @@ impl InstallDriver {
             }
         };
         let options = install_options(plan.cwd.clone(), plan.path_env(&self.path));
+        // Bind the argv by value so the `move` closure captures them rather
+        // than moving them out of `plan`, which `install` still borrows.
+        let program = plan.program.clone();
+        let args = plan.args.clone();
         let run_slot = &self.run;
         let events = self.events.clone();
         let run_id = self.run_id;
 
         let outcome = helixsr_install::install(&plan, move || {
-            let run = InstallRun::start(&plan.program, &plan.args, &options)
+            let run = InstallRun::start(&program, &args, &options)
                 .map_err(|error| InstallError::Relay(error.to_string()))?;
             let run = Arc::new(run);
             if let Ok(mut slot) = run_slot.lock() {

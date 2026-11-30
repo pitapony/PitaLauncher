@@ -23,7 +23,7 @@ use pitagames_mods::CapturedEnv;
 use pitagames_platform::compat::{CompatEntry, HelixsrMode};
 use pitagames_platform::gpu::GpuProfile;
 use pitagames_platform::helixsr::HelixsrPin;
-use pitagames_platform::helixsr_install::{self, InstallForm, MODE_HINT};
+use pitagames_platform::helixsr_install::{InstallForm, MODE_HINT};
 use pitagames_platform::helixsr_uninstall::{self, Strategy};
 
 use crate::graphics;
