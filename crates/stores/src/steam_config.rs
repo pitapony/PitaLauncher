@@ -833,7 +833,7 @@ pub enum Error {
     #[error("cannot confirm that Steam is closed on this platform; pass --force to write anyway")]
     SteamStateUnknown,
 
-    #[error("no PitaGames restore record for app {app_id} at {path}")]
+    #[error("no Pita Launcher restore record for app {app_id} at {path}")]
     NoRecord { app_id: String, path: PathBuf },
 
     #[error("the restore record for app {app_id} belongs to {recorded}, not {requested}")]

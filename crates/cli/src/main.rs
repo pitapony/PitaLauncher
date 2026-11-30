@@ -3631,7 +3631,7 @@ fn mods_explain(args: &[String]) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "PitaGames profile for {} {} ({})",
+            "Pita Launcher profile for {} {} ({})",
             game.store.as_str(),
             game.store_id,
             path.display()
@@ -5125,12 +5125,12 @@ fn activate(args: &[String]) -> Result<()> {
                     }))?
                 );
             } else {
-                println!("Asked the running PitaGames to come to the front.");
+                println!("Asked the running Pita Launcher to come to the front.");
             }
             Ok(())
         }
         Err(error) => bail!(
-            "no running PitaGames answered on {}: {error}",
+            "no running Pita Launcher answered on {}: {error}",
             socket.display()
         ),
     }
@@ -9675,9 +9675,9 @@ fn repair_usage() -> String {
 
 fn usage() -> String {
     format!(
-        "pitagames-cli — developer CLI for PitaGames\n\n{}\n\n{}",
+        "pitagames-cli — developer CLI for Pita Launcher\n\n{}\n\n{}",
         "USAGE:\n    pitagames-cli <command> [options]\n    pitagames-cli --version",
-        "COMMANDS:\n    scan       Scan installed Steam games\n    install    Ask Steam to install a game, then poll the appmanifest\n    metadata   Fetch Steam store metadata for appids (live, uncached)\n    proton     List the Proton builds; `proton update` fetches a pinned one\n    gpu        Report the detected GPU, its architecture and VRAM\n    capability Report which graphics options this machine may offer\n    nr         Resolve the neural-rendering backend, its pin and cost preset\n    helixsr    Print the pinned HelixSR release, or fetch, verify and unpack it\n    compat     List or validate the shipped compatibility database\n    anticheat  Detect a game's anti-cheat and show the injection gate\n    eac        Report EAC Linux v2 readiness and the game's verdict\n    profile    Show the compiled shim profile for one Steam appid\n    logs       List or tail the PitaGames log directory\n    import     List the games Heroic, Lutris and Bottles have installed\n    prefix     Show one non-Steam game's Wine/Proton prefix and umu env\n    disk       Report free space and check it against an install size\n    perf       Check a performance measurement against the plan's budgets\n    mods       Show a mod manifest, or run the release/ini/capture primitives\n    repair     Re-check mod trees, restore Steam config and check the database\n    history    List (or clear) the launch history PitaGames recorded\n    launch     Compose (and optionally run) one non-Steam game through umu\n    stores     Show each CLI store's status, updates, apply one update, or sync\n    desktop-entry  Print, install or remove the launcher's .desktop entry\n    session    Print, install or remove the console session entry + unit\n    activate   Ask a running PitaGames to come to the front\n    launch-options  Read, set, shim or restore one game's Steam launch options\n    compat-tool  Read, force, clear or restore one game's compatibility tool\n    steam-account  Read or manage the Steam Web API key and the owned-games list\n    epic       Epic Games Store through legendary (status, list, install, verify, launch)\n    amazon     Amazon Games through nile (status, list, installed, sync, install, verify, launch)\n    gog        GOG through lgogdownloader + gogdl (status, list, auth, install, verify, launch)\n\n         Run `pitagames-cli <command> --help` for command options."
+        "COMMANDS:\n    scan       Scan installed Steam games\n    install    Ask Steam to install a game, then poll the appmanifest\n    metadata   Fetch Steam store metadata for appids (live, uncached)\n    proton     List the Proton builds; `proton update` fetches a pinned one\n    gpu        Report the detected GPU, its architecture and VRAM\n    capability Report which graphics options this machine may offer\n    nr         Resolve the neural-rendering backend, its pin and cost preset\n    helixsr    Print the pinned HelixSR release, or fetch, verify and unpack it\n    compat     List or validate the shipped compatibility database\n    anticheat  Detect a game's anti-cheat and show the injection gate\n    eac        Report EAC Linux v2 readiness and the game's verdict\n    profile    Show the compiled shim profile for one Steam appid\n    logs       List or tail the Pita Launcher log directory\n    import     List the games Heroic, Lutris and Bottles have installed\n    prefix     Show one non-Steam game's Wine/Proton prefix and umu env\n    disk       Report free space and check it against an install size\n    perf       Check a performance measurement against the plan's budgets\n    mods       Show a mod manifest, or run the release/ini/capture primitives\n    repair     Re-check mod trees, restore Steam config and check the database\n    history    List (or clear) the launch history Pita Launcher recorded\n    launch     Compose (and optionally run) one non-Steam game through umu\n    stores     Show each CLI store's status, updates, apply one update, or sync\n    desktop-entry  Print, install or remove the launcher's .desktop entry\n    session    Print, install or remove the console session entry + unit\n    activate   Ask a running Pita Launcher to come to the front\n    launch-options  Read, set, shim or restore one game's Steam launch options\n    compat-tool  Read, force, clear or restore one game's compatibility tool\n    steam-account  Read or manage the Steam Web API key and the owned-games list\n    epic       Epic Games Store through legendary (status, list, install, verify, launch)\n    amazon     Amazon Games through nile (status, list, installed, sync, install, verify, launch)\n    gog        GOG through lgogdownloader + gogdl (status, list, auth, install, verify, launch)\n\n         Run `pitagames-cli <command> --help` for command options."
     )
 }
 
@@ -9693,7 +9693,7 @@ fn proton_usage() -> String {
      -h, --help             Show this help\n\n\
      Without --root/--steam-root the default locations are scanned:\n\
      system compatibilitytools.d, every Steam root, umu's data directories and\n\
-     PitaGames' own proton/ directory."
+     Pita Launcher's own proton/ directory."
         .to_string()
 }
 
@@ -9924,7 +9924,7 @@ fn activate_usage() -> String {
      -h, --help             Show this help\n\n\
      Installing a second launcher asks the running one to come to the front and\n\
      exits; this command sends the same request by hand. It fails when no\n\
-     launcher is listening, which is the normal state when PitaGames is closed."
+     launcher is listening, which is the normal state when Pita Launcher is closed."
         .to_string()
 }
 
@@ -9940,7 +9940,7 @@ fn launch_options_usage() -> String {
      --set <options>        Set the launch options string verbatim\n    \
      --shim                 Put `pitagames-shim <appid>` in front of %command% (idempotent)\n    \
      --clear                Remove the launch options key\n    \
-     --restore              Put the original value back from PitaGames' backup\n\n\
+     --restore              Put the original value back from Pita Launcher's backup\n\n\
      OPTIONS:\n    \
      --backup-dir <path>    Where backups and the restore record live\n    \
      --dry-run              Print the planned value without writing\n    \
@@ -9964,7 +9964,7 @@ fn compat_tool_usage() -> String {
      ACTIONS (default: read):\n    \
      --set <name>           Force this compatibility tool, e.g. proton-cachyos, GE-Proton9-20\n    \
      --clear                Remove the mapping so Steam decides again\n    \
-     --restore              Put the original mapping back from PitaGames' backup\n\n\
+     --restore              Put the original mapping back from Pita Launcher's backup\n\n\
      OPTIONS:\n    \
      --priority <n>         Mapping priority for --set (default: 250)\n    \
      --backup-dir <path>    Where backups and the restore record live\n    \
@@ -10014,7 +10014,7 @@ fn epic_usage() -> String {
      --dry-run              Print the planned argv instead of running it\n    \
      --json                 Print status/lists/verify as JSON\n    \
      -h, --help             Show this help\n\n\
-     legendary is the Epic CLI PitaGames wraps; without it the store shows as\n\
+     legendary is the Epic CLI Pita Launcher wraps; without it the store shows as\n\
      unavailable and read-only imports are the fallback (M2). `install` passes\n\
      --base-path/--game-folder from --dir, --yes and --disable-sdl so no prompt\n\
      needs a human. `verify` reads legendary's summary line, because it exits 0\n\
@@ -10042,10 +10042,10 @@ fn amazon_usage() -> String {
      --dry-run              Print the planned argv instead of running it\n    \
      --json                 Print status/lists/verify as JSON\n    \
      -h, --help             Show this help\n\n\
-     nile is the Amazon CLI PitaGames wraps; without it the store shows as\n\
+     nile is the Amazon CLI Pita Launcher wraps; without it the store shows as\n\
      unavailable and read-only imports are the fallback (M2). nile exits 0 for\n\
      almost every failure, so verdicts come from its own log lines: `install`\n\
-     passes --path so PitaGames' directory is authoritative, `verify` is a repair\n\
+     passes --path so Pita Launcher's directory is authoritative, `verify` is a repair\n\
      (it re-downloads missing files), and `launch` needs nile's `Launching` marker\n\
      because a refusal also exits 0. The login is a browser sign-in (Amazon's 2FA\n\
      happens there) followed by pasting the redirected amazon.com URL; a PTY echoes\n\
@@ -12942,7 +12942,7 @@ verified = ["rdna4"]
         ])
         .unwrap_err()
         .to_string();
-        assert!(error.contains("no running PitaGames"), "{error}");
+        assert!(error.contains("no running Pita Launcher"), "{error}");
     }
 
     #[test]

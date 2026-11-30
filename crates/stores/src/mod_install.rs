@@ -43,8 +43,7 @@ const MAX_LINES: usize = 10_000;
 pub const CONTINUE_MARKERS: [&str; 3] = ["press enter", "press return", "press any key"];
 
 /// The sentence shown beside the input when the installer asks a question.
-pub const PROMPT_HINT: &str =
-    "Type the installer's answer and press Send — PitaGames never guesses an installer's choice.";
+pub const PROMPT_HINT: &str = "Type the installer's answer and press Send — Pita Launcher never guesses an installer's choice.";
 
 /// How a printed line is classified by the relay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

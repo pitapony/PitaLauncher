@@ -278,6 +278,93 @@ mod tests {
         sources
     }
 
+    /// The production sources of the crates that render or print user copy.
+    ///
+    /// ADR-0032 splits the display name from the identifiers: a user reads
+    /// "Pita Launcher", every identifier stays `pitagames`. The catalog scan
+    /// above only sees the catalog, so a user-visible string literal buried in
+    /// `crates/app` (which renders the UI), `crates/platform` or `crates/stores`
+    /// (which print some) can escape it. This is the source list for the guard
+    /// that closes that gap.
+    fn ui_sources() -> Vec<PathBuf> {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/");
+        let mut sources = Vec::new();
+        for crate_dir in ["app", "platform", "stores"] {
+            let src = crates.join(crate_dir).join("src");
+            for entry in fs::read_dir(&src).unwrap_or_else(|_| panic!("read {}", src.display())) {
+                let path = entry.expect("a source entry").path();
+                if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                    sources.push(path);
+                }
+            }
+        }
+        assert!(!sources.is_empty(), "the UI sources were found");
+        sources
+    }
+
+    /// Rust source with comments and test code removed.
+    ///
+    /// A module or doc comment naming the *project* ("PitaGames") is allowed,
+    /// and a test may name the old display name to assert on it, so both are
+    /// stripped before the guard scans. Comments are found with a small scanner
+    /// rather than a line split so a `//` inside a string literal (`"https://…"`)
+    /// is left alone.
+    fn production_code(text: &str) -> String {
+        // Tests live at the end of these files; everything after the first
+        // `#[cfg(test)]` is test code.
+        let code = text.split("#[cfg(test)]").next().unwrap_or(text);
+        let mut out = String::with_capacity(code.len());
+        let mut chars = code.chars().peekable();
+        let mut in_string = false;
+        let mut in_line_comment = false;
+        let mut in_block_comment = false;
+        while let Some(c) = chars.next() {
+            if in_line_comment {
+                if c == '\n' {
+                    in_line_comment = false;
+                    out.push(c);
+                }
+                continue;
+            }
+            if in_block_comment {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if in_string {
+                out.push(c);
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        out.push(escaped);
+                    }
+                } else if c == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => {
+                    in_string = true;
+                    out.push(c);
+                }
+                '/' if chars.peek() == Some(&'/') => {
+                    chars.next();
+                    in_line_comment = true;
+                }
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    in_block_comment = true;
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
     /// Every key passed to `t("…")` in the app's production code.
     fn keys_used_by_the_ui() -> BTreeSet<String> {
         let mut keys = BTreeSet::new();
@@ -360,5 +447,40 @@ mod tests {
             "the en catalog has entries no screen uses:\n{}",
             unused.join("\n")
         );
+    }
+
+    #[test]
+    fn no_user_visible_copy_still_says_the_old_display_name() {
+        // ADR-0032: a string a user reads says "Pita Launcher". The catalog
+        // scan above only sees the catalog, so a literal buried in the app or
+        // in `platform` used to escape it; this closes that gap.
+        let mut offenders = Vec::new();
+        for path in ui_sources() {
+            let text = fs::read_to_string(&path).expect("read a UI source");
+            let code = production_code(&text);
+            for (index, _) in code.match_indices("PitaGames") {
+                let line = code[..index].matches('\n').count() + 1;
+                offenders.push(format!("{}:{line}", path.display()));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "user-visible copy still says \"PitaGames\" (ADR-0032 requires \"Pita Launcher\"):\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_source_guard_ignores_comments_and_tests() {
+        // The guard must not be vacuous: a `PitaGames` in code fails, while one
+        // in a comment or in test code is allowed.
+        let code = production_code(
+            "//! PitaGames the project\n\
+             let x = \"PitaGames in copy\";\n\
+             let url = \"https://example.test/x\"; // PitaGames in a trailing comment\n\
+             #[cfg(test)]\nmod tests { const N: &str = \"PitaGames\"; }\n",
+        );
+        assert_eq!(code.matches("PitaGames").count(), 1, "{code:?}");
+        assert!(code.contains("https://example.test/x"), "{code:?}");
     }
 }

@@ -153,15 +153,6 @@ impl HelixsrRegistry {
         self.pins.first()
     }
 
-    /// The pins, in file order.
-    pub fn all(&self) -> &[HelixsrPin] {
-        &self.pins
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.pins.is_empty()
-    }
-
     /// Refuse a document with a bad digest.
     fn validate(&self) -> Result<(), RegistryError> {
         for pin in &self.pins {

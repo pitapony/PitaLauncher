@@ -6,9 +6,10 @@
 //! [`Relay`](pitagames_platform::helixsr_install::Relay) over it. This test wires
 //! the two together with a **fake `helixsr-setup.sh` on `PATH`** (the house
 //! fake-CLI pattern in `stores::cli`): it asserts the argv (the game directory
-//! reached the script), the prompt policy (a routine question auto-answered, an
-//! ENTER courtesy answered by the relay), the mode answer, and the manifest
-//! derived from upstream's own record.
+//! reached the script), the three-way prompt policy (an ENTER courtesy answered
+//! by the relay, a routine `[y/n]` question answered with the default, the mode
+//! answer, and an unrecognised question surfaced rather than guessed), and the
+//! manifest derived from upstream's own record.
 //!
 //! A `tempfile` tree and POSIX `sh` only — no GPU, no game, no package download
 //! and no network.
@@ -29,9 +30,13 @@ use pitagames_stores::cli::CliOptions;
 use pitagames_stores::mod_install::{InstallRun, InstallStep};
 
 /// A fake upstream setup: it takes the game directory as `$1`, prints an ENTER
-/// courtesy, a routine download question and the per-game mode question, echoes
-/// the answers, then writes the tree and upstream's **own** record — the Scaler's
-/// `.files` ledger, or the drop-in's JSON plus a `.original.dll`.
+/// courtesy, a routine `[y/n]` consent question and the per-game mode question,
+/// echoes the answers, then writes the tree and upstream's **own** record — the
+/// Scaler's `.files` ledger, or the drop-in's JSON plus a `.original.dll`.
+///
+/// The courtesy ("press ENTER") is answered by the relay itself; the routine
+/// question gets upstream's default and the mode prompt the pick. A shape the
+/// flow cannot place is surfaced instead (see [`FAKE_SETUP_UNKNOWN_PROMPT`]).
 const FAKE_SETUP: &str = r#"#!/bin/sh
 game="$1"
 echo "HelixSR setup target $game"
@@ -97,21 +102,36 @@ impl Relay for RunAdapter {
     }
 }
 
-/// Write the fake `helixsr-setup.sh` into a package directory and make it the
-/// package's own script (also on `PATH`, per the house fake-CLI pattern).
-fn package_with_fake(dir: &Path) -> PathBuf {
+/// A fake upstream setup whose only question is one the flow does **not**
+/// recognise — a reworded mode prompt. It must be surfaced rather than answered,
+/// so the install fails instead of silently accepting the recommended mode.
+const FAKE_SETUP_UNKNOWN_PROMPT: &str = r#"#!/bin/sh
+echo "HelixSR setup target $1"
+printf 'Choose the render backend [a/b]: '
+read backend
+echo "backend=$backend"
+"#;
+
+/// Write `script` as the package's own `helixsr-setup.sh`, executable, so the
+/// bare program resolves through `PATH` (the house fake-CLI pattern).
+fn package_with(dir: &Path, script: &str) -> PathBuf {
     let package = dir.join("pkg");
     fs::create_dir_all(&package).unwrap();
-    let script = package.join("helixsr-setup.sh");
-    fs::write(&script, FAKE_SETUP).unwrap();
+    let path = package.join("helixsr-setup.sh");
+    fs::write(&path, script).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
         permissions.set_mode(0o755);
-        fs::set_permissions(&script, permissions).unwrap();
+        fs::set_permissions(&path, permissions).unwrap();
     }
     package
+}
+
+/// The package holding the happy-path [`FAKE_SETUP`].
+fn package_with_fake(dir: &Path) -> PathBuf {
+    package_with(dir, FAKE_SETUP)
 }
 
 /// A game directory carrying its own `dxgi.dll` (the Scaler's replace target) and
@@ -177,7 +197,9 @@ fn the_flow_installs_through_the_pty_relay_and_writes_the_derived_ledger() {
             .any(|line| line.contains(&format!("HelixSR setup target {}", game.display()))),
         "the fake saw the game dir argv: {collected:?}"
     );
-    // The mode prompt was answered with the pick; the routine one was defaulted.
+    // The mode prompt was answered with the pick; the routine `[y/n]` question
+    // got upstream's default (an empty line), which is what keeps the install
+    // from stalling (story 13). The ENTER courtesy was answered by the relay.
     assert!(
         collected.iter().any(|line| line.contains("you chose: s")),
         "the mode answer reached the installer: {collected:?}"
@@ -240,4 +262,43 @@ fn the_mode_prompt_selects_the_drop_in_letter() {
     );
     assert!(!game.join("helixsr-install.json").exists());
     assert_eq!(pitagames_mods::manifest::tree_hash(&game).unwrap(), pre);
+}
+
+#[test]
+fn an_unrecognised_prompt_surfaces_through_the_real_relay() {
+    // The safety property #53's `--yes` rejection rests on: a prompt the flow
+    // cannot place (a reworded mode prompt, say) stops the install instead of
+    // being answered with ENTER, so the recommended mode is never accepted by
+    // accident.
+    let dir = tempfile::tempdir().unwrap();
+    let package = package_with(dir.path(), FAKE_SETUP_UNKNOWN_PROMPT);
+    let game = game_dir(dir.path());
+    let plan = plan(&InstallForm::new(HelixsrMode::Scaler, &package, &game)).unwrap();
+
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let capture = Arc::clone(&lines);
+    let error = install(&plan, || {
+        let run = InstallRun::start(&plan.program, &plan.args, &options(&plan))
+            .map_err(|error| InstallError::Relay(error.to_string()))?;
+        Ok(RunAdapter {
+            run,
+            lines: capture,
+        })
+    })
+    .unwrap_err();
+
+    assert!(
+        matches!(error, InstallError::UnrecognisedPrompt { .. }),
+        "{error}"
+    );
+    // Nothing was typed for the question, and no manifest was written.
+    assert!(
+        !lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("backend=")),
+        "the installer was answered for an unrecognised question"
+    );
+    assert!(!ModManifest::is_installed(&game));
 }

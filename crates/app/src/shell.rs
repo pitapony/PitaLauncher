@@ -161,8 +161,23 @@ impl WindowConfig {
     /// Pure, so the display model is testable without a window. The fullscreen
     /// console shell picks its monitor handle in [`place_at_startup`] instead,
     /// because a `Fullscreen` needs the handle, not a position.
+    ///
+    /// The centre is computed for the size the window is **actually given**: the
+    /// design frame grown by the target monitor's display scale
+    /// ([`logical_size`](Self::logical_size)), which is what
+    /// [`place_at_startup`] sets. Centring the raw `1280×800` would overflow a
+    /// 4K TV, whose scale-1 compositor makes `display_scale` `2.0` and the
+    /// window `2560×1600`.
     pub fn startup_placement(&self, monitors: &[MonitorInfo]) -> Placement {
-        pitagames_core::ui::placement(self.monitor.as_deref(), self.width, self.height, monitors)
+        let scale = pitagames_core::ui::select_monitor(self.monitor.as_deref(), monitors)
+            .map_or(1.0, |index| monitors[index].display_scale());
+        let (width, height) = self.logical_size(scale);
+        pitagames_core::ui::placement(
+            self.monitor.as_deref(),
+            width.round() as u32,
+            height.round() as u32,
+            monitors,
+        )
     }
 
     /// The window's logical size on a display with this scale.
@@ -740,11 +755,15 @@ mod tests {
                 ..DisplayConfig::default()
             },
         );
+        // A 1440p panel is one and a third times the 1080p reference, so the
+        // 1280×800 frame grows to ~1707×1067 and is centred at *that* size —
+        // the size `place_at_startup` gives the window.
+        let (width, height) = config.logical_size(monitors[1].display_scale());
         assert_eq!(
             config.startup_placement(&monitors),
             Placement::Center {
-                x: 1920 + (2560 - 1280) / 2,
-                y: (1440 - 800) / 2,
+                x: 1920 + (2560 - width.round() as i32) / 2,
+                y: (1440 - height.round() as i32) / 2,
             }
         );
 
@@ -790,6 +809,44 @@ mod tests {
         assert_eq!(tv[0].display_scale(), 2.0);
         let (width, height) = config.logical_size(tv[0].display_scale());
         assert_eq!((width, height), (2560.0, 1600.0));
+    }
+
+    #[test]
+    fn a_4k_tv_centres_the_scaled_window_fully_inside_the_panel() {
+        // A 4K TV: the compositor runs at scale 1, so `display_scale` is 2.0 and
+        // the 1280×800 frame grows to 2560×1600. Centring the *unscaled* frame
+        // would put it at (1280, 680) and overflow the panel bottom by 120 px;
+        // the size the window is actually given centres at (640, 280).
+        let tv = [MonitorInfo::new(
+            Some("HDMI-A-1".to_string()),
+            0,
+            0,
+            3840,
+            2160,
+        )];
+        assert_eq!(tv[0].display_scale(), 2.0);
+        let config = window_config(
+            Shell::Desktop,
+            &DisplayConfig {
+                monitor: Some("HDMI-A-1".to_string()),
+                ..DisplayConfig::default()
+            },
+        );
+
+        let Placement::Center { x, y } = config.startup_placement(&tv) else {
+            panic!("a configured monitor centres the window");
+        };
+        assert_eq!((x, y), (640, 280));
+        // The window the app actually gets, in the panel's own pixels, fits.
+        let (width, height) = config.logical_size(2.0);
+        assert!(
+            x as f64 + width <= 3840.0,
+            "overflows the right edge: x={x} width={width}"
+        );
+        assert!(
+            y as f64 + height <= 2160.0,
+            "overflows the bottom edge: y={y} height={height}"
+        );
     }
 
     #[test]
