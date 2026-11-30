@@ -61,6 +61,8 @@ mod graphics;
 mod graphics_view;
 mod grid;
 mod handoff;
+mod helixsr_install;
+mod helixsr_install_view;
 mod history_view;
 mod home;
 mod home_view;

@@ -31,7 +31,7 @@ use pitagames_core::profile::{
 };
 use pitagames_platform::anticheat::{self, GateDecision};
 use pitagames_platform::capability::{self, Availability, Field};
-use pitagames_platform::compat::CompatEntry;
+use pitagames_platform::compat::{CompatEntry, HelixsrMode, UpscalerId};
 use pitagames_platform::gpu::GpuProfile;
 use pitagames_platform::proton::ProtonInstall;
 
@@ -209,6 +209,80 @@ pub fn nr_upscaler_note(profile: &Profile) -> Option<&'static str> {
         .neural_rendering
         .is_enabled()
         .then_some(NR_UPSCALER_NOTE)
+}
+
+// ---------------------------------------------------------------------------
+// HelixSR: the panel's gates, its mode choice and the profile it writes
+// ---------------------------------------------------------------------------
+
+/// Whether the Graphics screen offers the HelixSR panel.
+///
+/// The panel appears through the same capability call the rest of the screen and
+/// the compiler consume, so it cannot disagree about availability: HelixSR is
+/// offered when any of its upscaler fields passes (arch, game curation via
+/// `helixsr.modes`, a recent Proton, and the single injection slot), or when the
+/// profile already asks for HelixSR — so the Uninstall path stays reachable even
+/// after a gate flips.
+pub fn helixsr_offered(
+    profile: &Profile,
+    gpu: &GpuProfile,
+    compat: Option<&CompatEntry>,
+    proton: Option<&ProtonInstall>,
+) -> bool {
+    let offered =
+        |field| capability::availability(field, profile, gpu, compat, proton).is_available();
+    offered(Field::HlxDlss)
+        || offered(Field::HlxFsr4)
+        || offered(Field::HlxFsr4DropIn)
+        || profile.slot_owner() == SlotOwner::HelixSr
+}
+
+/// The HelixSR modes a game curates, in [`HelixsrMode::ALL`] order.
+///
+/// A game the database does not curate for HelixSR yields nothing; the panel is
+/// then not drawn (see [`helixsr_offered`]).
+pub fn helixsr_modes(compat: Option<&CompatEntry>) -> Vec<HelixsrMode> {
+    let Some(plan) = compat.and_then(|entry| entry.upscaling.helixsr.as_ref()) else {
+        return Vec::new();
+    };
+    HelixsrMode::ALL
+        .into_iter()
+        .filter(|mode| plan.modes.contains(mode))
+        .collect()
+}
+
+/// The HelixSR mode the panel preselects.
+///
+/// The game's own `preferred`, falling back to [`HelixsrMode::Scaler`] — the
+/// mode a game with no preference gets.
+pub fn helixsr_default_mode(compat: Option<&CompatEntry>) -> HelixsrMode {
+    compat
+        .and_then(|entry| entry.upscaling.helixsr.as_ref())
+        .and_then(|plan| plan.preferred)
+        .unwrap_or(HelixsrMode::Scaler)
+}
+
+/// The upscaler an install writes into the profile for a chosen mode.
+///
+/// The Scaler is OptiScaler-based, so it maps onto the game's curated HLX DLSS or
+/// HLX FSR 4 upscaler (falling back to HLX DLSS); the FSR 3.1 drop-in replaces
+/// the game's FSR DLL and maps onto its own field. Whichever it is, the slot
+/// owner becomes [`SlotOwner::HelixSr`].
+pub fn helixsr_upscaler(
+    mode: HelixsrMode,
+    compat: Option<&CompatEntry>,
+    gpu: &GpuProfile,
+) -> Upscaler {
+    match mode {
+        HelixsrMode::Fsr31Dropin => Upscaler::HlxFsr4DropIn,
+        HelixsrMode::Scaler => gpu
+            .arch
+            .compat_arch()
+            .and_then(|arch| compat.and_then(|entry| entry.recommended(arch)))
+            .map(UpscalerId::to_upscaler)
+            .filter(|upscaler| matches!(upscaler, Upscaler::HlxDlss | Upscaler::HlxFsr4))
+            .unwrap_or(Upscaler::HlxDlss),
+    }
 }
 
 /// Every choice the screen can draw, in section order.
@@ -443,6 +517,20 @@ impl GraphicsEditor {
     pub fn set_injection_confirmed(&mut self, confirmed: bool) {
         let mut next = self.draft.clone();
         next.injection_confirmed = confirmed;
+        self.commit_edit(next);
+    }
+
+    /// Select HelixSR from the install panel.
+    ///
+    /// Writes the upscaler the chosen mode compiles to *and* claims the injection
+    /// slot explicitly (`Injection::HelixSr`), so a profile that previously asked
+    /// for Tier A or Tier B no longer does. The single-slot offer
+    /// ([`slot_switch`]) then reads the change and offers to uninstall the old
+    /// owner when the user applies.
+    pub fn enable_helixsr(&mut self, upscaler: Upscaler) {
+        let mut next = self.draft.clone();
+        next.upscaler = upscaler;
+        next.injection = Injection::HelixSr;
         self.commit_edit(next);
     }
 
@@ -1287,6 +1375,138 @@ requires_64bit = true
                 .any(|line| line.contains("ReShade.ini") && line.contains("not installed")),
             "{lines:?}"
         );
+    }
+
+    // -- HelixSR: the panel's gates, its mode and the profile it writes ----
+
+    #[test]
+    fn the_helixsr_panel_is_offered_on_rdna1_and_rdna4_for_a_curated_game() {
+        use pitagames_platform::gpu::GpuArch;
+        let profile = profile();
+        let compat = cyberpunk();
+        let proton = cachyos("11.0-20260516");
+
+        // HelixSR is the RDNA 1 path and also offered on RDNA 4 (ADR-0004).
+        assert!(helixsr_offered(
+            &profile,
+            &gpu(GpuArch::Rdna1),
+            Some(&compat),
+            Some(&proton)
+        ));
+        assert!(helixsr_offered(
+            &profile,
+            &gpu(GpuArch::Rdna4),
+            Some(&compat),
+            Some(&proton)
+        ));
+        // A card HelixSR is not offered for, and a game it is not curated for,
+        // both hide the panel.
+        assert!(!helixsr_offered(
+            &profile,
+            &gpu(GpuArch::Unknown),
+            Some(&compat),
+            Some(&proton)
+        ));
+        assert!(!helixsr_offered(
+            &profile,
+            &gpu(GpuArch::Rdna1),
+            None,
+            Some(&proton)
+        ));
+    }
+
+    #[test]
+    fn the_helixsr_panel_stays_for_the_current_owner_even_when_the_gate_flips() {
+        // The profile already asks for HelixSR; even with no card/proton to
+        // satisfy the gates, the panel stays so Uninstall is reachable.
+        let mut profile = profile();
+        profile.upscaler = Upscaler::HlxDlss;
+        assert_eq!(profile.slot_owner(), SlotOwner::HelixSr);
+        assert!(helixsr_offered(
+            &profile,
+            &gpu(pitagames_platform::gpu::GpuArch::Unknown),
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn the_helixsr_mode_choice_defaults_from_the_curated_preference() {
+        assert_eq!(
+            helixsr_default_mode(Some(&cyberpunk())),
+            HelixsrMode::Scaler
+        );
+        assert_eq!(
+            helixsr_modes(Some(&cyberpunk())),
+            vec![HelixsrMode::Scaler, HelixsrMode::Fsr31Dropin]
+        );
+
+        // A game that prefers the drop-in gets it; a game with no entry falls
+        // back to the Scaler.
+        let mut dropin = cyberpunk();
+        dropin.upscaling.helixsr = Some(pitagames_platform::compat::HelixsrPlan {
+            modes: vec![HelixsrMode::Scaler, HelixsrMode::Fsr31Dropin],
+            preferred: Some(HelixsrMode::Fsr31Dropin),
+        });
+        assert_eq!(
+            helixsr_default_mode(Some(&dropin)),
+            HelixsrMode::Fsr31Dropin
+        );
+
+        assert_eq!(helixsr_default_mode(None), HelixsrMode::Scaler);
+        assert!(helixsr_modes(None).is_empty());
+    }
+
+    #[test]
+    fn the_helixsr_upscaler_matches_the_mode_and_the_curation() {
+        use pitagames_platform::gpu::GpuArch;
+        let compat = cyberpunk();
+        let rdna1 = gpu(GpuArch::Rdna1);
+
+        // The Scaler is OptiScaler-based: it maps onto the game's HLX DLSS (the
+        // curated recommendation falling back to the default).
+        assert_eq!(
+            helixsr_upscaler(HelixsrMode::Scaler, Some(&compat), &rdna1),
+            Upscaler::HlxDlss
+        );
+        // A game that recommends HLX FSR 4 keeps it.
+        let mut fsr4 = cyberpunk();
+        fsr4.upscaling.recommended.insert(
+            pitagames_platform::compat::Arch::Rdna1,
+            pitagames_platform::compat::UpscalerId::HlxFsr4,
+        );
+        assert_eq!(
+            helixsr_upscaler(HelixsrMode::Scaler, Some(&fsr4), &rdna1),
+            Upscaler::HlxFsr4
+        );
+        // The FSR 3.1 drop-in has its own upscaler field.
+        assert_eq!(
+            helixsr_upscaler(HelixsrMode::Fsr31Dropin, Some(&compat), &rdna1),
+            Upscaler::HlxFsr4DropIn
+        );
+    }
+
+    #[test]
+    fn installing_helixsr_claims_the_slot_and_offers_to_uninstall_the_old_owner() {
+        // Tier B owns the slot before the install.
+        let mut previous = profile();
+        previous.injection = Injection::Manual;
+        let mut editor = GraphicsEditor::new(previous);
+
+        editor.enable_helixsr(Upscaler::HlxDlss);
+
+        assert_eq!(editor.draft().upscaler, Upscaler::HlxDlss);
+        assert_eq!(editor.draft().injection, Injection::HelixSr);
+        assert_eq!(editor.draft().slot_owner(), SlotOwner::HelixSr);
+
+        // The single-slot offer reads the change and names the old owner.
+        let switch = slot_switch(editor.applied(), editor.draft(), Some("optiscaler"))
+            .expect("a slot switch");
+        assert_eq!(switch.from, SlotOwner::TierB);
+        assert_eq!(switch.to, SlotOwner::HelixSr);
+        let offer = switch.offer().expect("an offer");
+        assert!(offer.contains("optiscaler"), "{offer}");
+        assert!(offer.contains("HelixSR"), "{offer}");
     }
 
     fn nr() -> pitagames_core::profile::NeuralRendering {
