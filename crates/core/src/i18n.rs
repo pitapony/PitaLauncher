@@ -283,15 +283,15 @@ mod tests {
     /// ADR-0032 splits the display name from the identifiers: a user reads
     /// "Pita Launcher", every identifier stays `pitagames`. The catalog scan
     /// above only sees the catalog, so a user-visible string literal buried in
-    /// `crates/app` (which renders the UI) or `crates/platform` (which prints
-    /// some) can escape it. This is the source list for the guard that closes
-    /// that gap.
+    /// `crates/app` (which renders the UI), `crates/platform` or `crates/stores`
+    /// (which print some) can escape it. This is the source list for the guard
+    /// that closes that gap.
     fn ui_sources() -> Vec<PathBuf> {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("crates/");
         let mut sources = Vec::new();
-        for crate_dir in ["app", "platform"] {
+        for crate_dir in ["app", "platform", "stores"] {
             let src = crates.join(crate_dir).join("src");
             for entry in fs::read_dir(&src).unwrap_or_else(|_| panic!("read {}", src.display())) {
                 let path = entry.expect("a source entry").path();
