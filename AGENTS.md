@@ -102,7 +102,7 @@ in `Cargo.toml` at 1.89 or higher.
 `pitagames-cli` subcommands: `scan`, `install`, `metadata`, `proton`, `gpu`, `capability`,
 `nr`, `helixsr`, `support {verify,bundle}`, `compat`, `anticheat`, `eac`, `profile`, `logs`, `import`,
 `prefix`, `disk`, `perf`, `mods {release,ini,capture,…}`, `repair`, `history`, `launch`,
-`stores {status,updates,sync,update}`, `desktop-entry`, `session`, `activate`,
+`stores {status,updates,sync,update,tools}`, `desktop-entry`, `session`, `activate`,
 `launch-options`, `compat-tool`, `steam-account`, `epic`, `amazon`, `gog`.
 
 ## Non-negotiable constraints

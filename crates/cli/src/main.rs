@@ -63,6 +63,7 @@ use pitagames_stores::steam_config::{
     self, CompatRestoreReport, CompatWriteReport, SteamProcessState, WriteOptions, WriteReport,
 };
 use pitagames_stores::sync::{self, Backends, SyncReport};
+use pitagames_stores::tools;
 use pitagames_stores::{
     CliCommand, CliHandle, CliOptions, CliSpec, DEFAULT_PRIORITY, DownloadProgress, ProgressEvent,
     ProgressParser,
@@ -6692,7 +6693,10 @@ fn stores(args: &[String]) -> Result<()> {
     }
 
     if let Some(name) = parsed.subcommand.as_deref()
-        && !matches!(name, "status" | "updates" | "sync" | "update" | "verify")
+        && !matches!(
+            name,
+            "status" | "updates" | "sync" | "update" | "verify" | "tools"
+        )
     {
         bail!(
             "unknown subcommand `{name}` for `stores`\n\n{}",
@@ -6705,6 +6709,7 @@ fn stores(args: &[String]) -> Result<()> {
         Some("sync") => stores_sync(&parsed),
         Some("update") => stores_update(&parsed),
         Some("verify") => stores_verify(&parsed),
+        Some("tools") => stores_tools(&parsed),
         _ => stores_status(&parsed),
     }
 }
@@ -6931,6 +6936,77 @@ fn stores_status(parsed: &StoresArgs) -> Result<()> {
 
     for report in &reports {
         print_store_row(report);
+    }
+    Ok(())
+}
+
+/// List the store tools PitaGames can manage: the pinned version, whether it is
+/// installed, and where.
+///
+/// This is the pin registry and the on-disk status only — it never downloads or
+/// installs anything. "Installed" means the exact pinned version is present
+/// under the tools dir; `--dir` points that root somewhere other than the XDG
+/// default.
+fn stores_tools(parsed: &StoresArgs) -> Result<()> {
+    if !parsed.filters.is_empty()
+        || parsed.list
+        || parsed.with_stores
+        || parsed.program.is_some()
+        || parsed.game_program.is_some()
+        || parsed.log_dir.is_some()
+        || parsed.steam_root.is_some()
+        || parsed.db.is_some()
+        || parsed.title.is_some()
+        || parsed.dry_run
+    {
+        bail!(
+            "--store, --list, --with-stores, --program, --game-program, --log-dir, \
+             --steam-root, --db, --title and --dry-run do not belong to `stores tools`\n\n{}",
+            stores_usage()
+        );
+    }
+
+    let dir = parsed
+        .dir
+        .clone()
+        .or_else(tools::default_dir)
+        .context("no data directory; pass --dir <path>")?;
+    // The shipped pins, with a user override file merged over them (a missing
+    // file is not an error).
+    let registry = tools::Registry::effective(tools::default_user_path().as_deref())?;
+    let states = tools::status(&dir, &registry);
+
+    if parsed.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "dir": dir, "tools": states }))?
+        );
+        return Ok(());
+    }
+
+    if states.is_empty() {
+        println!("No store tools are pinned.");
+        return Ok(());
+    }
+    println!("Dir: {}", dir.display());
+    println!(
+        "{:<12} {:<12} {:<10} {:<14} WHERE",
+        "TOOL", "PROGRAM", "VERSION", "STATE"
+    );
+    for state in &states {
+        let state_label = if state.installed {
+            "installed"
+        } else {
+            "not installed"
+        };
+        println!(
+            "{:<12} {:<12} {:<10} {:<14} {}",
+            state.tool,
+            state.program,
+            state.tag,
+            state_label,
+            state.path.display()
+        );
     }
     Ok(())
 }
@@ -9820,13 +9896,15 @@ fn stores_usage() -> String {
      \x20                 pitagames-cli stores updates [--steam-root <dir>] [--with-stores] [--json]\n\
      \x20                 pitagames-cli stores sync [--store <name>] [--db <path>] [--dry-run] [--json]\n\
      \x20                 pitagames-cli stores update --store <name> <id> [--title <t>] [--dir <dir>] [--dry-run] [--json]\n\
-      \x20                 pitagames-cli stores verify --store <name> <id> [--title <t>] [--dir <dir>] [--dry-run] [--json]\n\n\
+      \x20                 pitagames-cli stores verify --store <name> <id> [--title <t>] [--dir <dir>] [--dry-run] [--json]\n\
+      \x20                 pitagames-cli stores tools [--dir <path>] [--json]\n\n\
      SUBCOMMANDS:\n    \
      status                 Each CLI store's row (default)\n    \
      updates                The unified 'update available' list\n    \
      sync                   Cache each CLI store's library in the database\n    \
      update                 Apply one store game's update through the install queue\n    \
-      verify                 Repair an install with the store's own verify (no download)\n\n\
+      verify                 Repair an install with the store's own verify (no download)\n    \
+      tools                  The store tools PitaGames can manage: pin, version, installed, where\n\n\
      OPTIONS:\n    \
      --store <name>         Limit to epic, amazon or gog (repeatable; status, sync, update, verify)\n    \
      --list                 Also fetch owned/installed counts (status only)\n    \
@@ -9837,7 +9915,7 @@ fn stores_usage() -> String {
      --with-stores          Include the CLI stores' installs in the update list\n    \
      --db <path>            Database to write (sync only; default: the XDG one)\n    \
      --title <title>        The game's title for the update's plan (update only; default: the id)\n    \
-     --dir <dir>            The game's existing install directory (update only)\n    \
+     --dir <dir>            The game's existing install directory (update), or the tools root (tools)\n    \
      --dry-run              Print the planned commands, do not run (sync, update)\n    \
      --json                 Print the result as JSON\n    \
      -h, --help             Show this help\n\n\
@@ -9852,7 +9930,10 @@ fn stores_usage() -> String {
      library — and other stores' rows are never deleted.\n\n\
      update is an install of an existing id plus a verify: it rides the same\n\
      serial queue and the same worker a fresh install does, so an update behaves\n\
-     like an install (Steam updates stay `steam://install`)."
+     like an install (Steam updates stay `steam://install`).\n\n\
+     tools lists the store tools PitaGames ships a pin for (legendary, nile, gogdl):\n\
+     each tool's program, pinned version, whether that exact version is installed\n\
+     under the tools directory, and the path it lives at. It downloads nothing."
         .to_string()
 }
 
@@ -11666,6 +11747,23 @@ mod tests {
         assert!(parse_stores_args(&["--store".to_string()]).is_err());
         assert!(parse_stores_args(&["--bogus".to_string()]).is_err());
         assert!(parse_stores_args(&["--help".to_string()]).unwrap().help);
+    }
+
+    #[test]
+    fn parses_the_stores_tools_subcommand() {
+        let parsed = parse_stores_args(&[
+            "tools".to_string(),
+            "--dir".to_string(),
+            "/tmp/tools".to_string(),
+            "--json".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.subcommand.as_deref(), Some("tools"));
+        assert_eq!(parsed.dir, Some(PathBuf::from("/tmp/tools")));
+        assert!(parsed.json && !parsed.help);
+
+        // `tools` takes no positional, and `--dir` is its only extra flag.
+        assert!(parse_stores_args(&["tools".to_string(), "extra".to_string()]).is_err());
     }
 
     #[test]

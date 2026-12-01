@@ -42,6 +42,7 @@ pub mod status;
 pub mod steam;
 pub mod steam_config;
 pub mod sync;
+pub mod tools;
 pub mod vdf;
 mod vdf_edit;
 pub mod watch;
@@ -79,6 +80,7 @@ pub use steam_config::{
     read_launch_options, restore_compat_tool, restore_launch_options,
 };
 pub use sync::{Backends, StoreLibrary, SyncReport};
+pub use tools::{Registry as ToolRegistry, ToolPin, ToolState};
 pub use watch::{ChangeOp, DEFAULT_DEBOUNCE, Debouncer, LibraryChange, LibraryWatcher, WatchError};
 
 /// One lock for every test that mutates the process environment.

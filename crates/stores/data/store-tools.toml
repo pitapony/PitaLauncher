@@ -1,0 +1,38 @@
+# Shipped pins for the store tools PitaGames manages itself.
+#
+# Each entry is a pinned GitHub release: the exact asset we fetch, its SHA-256
+# (computed from the bytes by us, and the trust anchor — never the host's own
+# digest, per ADR-0024), and the program name the binary is run as. The set is
+# data, not code: rotating a tool or a version is an edit here, not a program
+# change. A user file (`<XDG_CONFIG_HOME>/pitagames/tools/pins.toml`) can add a
+# pin or replace one by `tool` name.
+#
+# The layout these land in is `<XDG_DATA_HOME>/pitagames/tools/<tool>/<tag>/<program>`
+# with a relative symlink at `.../tools/bin/<program>`.
+
+[[tools]]
+tool = "legendary"
+program = "legendary"
+source = "github"
+project = "legendary-gl/legendary"
+tag = "0.21.1"
+asset = "legendary_linux_x64"
+sha256 = "dbed33bbe96031e65858233e4badf0a1d401bb6cb0cc995d1237cf3a0c826a45"
+
+[[tools]]
+tool = "nile"
+program = "nile"
+source = "github"
+project = "imLinguin/nile"
+tag = "v1.2.0"
+asset = "nile_linux_x86_64"
+sha256 = "d73519514df9d52c50c6feec629373cc3a0d9504e087b6c7372a8ca8a95e7bfe"
+
+[[tools]]
+tool = "gogdl"
+program = "gogdl"
+source = "github"
+project = "Heroic-Games-Launcher/heroic-gogdl"
+tag = "v1.4.1"
+asset = "gogdl_linux_x86_64"
+sha256 = "685d550ee0ccc509e368da375822a44226206ffe39c5ed1bb8967014aab3dd2c"

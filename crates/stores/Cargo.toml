@@ -20,6 +20,8 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
+# `tools` reads the shipped/user pin TOML; the same parser `platform` uses.
+toml.workspace = true
 
 # The Heroic/Lutris/Bottles importers (`import`). `rusqlite` is the same SQLite
 # binding `pitagames-db` links through `sqlx` (both use `libsqlite3-sys` 0.30),
