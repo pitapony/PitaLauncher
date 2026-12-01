@@ -101,7 +101,7 @@ what a first-use fetch needs, and by M4 it already existed (`mods::release`,
 
 ## References
 
-- spec #59; `docs/m2-store-tools.md` (the slice doc, with ticket #61).
+- spec #59 (the `docs/m2-store-tools.md` slice doc arrives with ticket #64).
 - `docs/adr/0024` (pinned releases; never redistribute), `docs/adr/0030`
   (superseded here for store CLIs only), `docs/adr/0012` (GOG's two CLIs).
 - plan §4 *Store layer*, §8 *Storage* (`tools/`), §10 *Packaging* (the
