@@ -46,10 +46,12 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process;
 
 use pitagames_core::paths;
 use pitagames_mods::release::{Fetcher, PinnedRelease, ReleaseError, ReleaseSource};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// The shipped pin registry, embedded at build time.
 ///
@@ -249,28 +251,40 @@ pub fn status(dir: &Path, registry: &Registry) -> Vec<ToolState> {
     registry
         .tools
         .iter()
-        .map(|pin| {
-            let path = dir.join(&pin.tool).join(&pin.tag).join(&pin.program);
-            ToolState {
-                tool: pin.tool.clone(),
-                program: pin.program.clone(),
-                tag: pin.tag.clone(),
-                installed: path.is_file(),
-                path,
-            }
-        })
+        .map(|pin| state_for(pin, dir))
         .collect()
 }
 
-/// The pinned tools whose exact version is not installed yet.
+/// The [`ToolState`] a single pin resolves to under `dir`.
+///
+/// "Installed" means the versioned entry is a **regular executable file**, not
+/// merely that something exists at the path: an interrupted install (a truncated
+/// or non-executable leftover) is *not* installed, so the tool stays available
+/// for a retry rather than being hidden behind a half-present file.
+fn state_for(pin: &ToolPin, dir: &Path) -> ToolState {
+    let path = dir.join(&pin.tool).join(&pin.tag).join(&pin.program);
+    ToolState {
+        tool: pin.tool.clone(),
+        program: pin.program.clone(),
+        tag: pin.tag.clone(),
+        installed: is_regular_executable(&path),
+        path,
+    }
+}
+
+/// The pinned tools whose exact version is not installed yet, each with its pin.
 ///
 /// These are the opt-in candidates an install action offers; ticket #61's
-/// install pipeline turns each one into a fetch. Kept public and separate from
-/// [`status`] so a caller can ask "what is missing" without filtering.
-pub fn available(dir: &Path, registry: &Registry) -> Vec<ToolState> {
-    status(dir, registry)
-        .into_iter()
-        .filter(|state| !state.installed)
+/// install pipeline turns each one into a fetch. The pin travels with its state
+/// so a caller never has to look it back up by name.
+pub fn available<'a>(dir: &Path, registry: &'a Registry) -> Vec<(ToolState, &'a ToolPin)> {
+    registry
+        .tools
+        .iter()
+        .filter_map(|pin| {
+            let state = state_for(pin, dir);
+            (!state.installed).then_some((state, pin))
+        })
         .collect()
 }
 
@@ -329,8 +343,10 @@ pub enum ToolInstallError {
 /// while versions stay side by side. Re-running with a newer pin repoints that
 /// symlink without disturbing the older version's directory.
 ///
-/// Before it reports success it confirms the path is a regular executable file;
-/// anything else is refused rather than reported as installed.
+/// The bytes are written to a sibling temp file and `rename`d into place, so an
+/// interrupted install never leaves a half-written file at the final path (see
+/// [`status`], which only counts a regular executable as installed). Only after
+/// the rename is the `bin/` symlink created or repointed.
 pub fn install(
     pin: &ToolPin,
     dir: &Path,
@@ -339,21 +355,11 @@ pub fn install(
     // Fetch + verify first: a digest mismatch returns before anything is written.
     let fetched = pin.pinned().fetch(fetcher)?;
 
-    let versioned = dir.join(&pin.tool).join(&pin.tag);
-    fs::create_dir_all(&versioned).map_err(|source| ToolInstallError::Io {
-        action: "create",
-        path: versioned.clone(),
-        source,
-    })?;
-    let path = versioned.join(&pin.program);
-    fs::write(&path, &fetched.bytes).map_err(|source| ToolInstallError::Io {
-        action: "write",
-        path: path.clone(),
-        source,
-    })?;
-    make_executable(&path)?;
+    let path = dir.join(&pin.tool).join(&pin.tag).join(&pin.program);
+    atomic_write_executable(&path, &fetched.bytes)?;
 
-    // Confirm what we are about to report: a regular executable file.
+    // Confirm what we are about to report: the atomic rename produced a regular
+    // executable file (not a truncation, a directory, or a plain data file).
     if !is_regular_executable(&path) {
         return Err(ToolInstallError::NotExecutable {
             program: pin.program.clone(),
@@ -374,23 +380,58 @@ pub fn install(
     })
 }
 
-/// Give `path` mode `0o755`.
-fn make_executable(path: &Path) -> Result<(), ToolInstallError> {
+/// Write `bytes` to `path` atomically, as a `0o755` executable.
+///
+/// The bytes go to a sibling temp file, get their mode and an `fsync`, and are
+/// then `rename`d into place, so a reader never observes a truncated file: the
+/// final path is either absent or a complete executable. This is the same
+/// temp-file-beside-the-target shape `core::profile_file` and the store writers
+/// use. On any failure the temp file is removed and the destination is left
+/// untouched.
+fn atomic_write_executable(path: &Path, bytes: &[u8]) -> Result<(), ToolInstallError> {
+    use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;
 
-    let mut permissions = fs::metadata(path)
-        .map_err(|source| ToolInstallError::Io {
-            action: "stat",
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&directory).map_err(|source| ToolInstallError::Io {
+        action: "create",
+        path: directory.clone(),
+        source,
+    })?;
+
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tool".to_string());
+    let stamp = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let temp = directory.join(format!(".{name}.tmp-{}-{stamp}", process::id()));
+
+    let result = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        file.sync_all()?;
+        fs::rename(&temp, path)?;
+        // Best-effort durability of the rename itself.
+        if let Ok(dir) = fs::File::open(&directory) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if let Err(source) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(ToolInstallError::Io {
+            action: "write",
             path: path.to_path_buf(),
             source,
-        })?
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).map_err(|source| ToolInstallError::Io {
-        action: "chmod",
-        path: path.to_path_buf(),
-        source,
-    })
+        });
+    }
+    Ok(())
 }
 
 /// Whether `path` is a regular file with at least one executable bit set.
@@ -482,11 +523,17 @@ mod tests {
         }
     }
 
-    /// Write the pinned version's binary for `tool` under `dir`.
+    /// Write the pinned version's binary for `tool` under `dir`, executable.
     fn install_script(dir: &Path, tool: &str, tag: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
         let versioned = dir.join(tool).join(tag);
         fs::create_dir_all(&versioned).unwrap();
-        fs::write(versioned.join(format!("{tool}-bin")), "#!/bin/sh\n").unwrap();
+        let path = versioned.join(format!("{tool}-bin"));
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
     }
 
     #[test]
@@ -585,7 +632,29 @@ mod tests {
 
         let available = available(dir.path(), &registry);
         assert_eq!(available.len(), 1);
-        assert_eq!(available[0].tool, "nile");
+        assert_eq!(available[0].0.tool, "nile");
+        // The pin travels with the state, so a caller need not look it up.
+        assert_eq!(available[0].1.tool, "nile");
+    }
+
+    #[test]
+    fn a_non_executable_leftover_is_not_installed_and_is_offered_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry(&["legendary"]);
+
+        // An interrupted install's tail: a regular file at the final path, but
+        // not executable (the atomic rename never happened).
+        let versioned = dir.path().join("legendary").join("v9.9.9");
+        fs::create_dir_all(&versioned).unwrap();
+        fs::write(versioned.join("legendary-bin"), b"truncated").unwrap();
+
+        let states = status(dir.path(), &registry);
+        assert!(
+            !states[0].installed,
+            "a non-executable leftover must not count as installed"
+        );
+        // So a re-install is still offered.
+        assert_eq!(available(dir.path(), &registry).len(), 1);
     }
 
     #[test]
@@ -823,6 +892,23 @@ sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             PathBuf::from("../legendary/0.21.1/legendary-bin")
         );
         assert_eq!(fs::read(&link).unwrap(), bytes);
+    }
+
+    #[test]
+    fn install_leaves_no_temp_file_beside_the_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"#!/bin/sh\necho legendary\n".to_vec();
+        let pin = pin_for("legendary", "0.21.1", &bytes);
+        install(&pin, dir.path(), &fetcher_for(&pin, bytes)).unwrap();
+
+        // The atomic write renames its temp file into place, so only the
+        // executable remains in the version directory.
+        let names: Vec<String> = fs::read_dir(dir.path().join("legendary").join("0.21.1"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["legendary-bin"]);
     }
 
     #[test]

@@ -7029,11 +7029,19 @@ fn stores_tools(parsed: &StoresArgs) -> Result<()> {
     Ok(())
 }
 
+/// One tool that failed to install, with the reason it failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FailedTool {
+    tool: String,
+    reason: String,
+}
+
 /// Fetch, verify and install every pinned tool that is not on disk yet.
 ///
 /// Every missing tool is attempted, so one failure does not hide the others: the
 /// per-tool result is reported for each, a failure names the tool and the
-/// reason, and the command exits non-zero if any failed. Nothing already
+/// reason, and the command exits non-zero if any failed — the returned error
+/// carries each `tool: reason` pair, not just the names. Nothing already
 /// installed is re-fetched.
 fn install_store_tools(
     dir: &Path,
@@ -7041,24 +7049,25 @@ fn install_store_tools(
     fetcher: &dyn Fetcher,
     json: bool,
 ) -> Result<()> {
+    // Each candidate arrives with its pin, so there is no name lookup here.
     let pending = tools::available(dir, registry);
     let mut installed = Vec::new();
-    let mut failed: Vec<(String, String)> = Vec::new();
+    let mut failed: Vec<FailedTool> = Vec::new();
 
-    for state in &pending {
-        let Some(pin) = registry.get(&state.tool) else {
-            continue;
-        };
+    for (state, pin) in &pending {
         match tools::install(pin, dir, fetcher) {
             Ok(report) => installed.push(report),
-            Err(error) => failed.push((state.tool.clone(), error.to_string())),
+            Err(error) => failed.push(FailedTool {
+                tool: state.tool.clone(),
+                reason: error.to_string(),
+            }),
         }
     }
 
     if json {
         let failures: Vec<serde_json::Value> = failed
             .iter()
-            .map(|(tool, reason)| serde_json::json!({ "tool": tool, "reason": reason }))
+            .map(|failure| serde_json::json!({ "tool": failure.tool, "reason": failure.reason }))
             .collect();
         println!(
             "{}",
@@ -7085,18 +7094,18 @@ fn install_store_tools(
             println!("  link       {}", report.link.display());
             println!("  sha256     {}", report.sha256);
         }
-        for (tool, reason) in &failed {
-            eprintln!("Failed to install {tool}: {reason}");
+        for failure in &failed {
+            eprintln!("Failed to install {}: {}", failure.tool, failure.reason);
         }
     }
 
     if !failed.is_empty() {
-        let names = failed
+        let details = failed
             .iter()
-            .map(|(tool, _)| tool.as_str())
+            .map(|failure| format!("{}: {}", failure.tool, failure.reason))
             .collect::<Vec<_>>()
-            .join(", ");
-        bail!("failed to install store tool(s): {names}");
+            .join("; ");
+        bail!("failed to install store tool(s): {details}");
     }
     Ok(())
 }
@@ -11951,9 +11960,14 @@ mod tests {
             tools: vec![pin.clone()],
         };
         let error = install_store_tools(dir.path(), &registry, &fetcher, true).unwrap_err();
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("legendary"),
-            "the failure names the tool: {error}"
+            message.contains("legendary"),
+            "the failure names the tool: {message}"
+        );
+        assert!(
+            message.contains("digest mismatch"),
+            "the failure carries the reason, not just the name: {message}"
         );
         assert!(!dir.path().join("legendary").exists());
     }
