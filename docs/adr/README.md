@@ -52,6 +52,7 @@ anything not covered here.
 | [0030](0030-updates-ride-the-install-queue.md) | Updates ride the install queue; Proton/GE updates are opt-in and pinned | Accepted |
 | [0031](0031-eac-linux-v2-readiness-and-the-boot-chain-gate.md) | EAC Linux v2 readiness and the boot-chain gate | Accepted |
 | [0032](0032-display-name-and-identifiers.md) | The display name is "Pita Launcher"; identifiers stay `pitagames` | Accepted (extends 0002) |
+| [0033](0033-store-tools-fetched-on-demand.md) | Store tools are fetched on demand from pinned GitHub releases | Accepted (supersedes 0030's store-CLI clause only) |
 
 ## See also
 

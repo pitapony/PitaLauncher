@@ -9,7 +9,9 @@
 //! This module is the framework-free foundation, and it is **data plus status
 //! only**: it names the tools, where their pins live, and which of them are
 //! already on disk. Nothing here downloads or installs anything — that is the
-//! install pipeline's job.
+//! install pipeline's job. The premise that the launcher fetches these tools
+//! itself, rather than leaving them to the package manager, is [ADR-0033]:
+//! on-demand, opt-in, from each project's own pinned GitHub release.
 //!
 //! ```text
 //!  Registry (shipped + user) ──► ToolPin { tool, program, tag, asset, sha256 }
@@ -34,6 +36,7 @@
 //! resolution path.
 //!
 //! [ADR-0024]: docs/adr/0024-run-upstream-installers-never-redistribute.md
+//! [ADR-0033]: docs/adr/0033-store-tools-fetched-on-demand.md
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -95,8 +98,15 @@ pub struct Registry {
 
 impl Registry {
     /// Parse a registry document.
+    ///
+    /// Digests are normalised to lowercase as they load, so the stored value is
+    /// canonical (a pin's `sha256` is documented as lowercase hex).
     pub fn parse(text: &str) -> Result<Self, RegistryError> {
-        Ok(toml::from_str(text)?)
+        let mut registry: Self = toml::from_str(text)?;
+        for pin in &mut registry.tools {
+            pin.sha256 = pin.sha256.to_ascii_lowercase();
+        }
+        Ok(registry)
     }
 
     /// Read a registry from a file.
@@ -247,6 +257,10 @@ pub fn status(dir: &Path, registry: &Registry) -> Vec<ToolState> {
 }
 
 /// The pinned tools whose exact version is not installed yet.
+///
+/// These are the opt-in candidates an install action offers; ticket #61's
+/// install pipeline turns each one into a fetch. Kept public and separate from
+/// [`status`] so a caller can ask "what is missing" without filtering.
 pub fn available(dir: &Path, registry: &Registry) -> Vec<ToolState> {
     status(dir, registry)
         .into_iter()
@@ -480,16 +494,89 @@ sha256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 
     #[test]
     fn default_dir_and_bin_dir_live_under_the_data_dir() {
+        let base = tempfile::tempdir().unwrap();
         let guard = crate::TEST_ENV_LOCK.lock().unwrap();
         // SAFETY: only the tests under this lock touch the XDG variables.
-        unsafe { std::env::set_var("XDG_DATA_HOME", "/tmp/tools-xdg-data") };
+        unsafe { std::env::set_var("XDG_DATA_HOME", base.path()) };
         let dir = default_dir();
         let bin = bin_dir();
         unsafe { std::env::remove_var("XDG_DATA_HOME") };
         drop(guard);
 
         let dir = dir.expect("a data dir");
-        assert_eq!(dir, PathBuf::from("/tmp/tools-xdg-data/pitagames/tools"));
+        assert_eq!(dir, base.path().join("pitagames").join("tools"));
         assert_eq!(bin, Some(dir.join("bin")));
+    }
+
+    #[test]
+    fn a_loaded_digest_is_normalised_to_lowercase() {
+        let upper = "AB".repeat(32);
+        let text = format!(
+            r#"
+[[tools]]
+tool = "legendary"
+program = "legendary"
+source = "github"
+project = "legendary-gl/legendary"
+tag = "0.21.1"
+asset = "legendary_linux_x64"
+sha256 = "{upper}"
+"#
+        );
+
+        let registry = Registry::parse(&text).unwrap();
+        registry
+            .validate()
+            .expect("an uppercase digest is accepted");
+        assert_eq!(
+            registry.get("legendary").unwrap().sha256,
+            "ab".repeat(32),
+            "the stored digest is canonical lowercase"
+        );
+    }
+
+    #[test]
+    fn a_malformed_registry_document_fails_to_load() {
+        // Not TOML at all.
+        assert!(Registry::parse("[[tools]").is_err());
+
+        // Valid TOML, but a pin with an empty digest fails validation.
+        let empty_digest = r#"
+[[tools]]
+tool = "legendary"
+program = "legendary"
+source = "github"
+project = "legendary-gl/legendary"
+tag = "0.21.1"
+asset = "legendary_linux_x64"
+sha256 = ""
+"#;
+        let registry = Registry::parse(empty_digest).expect("valid TOML");
+        assert!(
+            matches!(registry.validate(), Err(RegistryError::InvalidPin { .. })),
+            "an empty digest is refused by validation"
+        );
+
+        // A missing required field is a parse failure.
+        let missing_field = r#"
+[[tools]]
+tool = "legendary"
+source = "github"
+project = "legendary-gl/legendary"
+tag = "0.21.1"
+asset = "legendary_linux_x64"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"#;
+        assert!(
+            Registry::parse(missing_field).is_err(),
+            "a pin with no program is not parsed"
+        );
+
+        // The same empty-digest document fails through the file path `effective`
+        // uses (not just an in-memory field mutation).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins.toml");
+        fs::write(&path, empty_digest).unwrap();
+        assert!(Registry::effective(Some(&path)).is_err());
     }
 }
