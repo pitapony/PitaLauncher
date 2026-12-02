@@ -94,6 +94,7 @@ mod store_sync;
 mod stores_view;
 mod supervisor;
 mod terminal;
+mod tools_install;
 mod tray;
 mod wrappers;
 
