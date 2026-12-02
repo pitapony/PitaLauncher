@@ -30,6 +30,7 @@ Three rules shape it:
 | Item | Role |
 |---|---|
 | `app::settings` (`crates/app/src/settings.rs`) | the framework-free model (`Control`, `Intent`, `rows`/`cells`/`bands`/`graph`, `selected`, `toggle_on`, `apply`) and the one Dioxus component |
+| `app::storage_section` (`crates/app/src/storage_section.rs`) | the framework-free **Games storage** model: the destinations (`StorageTarget`), the cells (`StorageAction`), `commit`, and the validation verdicts (check without creating, ensure on commit) |
 | `app::runtime` (`runtime::new_profile`) | builds a new profile, seeding its wrapper chain from the Settings default |
 | `app::detail` (`create_profile`) | creates profiles through `runtime::new_profile` |
 | `app::shell` (`ShellState::set`) | the theme chips switch the live shell and remember it, exactly as `F11`/`Guide` do |
@@ -52,7 +53,8 @@ cell to every other).
 one field the control names and returns what the component must do next —
 `Save`, `SaveAndSync` (the compat toggle turning *on* copies the database now),
 `Sync` (the **Sync now** button), `SwitchShell` (the live shell is the shell
-state's business, not a config write), `RestoreSteam`, or `OpenControls`. The
+state's business, not a config write), `RestoreSteam`, `OpenControls`, or
+`EditStorage` (a Games-storage Choose cell opening the on-screen keyboard). The
 component re-reads the file before applying, so it can never clobber a field
 another writer (the shell's remembered `last_shell`) changed while it was open.
 
@@ -71,6 +73,8 @@ another writer (the shell's remembered `last_shell`) changed while it was open.
 | Wrapper defaults | GameMode / MangoHud / Gamescope | `[wrapper]` |
 | Compatibility database | **Keep a synced copy** | `[compat] sync` (and copies now) |
 | Compatibility database | Sync now | copies `compat/*.toml` into the data directory |
+| Games storage | Default destination Choose / Clear | `[storage] games_dir` |
+| Games storage | Epic / Amazon / GOG Choose / Clear | `[storage.stores] epic` / `amazon` / `gog` |
 | Steam configuration | Restore Steam changes | `runtime::restore` for every Steam row |
 | Controls | Remap input | leaves to `View::Controls` |
 
@@ -96,6 +100,31 @@ stale copy cannot win the loader's later-source merge. The toggle copies when it
 is switched on, **Sync now** copies on demand, and `pumps::bootstrap` refreshes
 the copy once per launch while the preference is on — so a package update is
 picked up without opening Settings.
+
+## Games storage
+
+The one configurable root the install planner consults (ticket #66,
+`core::storage`) is edited here. The section shows two kinds of destination: the
+**default** folder every store installs into, and one **override per CLI store**
+(Epic, Amazon, GOG) that wins over the default for that store. Steam is
+deliberately absent — its library folders are Steam's own, read and never
+written (ADR-0008), and the section says so.
+
+Each destination is one row with two cells (a Choose and a Clear), so the row is
+one `Band` in the screen's ragged graph: the d-pad walks to it, `Confirm` opens
+the on-screen keyboard seeded with the current path, and `Clear` unsets it (a
+blank commit is "unset", not a path of spaces). The pointer clicks the same
+cells; the pad's `Search` also types for the focused row. Typing goes through
+`app::osk`, so the couch and the desktop share one editor.
+
+Validation is surfaced in the row, never only logged. `check` runs **without
+creating** anything when the screen opens, so merely visiting Settings never
+makes a folder: it reports *exists*, *missing*, or *not writable*. A commit runs
+`ensure` (the install planner's own `storage::ensure_dir`): a missing folder is
+created and reported *created*, one that cannot be written, or is a file, is
+refused with the path in the message — so a fresh install does not fail halfway.
+The choice is written through `AppConfig::save_default` (the atomic
+`safe_default` writer the shell and the CLI share), so it survives a restart.
 
 ## Reading the rest
 

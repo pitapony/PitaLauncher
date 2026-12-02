@@ -16,13 +16,14 @@
 
 use dioxus::prelude::*;
 use pitagames_core::GameId;
+use pitagames_core::StorageConfig;
 use pitagames_core::i18n::t;
 use pitagames_core::paths;
 use pitagames_core::profile::GamescopeOptions;
 use pitagames_core::ui::{
     AppConfig, MAX_SAFE_AREA_PCT, MAX_UI_SCALE, MIN_UI_SCALE, Shell, StartMode,
 };
-use pitagames_input::{Action, Band, FocusGraph};
+use pitagames_input::{Action, Band, FocusGraph, OnScreenKeyboard, OskPress};
 use pitagames_platform::proton::DiscoveryReport;
 
 use crate::View;
@@ -31,6 +32,7 @@ use crate::focus::{self, ActionChannel};
 use crate::library::Library;
 use crate::session::Session;
 use crate::shell;
+use crate::storage_section::{self, StorageAction, StorageTarget, Validation};
 
 /// The step a `−`/`+` press applies to the UI scale.
 pub const UI_SCALE_STEP: f32 = 0.25;
@@ -79,6 +81,8 @@ pub enum Control {
     ExportSettings,
     /// Save the rendered export into the data directory.
     SaveExport,
+    /// A Games-storage cell: type a destination, or clear one.
+    Storage(StorageAction),
 }
 
 /// What the component must do after a control mutated the config.
@@ -102,6 +106,8 @@ pub enum Intent {
     Export,
     /// Save the rendered settings export now.
     SaveExport,
+    /// Open the on-screen keyboard to type this Games-storage destination.
+    EditStorage(StorageTarget),
 }
 
 /// The controls, grouped into the rows the screen draws.
@@ -110,7 +116,7 @@ pub enum Intent {
 /// row and Up/Down walk the sections. The grouping is the single source of the
 /// cell order, so [`cells`] and [`bands`] cannot disagree.
 fn rows() -> Vec<Vec<Control>> {
-    vec![
+    let mut rows = vec![
         vec![
             Control::Shell(Shell::Desktop),
             Control::Shell(Shell::Console),
@@ -134,12 +140,21 @@ fn rows() -> Vec<Vec<Control>> {
             Control::WrapperGamescope,
         ],
         vec![Control::CompatSync, Control::CompatSyncNow],
+    ];
+    // Games storage, right after the compat section: one row per destination —
+    // the default folder and each CLI store — each with Choose and Clear. The
+    // rows are the section model's own cells, so the two cannot drift.
+    for pair in storage_section::cells().chunks(2) {
+        rows.push(pair.iter().copied().map(Control::Storage).collect());
+    }
+    rows.extend([
         vec![Control::RestoreSteam],
         vec![Control::OpenControls],
         // Maintenance is the repair + export section at the foot of the screen.
         vec![Control::RunRepair],
         vec![Control::ExportSettings, Control::SaveExport],
-    ]
+    ]);
+    rows
 }
 
 /// Every focusable control, in reading order (the flat cell ids).
@@ -266,6 +281,13 @@ pub fn apply(control: Control, config: &mut AppConfig) -> Intent {
         Control::RunRepair => Intent::RunRepair,
         Control::ExportSettings => Intent::Export,
         Control::SaveExport => Intent::SaveExport,
+        Control::Storage(action) => match action {
+            StorageAction::Edit(target) => Intent::EditStorage(target),
+            StorageAction::Clear(target) => {
+                storage_section::commit(&mut config.storage, target, "");
+                Intent::Save
+            }
+        },
     }
 }
 
@@ -395,12 +417,44 @@ pub fn SettingsView(props: SettingsProps) -> Element {
     // The rendered settings export, shown in a selectable box and copied or
     // saved from the same text. `None` until the user asks for one.
     let export = use_signal(|| None::<String>);
+    // The Games-storage on-screen keyboard: `Confirm` on a Choose cell (or the
+    // pad's `Search`) opens it seeded with that target's current folder.
+    let mut osk_open = use_signal(|| false);
+    let mut osk = use_signal(OnScreenKeyboard::new);
+    let storage_edit = use_signal(|| None::<StorageTarget>);
+    // The verdict shown per destination. Seeded non-destructively, so opening
+    // Settings never creates a folder; a commit re-runs the creating check.
+    let storage_checks = storage_section::check_all(&config.read().storage);
+    let validations = use_signal(move || storage_checks.clone());
 
     use_future(move || {
         let channel = actions.clone();
         async move {
             while let Some(action) = channel.next().await {
                 if session.read().view() != View::Settings {
+                    continue;
+                }
+                // While the sheet is open it owns the keys: a direction walks the
+                // keyboard grid and `Back` cancels the edit before it leaves.
+                if osk_open() {
+                    let press = osk.write().handle(action);
+                    if press == OskPress::Submit {
+                        let text = osk.read().text().to_string();
+                        let target = storage_edit().unwrap_or(StorageTarget::Default);
+                        commit_storage(target, text, config, validations, status, status_error);
+                        osk_open.set(false);
+                    } else if press == OskPress::Cancel {
+                        osk_open.set(false);
+                    }
+                    continue;
+                }
+                // `Search` types a folder for the focused destination, when the
+                // focus is on a storage row.
+                if action == Action::Search
+                    && let Some(target) = focused_storage_target(screen_focus)
+                {
+                    let seed = storage_seed(&config.read().storage, target);
+                    open_storage_osk(target, seed, storage_edit, osk, osk_open);
                     continue;
                 }
                 handle_action(
@@ -413,6 +467,10 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                     status,
                     status_error,
                     export,
+                    validations,
+                    storage_edit,
+                    osk,
+                    osk_open,
                 );
             }
         }
@@ -427,6 +485,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
     let runtime = runtime_lines(proton.as_ref(), library.read().as_ref());
     let compat_target = paths::data_dir().map(|dir| dir.join("compat"));
     let backup_dir = paths::steam_backup_dir();
+    let validations_snapshot = validations();
 
     rsx! {
         div {
@@ -453,7 +512,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                     for shell_choice in [Shell::Desktop, Shell::Console] {
                         button {
                             key: "theme-{shell_choice.as_str()}",
-                            onclick: move |_| activate(Control::Shell(shell_choice), config, on_shell, library, session, status, status_error, export),
+                            onclick: move |_| activate(Control::Shell(shell_choice), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                             style: "{chip_style(selected(Control::Shell(shell_choice), &current, live_shell))}{focus::ring_style(focused == Some(index_of(Control::Shell(shell_choice))))}",
                             "{shell_choice.label()}"
                         }
@@ -474,7 +533,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                     for mode in [StartMode::Desktop, StartMode::Console, StartMode::Remember] {
                         button {
                             key: "start-{mode.as_str()}",
-                            onclick: move |_| activate(Control::StartMode(mode), config, on_shell, library, session, status, status_error, export),
+                            onclick: move |_| activate(Control::StartMode(mode), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                             style: "{chip_style(selected(Control::StartMode(mode), &current, live_shell))}{focus::ring_style(focused == Some(index_of(Control::StartMode(mode))))}",
                             "{mode.label()}"
                         }
@@ -493,7 +552,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                         {t("settings.ui_scale")}
                     }
                     button {
-                        onclick: move |_| activate(Control::UiScale(-1), config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::UiScale(-1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         "aria-label": t("settings.ui_scale_down"),
                         style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::UiScale(-1))))}",
                         "−"
@@ -503,7 +562,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                         "{current.ui.display.ui_scale:.2}×"
                     }
                     button {
-                        onclick: move |_| activate(Control::UiScale(1), config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::UiScale(1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         "aria-label": t("settings.ui_scale_up"),
                         style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::UiScale(1))))}",
                         "+"
@@ -516,7 +575,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                         {t("settings.safe_area")}
                     }
                     button {
-                        onclick: move |_| activate(Control::SafeArea(-1), config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::SafeArea(-1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         "aria-label": t("settings.safe_area_down"),
                         style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::SafeArea(-1))))}",
                         "−"
@@ -526,7 +585,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                         "{current.ui.display.safe_area_pct}%"
                     }
                     button {
-                        onclick: move |_| activate(Control::SafeArea(1), config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::SafeArea(1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         "aria-label": t("settings.safe_area_up"),
                         style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::SafeArea(1))))}",
                         "+"
@@ -539,7 +598,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                         {t("settings.cursor")}
                     }
                     button {
-                        onclick: move |_| activate(Control::Cursor(-1), config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::Cursor(-1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         "aria-label": t("settings.cursor_down"),
                         style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::Cursor(-1))))}",
                         "−"
@@ -549,7 +608,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                         "{cursor_label(current.ui.display.hide_cursor_ms)}"
                     }
                     button {
-                        onclick: move |_| activate(Control::Cursor(1), config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::Cursor(1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         "aria-label": t("settings.cursor_up"),
                         style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::Cursor(1))))}",
                         "+"
@@ -564,19 +623,19 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                 div {
                     style: "display:flex;flex-wrap:wrap;gap:8px;",
                     button {
-                        onclick: move |_| activate(Control::ReduceAnimations, config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::ReduceAnimations, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         style: "{toggle_style(is_on(Control::ReduceAnimations, &current))}{focus::ring_style(focused == Some(index_of(Control::ReduceAnimations)))}",
                         span { style: "font-weight:600;", {t("settings.reduce_animations")} }
                         span { style: "opacity:0.8;", {on_off(is_on(Control::ReduceAnimations, &current))} }
                     }
                     button {
-                        onclick: move |_| activate(Control::ConsoleFullscreen, config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::ConsoleFullscreen, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         style: "{toggle_style(is_on(Control::ConsoleFullscreen, &current))}{focus::ring_style(focused == Some(index_of(Control::ConsoleFullscreen)))}",
                         span { style: "font-weight:600;", {t("settings.console_fullscreen")} }
                         span { style: "opacity:0.8;", {on_off(is_on(Control::ConsoleFullscreen, &current))} }
                     }
                     button {
-                        onclick: move |_| activate(Control::SafeMode, config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::SafeMode, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         style: "{toggle_style(is_on(Control::SafeMode, &current))}{focus::ring_style(focused == Some(index_of(Control::SafeMode)))}",
                         span { style: "font-weight:600;", {t("settings.safe_mode")} }
                         span { style: "opacity:0.8;", {on_off(is_on(Control::SafeMode, &current))} }
@@ -595,19 +654,19 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                 div {
                     style: "display:flex;flex-wrap:wrap;gap:8px;",
                     button {
-                        onclick: move |_| activate(Control::WrapperGamemode, config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::WrapperGamemode, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         style: "{toggle_style(is_on(Control::WrapperGamemode, &current))}{focus::ring_style(focused == Some(index_of(Control::WrapperGamemode)))}",
                         span { style: "font-weight:600;", {t("settings.wrapper_gamemode")} }
                         span { style: "opacity:0.8;", {on_off(is_on(Control::WrapperGamemode, &current))} }
                     }
                     button {
-                        onclick: move |_| activate(Control::WrapperMangohud, config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::WrapperMangohud, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         style: "{toggle_style(is_on(Control::WrapperMangohud, &current))}{focus::ring_style(focused == Some(index_of(Control::WrapperMangohud)))}",
                         span { style: "font-weight:600;", {t("settings.wrapper_mangohud")} }
                         span { style: "opacity:0.8;", {on_off(is_on(Control::WrapperMangohud, &current))} }
                     }
                     button {
-                        onclick: move |_| activate(Control::WrapperGamescope, config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::WrapperGamescope, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         style: "{toggle_style(is_on(Control::WrapperGamescope, &current))}{focus::ring_style(focused == Some(index_of(Control::WrapperGamescope)))}",
                         span { style: "font-weight:600;", {t("settings.wrapper_gamescope")} }
                         span { style: "opacity:0.8;", {on_off(is_on(Control::WrapperGamescope, &current))} }
@@ -626,13 +685,13 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                 div {
                     style: "display:flex;flex-wrap:wrap;gap:8px;",
                     button {
-                        onclick: move |_| activate(Control::CompatSync, config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::CompatSync, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         style: "{toggle_style(is_on(Control::CompatSync, &current))}{focus::ring_style(focused == Some(index_of(Control::CompatSync)))}",
                         span { style: "font-weight:600;", {t("settings.compat_sync")} }
                         span { style: "opacity:0.8;", {on_off(is_on(Control::CompatSync, &current))} }
                     }
                     button {
-                        onclick: move |_| activate(Control::CompatSyncNow, config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::CompatSyncNow, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::CompatSyncNow)))}",
                         {t("settings.sync_now")}
                     }
@@ -649,12 +708,59 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                 }
             }
 
+            // -- Games storage --------------------------------------------
+            div {
+                style: "display:flex;flex-direction:column;gap:10px;",
+                SectionLabel { label: t("settings.storage") }
+                span {
+                    style: "{hint_style()}",
+                    {t("settings.storage_hint")}
+                }
+                for target in StorageTarget::ALL {
+                    div {
+                        style: "{storage_row_style()}",
+                        div {
+                            style: "display:flex;flex-direction:column;gap:3px;min-width:0;flex:1;",
+                            span {
+                                style: "font-size:var(--text-caption);font-weight:600;color:var(--text-secondary);",
+                                {target.label()}
+                            }
+                            span {
+                                style: "font-family:monospace;font-size:var(--text-caption);color:var(--text);overflow-wrap:anywhere;",
+                                {storage_value(target, &current.storage)}
+                            }
+                            span {
+                                style: "{storage_verdict_style(validations_snapshot.as_slice(), target)}",
+                                {storage_verdict_text(validations_snapshot.as_slice(), target, &current.storage)}
+                            }
+                        }
+                        div {
+                            style: "display:flex;gap:8px;flex-shrink:0;",
+                            button {
+                                onclick: move |_| activate(Control::Storage(StorageAction::Edit(target)), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::Edit(target)))))}",
+                                {t("settings.storage.choose")}
+                            }
+                            button {
+                                onclick: move |_| activate(Control::Storage(StorageAction::Clear(target)), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::Clear(target)))))}",
+                                {t("settings.storage.clear")}
+                            }
+                        }
+                    }
+                }
+                span {
+                    style: "{hint_style()}",
+                    {t("settings.storage.steam_note")}
+                }
+            }
+
             // -- Steam configuration --------------------------------------
             div {
                 style: "display:flex;flex-direction:column;gap:8px;",
                 SectionLabel { label: t("settings.steam") }
                 button {
-                    onclick: move |_| activate(Control::RestoreSteam, config, on_shell, library, session, status, status_error, export),
+                    onclick: move |_| activate(Control::RestoreSteam, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                     style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::RestoreSteam)))}",
                     {t("settings.restore_steam")}
                 }
@@ -694,7 +800,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                 style: "display:flex;flex-direction:column;gap:8px;",
                 SectionLabel { label: t("settings.controls") }
                 button {
-                    onclick: move |_| activate(Control::OpenControls, config, on_shell, library, session, status, status_error, export),
+                    onclick: move |_| activate(Control::OpenControls, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                     style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::OpenControls)))}",
                     {t("settings.open_controls")}
                 }
@@ -711,17 +817,17 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                 div {
                     style: "display:flex;flex-wrap:wrap;gap:8px;",
                     button {
-                        onclick: move |_| activate(Control::RunRepair, config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::RunRepair, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::RunRepair)))}",
                         {t("settings.run_repair")}
                     }
                     button {
-                        onclick: move |_| activate(Control::ExportSettings, config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::ExportSettings, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::ExportSettings)))}",
                         {t("settings.export_settings")}
                     }
                     button {
-                        onclick: move |_| activate(Control::SaveExport, config, on_shell, library, session, status, status_error, export),
+                        onclick: move |_| activate(Control::SaveExport, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
                         style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::SaveExport)))}",
                         {t("settings.save_export")}
                     }
@@ -752,6 +858,21 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                     "{status_text}"
                 }
             }
+
+            // The Games-storage keyboard, an overlay rather than a route: while
+            // it is open the action drain hands it every key.
+            if osk_open() {
+                crate::osk::OskSheet {
+                    title: t("settings.storage.osk_title").to_string(),
+                    keyboard: osk,
+                    on_done: move |text| {
+                        let target = storage_edit().unwrap_or(StorageTarget::Default);
+                        commit_storage(target, text, config, validations, status, status_error);
+                        osk_open.set(false);
+                    },
+                    on_cancel: move |_| osk_open.set(false),
+                }
+            }
         }
     }
 }
@@ -772,9 +893,17 @@ fn activate(
     status: Signal<String>,
     status_error: Signal<bool>,
     export: Signal<Option<String>>,
+    validations: Signal<Vec<(StorageTarget, Validation)>>,
+    storage_edit: Signal<Option<StorageTarget>>,
+    osk: Signal<OnScreenKeyboard>,
+    osk_open: Signal<bool>,
 ) {
     let (mut next, _warnings) = AppConfig::load_default();
     let intent = apply(control, &mut next);
+    // Clearing a destination drops its verdict to "unset" right away.
+    if let Control::Storage(StorageAction::Clear(target)) = control {
+        set_validation(validations, target, Validation::NotSet);
+    }
     match intent {
         Intent::Save => {
             config.set(next.clone());
@@ -798,6 +927,10 @@ fn activate(
             let selected = session.read().selected();
             save_export(selected, export, status, status_error);
         }
+        Intent::EditStorage(target) => {
+            let seed = storage_seed(&next.storage, target);
+            open_storage_osk(target, seed, storage_edit, osk, osk_open);
+        }
     }
 }
 
@@ -813,6 +946,10 @@ fn handle_action(
     status: Signal<String>,
     status_error: Signal<bool>,
     export: Signal<Option<String>>,
+    validations: Signal<Vec<(StorageTarget, Validation)>>,
+    storage_edit: Signal<Option<StorageTarget>>,
+    osk: Signal<OnScreenKeyboard>,
+    osk_open: Signal<bool>,
 ) {
     if action == Action::Back {
         session.write().go(View::Library);
@@ -840,6 +977,10 @@ fn handle_action(
         status,
         status_error,
         export,
+        validations,
+        storage_edit,
+        osk,
+        osk_open,
     );
 }
 
@@ -1089,6 +1230,127 @@ fn runtime_lines(
     lines
 }
 
+/// The folder a destination currently holds, or the "using the default" words.
+fn storage_value(target: StorageTarget, config: &StorageConfig) -> String {
+    target
+        .current(config)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| t("settings.storage.unset").to_string())
+}
+
+/// The verdict stored for one destination, defaulting to "unset".
+fn storage_verdict(
+    validations: &[(StorageTarget, Validation)],
+    target: StorageTarget,
+) -> Validation {
+    validations
+        .iter()
+        .find(|(checked, _)| *checked == target)
+        .map(|(_, verdict)| *verdict)
+        .unwrap_or(Validation::NotSet)
+}
+
+/// The verdict's message, with the folder named when there is one.
+fn storage_verdict_text(
+    validations: &[(StorageTarget, Validation)],
+    target: StorageTarget,
+    config: &StorageConfig,
+) -> String {
+    storage_verdict(validations, target).message(target.current(config))
+}
+
+/// The verdict line's colour: red for a failure, muted otherwise.
+fn storage_verdict_style(
+    validations: &[(StorageTarget, Validation)],
+    target: StorageTarget,
+) -> String {
+    let base = "font-size:var(--text-micro);line-height:1.5;";
+    if storage_verdict(validations, target).is_error() {
+        format!("{base}color:var(--danger);")
+    } else {
+        format!("{base}color:var(--text-muted);")
+    }
+}
+
+/// The storage row's card: the label/path/verdict on the left, buttons right.
+fn storage_row_style() -> &'static str {
+    "display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:8px;background:#181820;border:1px solid #26262f;"
+}
+
+/// The text the keyboard opens with for a destination (empty for "unset").
+fn storage_seed(config: &StorageConfig, target: StorageTarget) -> String {
+    target
+        .current(config)
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
+/// Open the on-screen keyboard for `target`, seeded with its current folder.
+fn open_storage_osk(
+    target: StorageTarget,
+    seed: String,
+    mut storage_edit: Signal<Option<StorageTarget>>,
+    mut osk: Signal<OnScreenKeyboard>,
+    mut osk_open: Signal<bool>,
+) {
+    storage_edit.set(Some(target));
+    osk.set(OnScreenKeyboard::with_text(seed));
+    osk_open.set(true);
+}
+
+/// The destination the focus is on, when it is a storage row.
+fn focused_storage_target(screen_focus: focus::ScreenFocus) -> Option<StorageTarget> {
+    storage_target_at(screen_focus.index()?)
+}
+
+/// The destination a cell index names, when it is a storage Edit cell.
+fn storage_target_at(index: usize) -> Option<StorageTarget> {
+    match cells().get(index).copied()? {
+        Control::Storage(action) => storage_section::edit_target(action),
+        _ => None,
+    }
+}
+
+/// Commit typed text to a destination and record its verdict.
+///
+/// The commit re-reads the config from disk (so it cannot clobber another
+/// writer), writes it only on a real change, and runs the creating check —
+/// a missing folder is made now and reported, an unwritable one is refused
+/// with the path, so the next store install does not fail halfway.
+fn commit_storage(
+    target: StorageTarget,
+    text: String,
+    mut config: Signal<AppConfig>,
+    validations: Signal<Vec<(StorageTarget, Validation)>>,
+    status: Signal<String>,
+    status_error: Signal<bool>,
+) {
+    let (mut next, _warnings) = AppConfig::load_default();
+    let changed = storage_section::commit(&mut next.storage, target, &text);
+    set_validation(
+        validations,
+        target,
+        storage_section::ensure_target(&next.storage, target),
+    );
+    if changed {
+        config.set(next.clone());
+        save(&next, status, status_error);
+    }
+}
+
+/// Store one destination's verdict, replacing any earlier one for it.
+fn set_validation(
+    mut validations: Signal<Vec<(StorageTarget, Validation)>>,
+    target: StorageTarget,
+    verdict: Validation,
+) {
+    let mut list = validations.write();
+    match list.iter_mut().find(|(checked, _)| *checked == target) {
+        Some(slot) => slot.1 = verdict,
+        None => list.push((target, verdict)),
+    }
+}
+
 fn chip_style(active: bool) -> String {
     shell::pill_style(
         active,
@@ -1144,6 +1406,9 @@ fn hint_style() -> &'static str {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    use pitagames_core::Store;
 
     #[test]
     fn the_safe_mode_toggle_writes_the_one_config_file() {
@@ -1429,5 +1694,103 @@ mod tests {
                 "maintenance cell {start} cannot reach every cell"
             );
         }
+    }
+
+    // -- Games storage -------------------------------------------------------
+
+    #[test]
+    fn the_storage_clear_control_clears_its_target_and_saves() {
+        let mut config = AppConfig::default();
+        config.storage.stores.epic = Some(PathBuf::from("/mnt/epic"));
+        assert_eq!(
+            apply(
+                Control::Storage(StorageAction::Clear(StorageTarget::Store(Store::Epic))),
+                &mut config,
+            ),
+            Intent::Save
+        );
+        assert_eq!(config.storage.stores.get(Store::Epic), None);
+    }
+
+    #[test]
+    fn the_storage_edit_control_asks_for_the_keyboard_without_changing_the_config() {
+        let mut config = AppConfig::default();
+        let before = config.clone();
+        assert_eq!(
+            apply(
+                Control::Storage(StorageAction::Edit(StorageTarget::Default)),
+                &mut config,
+            ),
+            Intent::EditStorage(StorageTarget::Default)
+        );
+        assert_eq!(config, before, "opening the keyboard changes nothing yet");
+    }
+
+    #[test]
+    fn every_storage_cell_joins_the_trap_free_graph() {
+        // The section's own cells and the screen's cells are one list: every
+        // storage action is drawn and reachable.
+        for target in StorageTarget::ALL {
+            for cell in [
+                Control::Storage(StorageAction::Edit(target)),
+                Control::Storage(StorageAction::Clear(target)),
+            ] {
+                assert!(cells().contains(&cell), "{cell:?} is not drawn");
+                assert!(index_of(cell) < cells().len());
+            }
+        }
+        let storage_cells: Vec<Control> = cells()
+            .into_iter()
+            .filter(|control| matches!(control, Control::Storage(_)))
+            .collect();
+        assert_eq!(
+            storage_cells.len(),
+            storage_section::cells().len(),
+            "the screen and the section describe the same cells"
+        );
+    }
+
+    #[test]
+    fn a_committed_destination_survives_the_config_file() {
+        let mut config = AppConfig::default();
+        storage_section::commit(
+            &mut config.storage,
+            StorageTarget::Store(Store::Gog),
+            "/mnt/huge/gog",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        config.save(&path).unwrap();
+        let (loaded, _) = AppConfig::load(&path);
+
+        assert_eq!(
+            loaded.storage.stores.get(Store::Gog),
+            Some(Path::new("/mnt/huge/gog")),
+            "a restart reads the destination back"
+        );
+    }
+
+    #[test]
+    fn the_focused_storage_row_resolves_to_its_target() {
+        // The pad's `Search` types a folder only when the focus is on a storage
+        // row; this is the lookup it uses.
+        let edit = index_of(Control::Storage(StorageAction::Edit(StorageTarget::Store(
+            Store::Epic,
+        ))));
+        assert_eq!(
+            storage_target_at(edit),
+            Some(StorageTarget::Store(Store::Epic))
+        );
+        let clear = index_of(Control::Storage(StorageAction::Clear(
+            StorageTarget::Store(Store::Amazon),
+        )));
+        assert_eq!(
+            storage_target_at(clear),
+            None,
+            "a Clear cell is not a typing target"
+        );
+        let theme = index_of(Control::Shell(Shell::Desktop));
+        assert_eq!(storage_target_at(theme), None);
     }
 }

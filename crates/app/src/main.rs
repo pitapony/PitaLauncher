@@ -89,6 +89,7 @@ mod shell;
 mod splash;
 mod splash_view;
 mod steam_account;
+mod storage_section;
 mod store_installs;
 mod store_sync;
 mod stores_view;
