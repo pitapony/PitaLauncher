@@ -10,6 +10,7 @@ use std::time::Duration;
 use pitagames_art::ArtRequest;
 use pitagames_core::i18n::t;
 use pitagames_core::launch::{steam_install, steam_run, steam_store};
+use pitagames_core::storage::StorageConfig;
 use pitagames_core::{Game, GameId, OwnedGame};
 use pitagames_db::StoredMetadata;
 use pitagames_metadata::CachePolicy;
@@ -344,8 +345,23 @@ pub struct Library {
 }
 
 impl Library {
-    /// Scan every Steam root this machine exposes and merge the results.
+    /// Scan every Steam root this machine exposes, then the local and imported
+    /// games the read-only importer knows — its own locations plus any extra
+    /// library roots the `[storage]` setting registers — and merge the results.
     pub fn load() -> Self {
+        let (config, config_warnings) = pitagames_core::ui::AppConfig::load_default();
+        let mut library = Self::load_with(&config.storage);
+        library.warnings.extend(config_warnings);
+        library
+    }
+
+    /// The scan under an explicit [`StorageConfig`].
+    ///
+    /// The pure half of [`load`](Self::load): the GUI passes the loaded config,
+    /// a test can pass the config it built. The importer is the one discovery
+    /// path for local/imported games, so an extra library root is scanned
+    /// exactly like the launcher's own locations (`Importer::configured`).
+    pub fn load_with(storage: &StorageConfig) -> Self {
         let roots: Vec<PathBuf> = pitagames_core::paths::steam_roots()
             .into_iter()
             .filter(|root| root.join("steamapps").is_dir())
@@ -355,6 +371,13 @@ impl Library {
         for root in roots {
             merged.absorb(Self::scan_root(&root));
         }
+
+        // The read-only importer: the launcher's own Heroic/Lutris/Bottles
+        // locations and every configured extra library root. A game the Steam
+        // scan already knows wins ([`absorb_imported`]).
+        let report = pitagames_stores::import::Importer::configured(storage).scan();
+        merged.absorb_imported(report.games);
+        merged.warnings.extend(report.warnings);
 
         if merged.steam_root.is_none() {
             merged
@@ -493,6 +516,34 @@ impl Library {
             }
         }
 
+        self.sort();
+    }
+
+    /// Fold the local and imported games the read-only importer found into the
+    /// grid.
+    ///
+    /// The one rule is [`pitagames_stores::import::merge`]: a game the scan
+    /// already knows (a real install, Steam's playtime, the update flags) wins,
+    /// so an imported record never overrides it. A new row becomes an
+    /// `Installed`/`NotInstalled` entry — imported rows are read-only and have
+    /// no installer, exactly like a `Local` row.
+    pub fn absorb_imported(&mut self, imported: Vec<Game>) {
+        let mut games = self.snapshot_games();
+        let before = games.len();
+        pitagames_stores::import::merge(&mut games, imported);
+        for game in games.split_off(before) {
+            let phase = if game.installed {
+                InstallPhase::Installed
+            } else {
+                InstallPhase::NotInstalled
+            };
+            self.games.push(GameEntry {
+                game,
+                phase,
+                metadata: None,
+                owned: false,
+            });
+        }
         self.sort();
     }
 
@@ -1252,6 +1303,41 @@ mod tests {
         let once = library.games.clone();
         library.apply_store_rows(&rows);
         assert_eq!(library.games, once, "a re-sync replaces rows in place");
+    }
+
+    #[test]
+    fn imported_games_join_the_grid_and_leave_known_rows_alone() {
+        let mut library = library();
+        // The same appid an import would carry: the scanned row must win.
+        let known = {
+            let mut game = Game::new(GameId::new(Store::Steam, "570"), "Dota 2 Imported");
+            game.installed = true;
+            game
+        };
+        let mut local = Game::new(GameId::new(Store::Local, "hollow-knight"), "Hollow Knight");
+        local.installed = true;
+        local.tags.push("imported:lutris".into());
+
+        library.absorb_imported(vec![known, local]);
+
+        let dota = library
+            .games
+            .iter()
+            .find(|entry| entry.app_id() == "570")
+            .unwrap();
+        assert_eq!(dota.title(), "Dota 2", "the scan row is not overridden");
+
+        let hollow = library
+            .games
+            .iter()
+            .find(|entry| entry.app_id() == "hollow-knight")
+            .unwrap();
+        assert_eq!(hollow.phase, InstallPhase::Installed);
+        assert!(hollow.game.installed);
+        assert!(
+            !hollow.install_is_wired(),
+            "an imported/local row has no installer"
+        );
     }
 
     #[test]

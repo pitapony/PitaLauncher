@@ -2475,20 +2475,14 @@ fn import(args: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    let defaults = Importer::default_roots();
-    let roots = |explicit: &[PathBuf], discovered: &[PathBuf]| {
-        if explicit.is_empty() {
-            discovered.to_vec()
-        } else {
-            explicit.to_vec()
-        }
-    };
-    let report = Importer::with_roots(
-        roots(&parsed.heroic, defaults.heroic_roots()),
-        roots(&parsed.lutris, defaults.lutris_roots()),
-        roots(&parsed.bottles, defaults.bottles_roots()),
-    )
-    .scan();
+    // The persisted `[storage]` roots are the same ones the GUI scans: load the
+    // config and seed them with the shared helper, so the two cannot drift. The
+    // explicit `--library-root` flags then compose on top.
+    let (config, warnings) = pitagames_core::ui::AppConfig::load_default();
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
+    let report = import_importer(&parsed, &config.storage).scan();
 
     if parsed.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2518,6 +2512,37 @@ fn import(args: &[String]) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The importer `import` scans.
+///
+/// The launcher's own Heroic/Lutris/Bottles locations (or the explicit
+/// `--heroic`/`--lutris`/`--bottles` folders), then the persisted `[storage]`
+/// extra library roots ([`Importer::add_library_roots`]) and the
+/// `--library-root` flags — both scanned exactly like the default locations, so
+/// the config and the flag compose rather than conflict.
+fn import_importer(
+    parsed: &ImportArgs,
+    storage: &pitagames_core::storage::StorageConfig,
+) -> Importer {
+    let defaults = Importer::default_roots();
+    let roots = |explicit: &[PathBuf], discovered: &[PathBuf]| {
+        if explicit.is_empty() {
+            discovered.to_vec()
+        } else {
+            explicit.to_vec()
+        }
+    };
+    let mut importer = Importer::with_roots(
+        roots(&parsed.heroic, defaults.heroic_roots()),
+        roots(&parsed.lutris, defaults.lutris_roots()),
+        roots(&parsed.bottles, defaults.bottles_roots()),
+    );
+    importer.add_library_roots(storage);
+    for root in &parsed.library_roots {
+        importer.add_library_root(root);
+    }
+    importer
 }
 
 /// One line per source file: where it is and what came out of it.
@@ -2574,6 +2599,8 @@ struct ImportArgs {
     heroic: Vec<PathBuf>,
     lutris: Vec<PathBuf>,
     bottles: Vec<PathBuf>,
+    /// Extra library roots: folders scanned for every launcher's records.
+    library_roots: Vec<PathBuf>,
     json: bool,
     help: bool,
 }
@@ -2586,7 +2613,7 @@ fn parse_import_args(args: &[String]) -> Result<ImportArgs> {
         let arg = args[index].as_str();
         match arg {
             "--json" => parsed.json = true,
-            "--heroic" | "--lutris" | "--bottles" => {
+            "--heroic" | "--lutris" | "--bottles" | "--library-root" => {
                 index += 1;
                 let value = args
                     .get(index)
@@ -2596,7 +2623,8 @@ fn parse_import_args(args: &[String]) -> Result<ImportArgs> {
             "-h" | "--help" => parsed.help = true,
             _ if arg.starts_with("--heroic=")
                 || arg.starts_with("--lutris=")
-                || arg.starts_with("--bottles=") =>
+                || arg.starts_with("--bottles=")
+                || arg.starts_with("--library-root=") =>
             {
                 let (flag, value) = arg
                     .split_once('=')
@@ -2622,6 +2650,7 @@ fn apply_import_flag(parsed: &mut ImportArgs, flag: &str, value: &str) -> Result
         "--heroic" => parsed.heroic.push(PathBuf::from(value)),
         "--lutris" => parsed.lutris.push(PathBuf::from(value)),
         "--bottles" => parsed.bottles.push(PathBuf::from(value)),
+        "--library-root" => parsed.library_roots.push(PathBuf::from(value)),
         other => bail!("internal error: unknown import flag `{other}`"),
     }
     Ok(())
@@ -6766,6 +6795,7 @@ fn games(args: &[String]) -> Result<()> {
                 "amazon": config.storage.stores.amazon,
                 "gog": config.storage.stores.gog,
             },
+            "library_roots": config.storage.library_roots(),
             "store": parsed.store.map(Store::as_str),
             "resolved": parsed
                 .store
@@ -6785,6 +6815,14 @@ fn games(args: &[String]) -> Result<()> {
             None => "(default)".to_string(),
         };
         println!("  {:<7} {root}", store.as_str());
+    }
+    if config.storage.library_roots().is_empty() {
+        println!("Library folders:       (none — only the launcher's own locations are scanned)");
+    } else {
+        println!("Library folders:");
+        for root in config.storage.library_roots() {
+            println!("  {}", root.display());
+        }
     }
     if let Some(store) = parsed.store {
         let resolved = pitagames_core::storage::games_root(&config.storage, store)
@@ -10170,17 +10208,22 @@ fn history_usage() -> String {
 }
 
 fn import_usage() -> String {
-    "USAGE:\n    pitagames-cli import [--heroic <dir>]... [--lutris <dir>]... [--bottles <dir>]... [--json]\n\n\
+    "USAGE:\n    pitagames-cli import [--heroic <dir>]... [--lutris <dir>]... [--bottles <dir>]... [--library-root <dir>]... [--json]\n\n\
      OPTIONS:\n    \
      --heroic <dir>         A Heroic config folder (repeatable)\n    \
      --lutris <dir>         A Lutris data folder, holding pga.db (repeatable)\n    \
      --bottles <dir>        A Bottles folder, holding library.yml (repeatable)\n    \
+     --library-root <dir>   An extra library root, scanned for every launcher's\n\
+     \x20                      records (repeatable)\n    \
      --json                 Print the report as JSON\n    \
      -h, --help             Show this help\n\n\
      Without the flags the default locations are read, native and Flatpak:\n\
      ~/.config/heroic, ~/.var/app/com.heroicgameslauncher.hgl/config/heroic,\n\
      ~/.local/share/lutris, ~/.var/app/net.lutris.Lutris/data/lutris,\n\
-     ~/.local/share/bottles and ~/.var/app/com.usebottles.bottles/data/bottles.\n\n\
+     ~/.local/share/bottles and ~/.var/app/com.usebottles.bottles/data/bottles.\n\
+     An extra library root is scanned the same way, so a game another launcher\n\
+     left on another drive is found. This never makes a CLI store adopt an\n\
+     install its own tool did not create.\n\n\
      Installed-only and read-only: the games another launcher already has are\n\
      listed with the identity their store uses, so a scan does not duplicate\n\
      them. Nothing is launched, downloaded or written."
@@ -10897,6 +10940,9 @@ mod tests {
             "--lutris".to_string(),
             "/data/lutris".to_string(),
             "--bottles=/data/bottles".to_string(),
+            "--library-root".to_string(),
+            "/mnt/games".to_string(),
+            "--library-root=/mnt/other".to_string(),
             "--json".to_string(),
         ])
         .unwrap();
@@ -10907,6 +10953,10 @@ mod tests {
         );
         assert_eq!(parsed.lutris, [PathBuf::from("/data/lutris")]);
         assert_eq!(parsed.bottles, [PathBuf::from("/data/bottles")]);
+        assert_eq!(
+            parsed.library_roots,
+            [PathBuf::from("/mnt/games"), PathBuf::from("/mnt/other")]
+        );
         assert!(parsed.json && !parsed.help);
 
         // No flags means the default locations, which the report resolves.
@@ -10949,6 +10999,58 @@ mod tests {
             .find(|source| !source.found())
             .expect("the other Heroic files are not there");
         assert!(source_line(missing).ends_with("  (missing)"));
+    }
+
+    #[test]
+    fn import_scans_the_persisted_library_roots_and_the_flags() {
+        use pitagames_core::storage::StorageConfig;
+        use pitagames_core::ui::AppConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let heroic_at = |name: &str, app: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(root.join("legendaryConfig/legendary")).unwrap();
+            std::fs::write(
+                root.join("legendaryConfig/legendary/installed.json"),
+                format!(
+                    r#"[{{"app_name":"{app}","title":"{app}","install_path":"/games/{app}","is_dlc":false}}]"#
+                ),
+            )
+            .unwrap();
+            root
+        };
+        let persisted = heroic_at("registered", "Fortnite");
+        let flagged = heroic_at("flagged", "SmoothCriminal");
+
+        // The root is persisted in config.toml and read back the way `import`
+        // does (`AppConfig::load_default` → `import_importer`).
+        let config_path = dir.path().join("config.toml");
+        let config = AppConfig {
+            storage: StorageConfig {
+                library_roots: vec![persisted.clone()],
+                ..StorageConfig::default()
+            },
+            ..AppConfig::default()
+        };
+        config.save(&config_path).unwrap();
+        let (loaded, _) = AppConfig::load(&config_path);
+
+        // A `--library-root` flag composes with the persisted root.
+        let parsed = ImportArgs {
+            library_roots: vec![flagged.clone()],
+            ..ImportArgs::default()
+        };
+        let report = import_importer(&parsed, &loaded.storage).scan();
+
+        let ids: Vec<GameId> = report.games.iter().map(|game| game.id.clone()).collect();
+        assert!(
+            ids.contains(&GameId::new(Store::Epic, "Fortnite")),
+            "the persisted [storage] root is scanned: {ids:?}"
+        );
+        assert!(
+            ids.contains(&GameId::new(Store::Epic, "SmoothCriminal")),
+            "the --library-root flag composes with it: {ids:?}"
+        );
     }
 
     #[test]
