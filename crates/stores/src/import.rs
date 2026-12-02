@@ -40,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use pitagames_core::paths;
+use pitagames_core::storage::StorageConfig;
 use pitagames_core::{Game, GameId, Store};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -227,6 +228,36 @@ impl Importer {
         }
     }
 
+    /// The launcher's own locations, plus each configured **extra library
+    /// root**.
+    ///
+    /// This is the one discovery path: an extra root is scanned exactly like
+    /// the Heroic/Lutris/Bottles locations the launcher already knows, so
+    /// local and imported games under a user's other drive are found the same
+    /// way. An extra root is offered to every launcher because the caller
+    /// registers a *folder*, not a launcher: whichever records live under it
+    /// (`legendaryConfig/`, `pga.db`, `library.yml`) are read.
+    ///
+    /// A root already in a default list is not scanned twice.
+    #[must_use]
+    pub fn configured(config: &StorageConfig) -> Self {
+        let mut importer = Self::default_roots();
+        for root in config.library_roots() {
+            importer.add_library_root(root);
+        }
+        importer
+    }
+
+    /// Add `root` as a location scanned for every launcher's own records.
+    ///
+    /// A root already registered for that launcher is left alone, so the same
+    /// folder added twice does not double every row.
+    pub fn add_library_root(&mut self, root: &Path) {
+        push_unique(&mut self.heroic, root);
+        push_unique(&mut self.lutris, root);
+        push_unique(&mut self.bottles, root);
+    }
+
     pub fn heroic_roots(&self) -> &[PathBuf] {
         &self.heroic
     }
@@ -343,6 +374,13 @@ impl Importer {
             sideload.clone(),
             heroic_sideload(&sideload),
         );
+    }
+}
+
+/// Pushes `root` onto `roots` unless it is already there.
+fn push_unique(roots: &mut Vec<PathBuf>, root: &Path) {
+    if !roots.iter().any(|known| known == root) {
+        roots.push(root.to_path_buf());
     }
 }
 
@@ -1273,6 +1311,63 @@ mod tests {
         );
         assert_eq!(report.games.len(), 7);
         assert!(report.failed().next().is_none());
+    }
+
+    #[test]
+    fn an_extra_library_root_is_scanned_like_the_launchers_own_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        // A fixture tree under an extra root: the same Heroic records the
+        // launcher reads from its own config location, placed on "another
+        // drive" the user registered.
+        let extra = heroic_root(dir.path());
+
+        let config = StorageConfig {
+            library_roots: vec![extra],
+            ..StorageConfig::default()
+        };
+        let report = Importer::configured(&config).scan();
+
+        let fortnite = report
+            .games
+            .iter()
+            .find(|game| game.id == GameId::new(Store::Epic, "Fortnite"))
+            .expect("the game under the extra root is discovered");
+        assert!(fortnite.installed);
+        assert_eq!(fortnite.tags[0], "imported:heroic");
+
+        // Offering the one root to every launcher does not duplicate rows.
+        let ids: BTreeSet<GameId> = report.games.iter().map(|game| game.id.clone()).collect();
+        assert_eq!(ids.len(), report.games.len());
+    }
+
+    #[test]
+    fn an_extra_root_holding_a_lutris_database_is_found_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = dir.path().join("drive");
+        fs::create_dir_all(&extra).unwrap();
+        lutris_db(
+            &extra,
+            &[
+                "INSERT INTO games (name, slug, runner, directory, installed)
+               VALUES ('Hollow Knight', 'hollow-knight', 'wine', '/drv/hk', 1)",
+            ],
+        );
+
+        let mut importer = Importer::with_roots(Vec::new(), Vec::new(), Vec::new());
+        importer.add_library_root(&extra);
+        // The same root added twice is not scanned twice.
+        importer.add_library_root(&extra);
+        let report = importer.scan();
+
+        assert_eq!(
+            report
+                .games
+                .iter()
+                .filter(|game| game.id == GameId::new(Store::Local, "hollow-knight"))
+                .count(),
+            1,
+            "a Lutris game under the extra root is found exactly once"
+        );
     }
 
     #[test]

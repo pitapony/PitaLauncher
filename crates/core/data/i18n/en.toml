@@ -125,6 +125,15 @@
 "settings.storage.created" = "Created: {path}"
 "settings.storage.missing" = "Does not exist yet: {path}"
 "settings.storage.not_writable" = "Cannot write to {path}"
+"settings.storage.roots" = "Library folders"
+"settings.storage.roots_hint" = "Register a folder on another drive where games already live. The launcher scans it for local and imported games the same way it scans its own locations."
+"settings.storage.roots_limitation" = "A CLI store (legendary, nile, gogdl) only reports what its own tool installed. Registering a folder here does not make it adopt an install it did not create; it only helps the launcher find local and imported games it can read itself."
+"settings.storage.add_root" = "Add a folder"
+"settings.storage.remove" = "Remove"
+"settings.storage.roots_osk_title" = "Library folder"
+"settings.storage.roots_found" = "Scanning: {path}"
+"settings.storage.roots_missing" = "Not found: {path}"
+"settings.storage.roots_not_dir" = "Not a folder: {path}"
 
 # -- Shared store names ----------------------------------------------------
 "store.steam" = "Steam"

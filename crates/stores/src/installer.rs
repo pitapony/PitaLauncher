@@ -857,6 +857,7 @@ mod tests {
                 gog: Some(PathBuf::from("/mnt/gog")),
                 ..StoreRoots::default()
             },
+            ..StorageConfig::default()
         };
 
         let gog = plan_in(&config, &game(Store::Gog, "1207658930"), "A/B").unwrap();

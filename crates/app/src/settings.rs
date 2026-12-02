@@ -31,7 +31,9 @@ use crate::focus::{self, ActionChannel};
 use crate::library::Library;
 use crate::session::Session;
 use crate::shell;
-use crate::storage_section::{self, StorageAction, StorageTarget, Validation, Validations};
+use crate::storage_section::{
+    self, StorageAction, StorageEdit, StorageTarget, Validation, Validations,
+};
 
 /// The step a `−`/`+` press applies to the UI scale.
 pub const UI_SCALE_STEP: f32 = 0.25;
@@ -106,7 +108,7 @@ pub enum Intent {
     /// Save the rendered settings export now.
     SaveExport,
     /// Open the on-screen keyboard to type this Games-storage destination.
-    EditStorage(StorageTarget),
+    EditStorage(StorageEdit),
 }
 
 /// The controls, grouped into the rows the screen draws.
@@ -114,7 +116,7 @@ pub enum Intent {
 /// One row per visual line; each row becomes one [`Band`] so Left/Right walk a
 /// row and Up/Down walk the sections. The grouping is the single source of the
 /// cell order, so [`cells`] and [`bands`] cannot disagree.
-fn rows() -> Vec<Vec<Control>> {
+fn rows(storage: &pitagames_core::storage::StorageConfig) -> Vec<Vec<Control>> {
     let mut rows = vec![
         vec![
             Control::Shell(Shell::Desktop),
@@ -141,10 +143,17 @@ fn rows() -> Vec<Vec<Control>> {
         vec![Control::CompatSync, Control::CompatSyncNow],
     ];
     // Games storage, right after the compat section: one row per destination —
-    // the default folder and each CLI store — each with Choose and Clear. The
-    // rows are the section model's own cells, so the two cannot drift.
-    for pair in storage_section::cells().chunks(2) {
+    // the default folder and each CLI store — each with Choose and Clear, then
+    // one row per extra library root (its Remove) and the Add cell. The rows
+    // are the section model's own cells, so the two cannot drift; the extra-root
+    // cells each get their own band, exactly like the rows the screen draws.
+    let section_cells = storage_section::cells(storage);
+    let (destinations, roots) = section_cells.split_at(StorageTarget::ALL.len() * 2);
+    for pair in destinations.chunks(2) {
         rows.push(pair.iter().copied().map(Control::Storage).collect());
+    }
+    for cell in roots {
+        rows.push(vec![Control::Storage(*cell)]);
     }
     rows.extend([
         vec![Control::RestoreSteam],
@@ -157,26 +166,26 @@ fn rows() -> Vec<Vec<Control>> {
 }
 
 /// Every focusable control, in reading order (the flat cell ids).
-pub fn cells() -> Vec<Control> {
-    rows().into_iter().flatten().collect()
+pub fn cells(storage: &pitagames_core::storage::StorageConfig) -> Vec<Control> {
+    rows(storage).into_iter().flatten().collect()
 }
 
 /// The focus graph's bands, one per row.
-pub fn bands() -> Vec<Band> {
-    rows()
+pub fn bands(storage: &pitagames_core::storage::StorageConfig) -> Vec<Band> {
+    rows(storage)
         .iter()
         .map(|row| Band::new(row.len(), row.len()))
         .collect()
 }
 
 /// The trap-free focus graph the screen walks.
-pub fn graph() -> FocusGraph {
-    FocusGraph::ragged(&bands())
+pub fn graph(storage: &pitagames_core::storage::StorageConfig) -> FocusGraph {
+    FocusGraph::ragged(&bands(storage))
 }
 
 /// The cell id of one control: its position in [`cells`].
-fn index_of(control: Control) -> usize {
-    cells()
+fn index_of(storage: &pitagames_core::storage::StorageConfig, control: Control) -> usize {
+    cells(storage)
         .iter()
         .position(|cell| *cell == control)
         .unwrap_or(0)
@@ -281,9 +290,14 @@ pub fn apply(control: Control, config: &mut AppConfig) -> Intent {
         Control::ExportSettings => Intent::Export,
         Control::SaveExport => Intent::SaveExport,
         Control::Storage(action) => match action {
-            StorageAction::Edit(target) => Intent::EditStorage(target),
+            StorageAction::Edit(target) => Intent::EditStorage(StorageEdit::Destination(target)),
             StorageAction::Clear(target) => {
                 storage_section::commit(&mut config.storage, target, "");
+                Intent::Save
+            }
+            StorageAction::AddRoot => Intent::EditStorage(StorageEdit::NewRoot),
+            StorageAction::RemoveRoot(index) => {
+                storage_section::remove_root(&mut config.storage, index);
                 Intent::Save
             }
         },
@@ -420,7 +434,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
     // pad's `Search`) opens it seeded with that target's current folder.
     let mut osk_open = use_signal(|| false);
     let mut osk = use_signal(OnScreenKeyboard::new);
-    let storage_edit = use_signal(|| None::<StorageTarget>);
+    let storage_edit = use_signal(|| None::<StorageEdit>);
     // The verdicts are read once when the screen opens. `check` creates nothing
     // (it reads the mode, no probe file), and this initializer runs only on the
     // first render, so a d-pad move never re-reads the filesystem.
@@ -439,21 +453,34 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                     let press = osk.write().handle(action);
                     if press == OskPress::Submit {
                         let text = osk.read().text().to_string();
-                        let target = storage_edit().unwrap_or(StorageTarget::Default);
-                        commit_storage(target, text, config, validations, status, status_error);
+                        match storage_edit().unwrap_or(StorageEdit::NewRoot) {
+                            StorageEdit::Destination(target) => {
+                                commit_storage(
+                                    target,
+                                    text,
+                                    config,
+                                    validations,
+                                    status,
+                                    status_error,
+                                );
+                            }
+                            StorageEdit::NewRoot => {
+                                commit_root(text, config, status, status_error);
+                            }
+                        }
                         osk_open.set(false);
                     } else if press == OskPress::Cancel {
                         osk_open.set(false);
                     }
                     continue;
                 }
-                // `Search` types a folder for the focused destination, when the
-                // focus is on a storage row.
+                // `Search` types a folder for the focused storage cell, when the
+                // focus is on one.
                 if action == Action::Search
-                    && let Some(target) = focused_storage_target(screen_focus)
+                    && let Some(edit) = focused_storage_edit(screen_focus, &config.read().storage)
                 {
-                    let seed = target.seed(&config.read().storage);
-                    open_storage_osk(target, seed, storage_edit, osk, osk_open);
+                    let seed = edit.seed(&config.read().storage);
+                    open_storage_osk(edit, seed, storage_edit, osk, osk_open);
                     continue;
                 }
                 handle_action(
@@ -485,6 +512,12 @@ pub fn SettingsView(props: SettingsProps) -> Element {
     let compat_target = paths::data_dir().map(|dir| dir.join("compat"));
     let backup_dir = paths::steam_backup_dir();
     let validations_snapshot = validations();
+
+    // The rendered cell ids are the section model's cells for the *current*
+    // storage config, so an added or removed library root shifts them exactly
+    // the way the focus graph does. Shading the free `index_of` here keeps every
+    // render call site below reading the same list the action drain walks.
+    let index_of = |control: Control| index_of(&current.storage, control);
 
     rsx! {
         div {
@@ -748,6 +781,44 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                         }
                     }
                 }
+
+                // Extra library roots: folders the launcher scans for local and
+                // imported games, the same way it scans its own locations.
+                div {
+                    style: "display:flex;flex-direction:column;gap:8px;margin-top:8px;",
+                    span {
+                        style: "font-size:var(--text-caption);font-weight:600;color:var(--text-secondary);",
+                        {t("settings.storage.roots")}
+                    }
+                    for (index, root) in current.storage.library_roots().iter().enumerate() {
+                        div {
+                            key: "root-{index}",
+                            style: "{storage_row_style()}",
+                            span {
+                                style: "font-family:monospace;font-size:var(--text-caption);color:var(--text);overflow-wrap:anywhere;flex:1;min-width:0;",
+                                {root.display().to_string()}
+                            }
+                            button {
+                                onclick: move |_| activate(Control::Storage(StorageAction::RemoveRoot(index)), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::RemoveRoot(index)))))}",
+                                {t("settings.storage.remove")}
+                            }
+                        }
+                    }
+                    button {
+                        onclick: move |_| activate(Control::Storage(StorageAction::AddRoot), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                        style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::AddRoot))))}",
+                        {t("settings.storage.add_root")}
+                    }
+                    span {
+                        style: "{hint_style()}",
+                        {t("settings.storage.roots_hint")}
+                    }
+                    span {
+                        style: "{hint_style()}",
+                        {t("settings.storage.roots_limitation")}
+                    }
+                }
             }
 
             // -- Steam configuration --------------------------------------
@@ -858,11 +929,20 @@ pub fn SettingsView(props: SettingsProps) -> Element {
             // it is open the action drain hands it every key.
             if osk_open() {
                 crate::osk::OskSheet {
-                    title: t("settings.storage.osk_title").to_string(),
+                    title: storage_edit()
+                        .map(StorageEdit::title)
+                        .unwrap_or_else(|| t("settings.storage.osk_title"))
+                        .to_string(),
                     keyboard: osk,
                     on_done: move |text| {
-                        let target = storage_edit().unwrap_or(StorageTarget::Default);
-                        commit_storage(target, text, config, validations, status, status_error);
+                        match storage_edit().unwrap_or(StorageEdit::NewRoot) {
+                            StorageEdit::Destination(target) => {
+                                commit_storage(target, text, config, validations, status, status_error);
+                            }
+                            StorageEdit::NewRoot => {
+                                commit_root(text, config, status, status_error);
+                            }
+                        }
                         osk_open.set(false);
                     },
                     on_cancel: move |_| osk_open.set(false),
@@ -889,7 +969,7 @@ fn activate(
     status_error: Signal<bool>,
     export: Signal<Option<String>>,
     mut validations: Signal<Validations>,
-    storage_edit: Signal<Option<StorageTarget>>,
+    storage_edit: Signal<Option<StorageEdit>>,
     osk: Signal<OnScreenKeyboard>,
     osk_open: Signal<bool>,
 ) {
@@ -922,9 +1002,9 @@ fn activate(
             let selected = session.read().selected();
             save_export(selected, export, status, status_error);
         }
-        Intent::EditStorage(target) => {
-            let seed = target.seed(&next.storage);
-            open_storage_osk(target, seed, storage_edit, osk, osk_open);
+        Intent::EditStorage(edit) => {
+            let seed = edit.seed(&next.storage);
+            open_storage_osk(edit, seed, storage_edit, osk, osk_open);
         }
     }
 }
@@ -942,7 +1022,7 @@ fn handle_action(
     status_error: Signal<bool>,
     export: Signal<Option<String>>,
     validations: Signal<Validations>,
-    storage_edit: Signal<Option<StorageTarget>>,
+    storage_edit: Signal<Option<StorageEdit>>,
     osk: Signal<OnScreenKeyboard>,
     osk_open: Signal<bool>,
 ) {
@@ -951,7 +1031,8 @@ fn handle_action(
         return;
     }
     if action.is_navigation() {
-        screen_focus.move_in(&graph(), action);
+        let storage = config.read().storage.clone();
+        screen_focus.move_in(&graph(&storage), action);
         return;
     }
     if action != Action::Confirm {
@@ -960,7 +1041,8 @@ fn handle_action(
     let Some(index) = screen_focus.index() else {
         return;
     };
-    let Some(control) = cells().get(index).copied() else {
+    let storage = config.read().storage.clone();
+    let Some(control) = cells(&storage).get(index).copied() else {
         return;
     };
     activate(
@@ -1243,28 +1325,36 @@ fn verdict_style(verdict: Validation) -> String {
     }
 }
 
-/// Open the on-screen keyboard for `target`, seeded with its current folder.
+/// Open the on-screen keyboard for `edit`, seeded with its current value.
 fn open_storage_osk(
-    target: StorageTarget,
+    edit: StorageEdit,
     seed: String,
-    mut storage_edit: Signal<Option<StorageTarget>>,
+    mut storage_edit: Signal<Option<StorageEdit>>,
     mut osk: Signal<OnScreenKeyboard>,
     mut osk_open: Signal<bool>,
 ) {
-    storage_edit.set(Some(target));
+    storage_edit.set(Some(edit));
     osk.set(OnScreenKeyboard::with_text(seed));
     osk_open.set(true);
 }
 
-/// The destination the focus is on, when it is a storage row.
-fn focused_storage_target(screen_focus: focus::ScreenFocus) -> Option<StorageTarget> {
-    storage_target_at(screen_focus.index()?)
+/// The edit the focus is on, when it is a storage cell that types something.
+fn focused_storage_edit(
+    screen_focus: focus::ScreenFocus,
+    storage: &pitagames_core::storage::StorageConfig,
+) -> Option<StorageEdit> {
+    storage_edit_at(screen_focus.index()?, storage)
 }
 
-/// The destination a cell index names, when it is a storage Edit cell.
-fn storage_target_at(index: usize) -> Option<StorageTarget> {
-    match cells().get(index).copied()? {
-        Control::Storage(action) => storage_section::edit_target(action),
+/// The edit a cell index names, when it is an Edit or AddRoot cell.
+fn storage_edit_at(
+    index: usize,
+    storage: &pitagames_core::storage::StorageConfig,
+) -> Option<StorageEdit> {
+    match cells(storage).get(index).copied()? {
+        Control::Storage(action) => storage_section::edit_target(action)
+            .map(StorageEdit::Destination)
+            .or_else(|| (action == StorageAction::AddRoot).then_some(StorageEdit::NewRoot)),
         _ => None,
     }
 }
@@ -1294,6 +1384,27 @@ fn commit_storage(
         let stored = config.read();
         status.set(outcome.verdict.message(target.current(&stored.storage)));
         status_error.set(true);
+    }
+}
+
+/// Register a typed extra library root, persist only when the model approves.
+///
+/// The model ([`storage_section::add_root`]) refuses a path that is not an
+/// existing folder, naming it; only a real folder is added and written.
+fn commit_root(
+    text: String,
+    mut config: Signal<AppConfig>,
+    mut status: Signal<String>,
+    mut status_error: Signal<bool>,
+) {
+    let (mut next, _warnings) = AppConfig::load_default();
+    let outcome = storage_section::add_root(&mut next.storage, &text);
+    if outcome.persist() {
+        config.set(next.clone());
+        save(&next, status, status_error);
+    } else {
+        status.set(outcome.verdict.message(std::path::Path::new(text.trim())));
+        status_error.set(outcome.verdict.is_error());
     }
 }
 
@@ -1489,16 +1600,18 @@ mod tests {
     fn every_control_has_a_stable_cell_id() {
         // `index_of` is what the screen and the action drain both use; a
         // duplicate control would fold two cells onto one id.
-        let cells = cells();
+        let config = AppConfig::default();
+        let cells = cells(&config.storage);
         for (position, control) in cells.iter().enumerate() {
-            assert_eq!(index_of(*control), position, "{control:?}");
+            assert_eq!(index_of(&config.storage, *control), position, "{control:?}");
         }
     }
 
     #[test]
     fn the_cells_and_bands_are_the_same_layout() {
-        let cells = cells();
-        let bands = bands();
+        let config = AppConfig::default();
+        let cells = cells(&config.storage);
+        let bands = bands(&config.storage);
         assert_eq!(
             cells.len(),
             bands.iter().map(|band| band.count).sum::<usize>(),
@@ -1516,9 +1629,45 @@ mod tests {
     #[test]
     fn the_focus_graph_reaches_every_cell_from_every_cell() {
         // The one property the shared graph must hold: no control is stranded.
-        let graph = graph();
+        let config = AppConfig::default();
+        let graph = graph(&config.storage);
         let count = graph.len();
-        assert_eq!(count, cells().len());
+        assert_eq!(count, cells(&config.storage).len());
+        let directions = [
+            Action::NavigateUp,
+            Action::NavigateDown,
+            Action::NavigateLeft,
+            Action::NavigateRight,
+        ];
+        for start in 0..count {
+            let mut reached = BTreeSet::new();
+            reached.insert(start);
+            let mut frontier = vec![start];
+            while let Some(current) = frontier.pop() {
+                for direction in directions {
+                    let mut walk = graph.clone();
+                    walk.focus_index(Some(current));
+                    if let Some(next) = walk.move_focus(direction)
+                        && reached.insert(next.get() as usize)
+                    {
+                        frontier.push(next.get() as usize);
+                    }
+                }
+            }
+            assert_eq!(reached.len(), count, "cell {start} cannot reach every cell");
+        }
+    }
+
+    #[test]
+    fn the_focus_graph_stays_trap_free_with_extra_library_roots() {
+        // Adding roots grows the storage tail with one-cell bands; the shared
+        // graph must still reach every cell, so a couch user is never stranded.
+        let mut config = AppConfig::default();
+        config.storage.add_library_root(PathBuf::from("/mnt/games"));
+        config.storage.add_library_root(PathBuf::from("/mnt/other"));
+        let graph = graph(&config.storage);
+        let count = graph.len();
+        assert_eq!(count, cells(&config.storage).len());
         let directions = [
             Action::NavigateUp,
             Action::NavigateDown,
@@ -1598,16 +1747,20 @@ mod tests {
 
     #[test]
     fn the_maintenance_rows_join_the_trap_free_graph() {
+        let config = AppConfig::default();
         for control in [
             Control::RunRepair,
             Control::ExportSettings,
             Control::SaveExport,
         ] {
-            assert!(cells().contains(&control), "{control:?} is not drawn");
+            assert!(
+                cells(&config.storage).contains(&control),
+                "{control:?} is not drawn"
+            );
         }
         // Each maintenance cell reaches every other through the public moves,
         // so adding the two rows cannot strand a control.
-        let graph = graph();
+        let graph = graph(&config.storage);
         let count = graph.len();
         let directions = [
             Action::NavigateUp,
@@ -1616,9 +1769,9 @@ mod tests {
             Action::NavigateRight,
         ];
         for start in [
-            index_of(Control::RunRepair),
-            index_of(Control::ExportSettings),
-            index_of(Control::SaveExport),
+            index_of(&config.storage, Control::RunRepair),
+            index_of(&config.storage, Control::ExportSettings),
+            index_of(&config.storage, Control::SaveExport),
         ] {
             let mut reached = BTreeSet::new();
             reached.insert(start);
@@ -1667,32 +1820,83 @@ mod tests {
                 Control::Storage(StorageAction::Edit(StorageTarget::Default)),
                 &mut config,
             ),
-            Intent::EditStorage(StorageTarget::Default)
+            Intent::EditStorage(StorageEdit::Destination(StorageTarget::Default))
         );
         assert_eq!(config, before, "opening the keyboard changes nothing yet");
+
+        // The Add cell asks for the keyboard too, in "new root" mode.
+        assert_eq!(
+            apply(Control::Storage(StorageAction::AddRoot), &mut config),
+            Intent::EditStorage(StorageEdit::NewRoot)
+        );
+        assert_eq!(config, before);
+    }
+
+    #[test]
+    fn the_storage_remove_control_drops_a_root_and_saves() {
+        let mut config = AppConfig::default();
+        config.storage.add_library_root(PathBuf::from("/mnt/games"));
+        config.storage.add_library_root(PathBuf::from("/mnt/other"));
+
+        assert_eq!(
+            apply(Control::Storage(StorageAction::RemoveRoot(0)), &mut config),
+            Intent::Save
+        );
+        assert_eq!(
+            config.storage.library_roots(),
+            [PathBuf::from("/mnt/other")]
+        );
     }
 
     #[test]
     fn every_storage_cell_joins_the_trap_free_graph() {
         // The section's own cells and the screen's cells are one list: every
-        // storage action is drawn and reachable.
+        // storage action is drawn and reachable, including the extra-root
+        // cells once a root is registered.
+        let mut config = AppConfig::default();
+        config.storage.add_library_root(PathBuf::from("/mnt/games"));
+        let cells_snapshot = cells(&config.storage);
+
         for target in StorageTarget::ALL {
             for cell in [
                 Control::Storage(StorageAction::Edit(target)),
                 Control::Storage(StorageAction::Clear(target)),
             ] {
-                assert!(cells().contains(&cell), "{cell:?} is not drawn");
-                assert!(index_of(cell) < cells().len());
+                assert!(cells_snapshot.contains(&cell), "{cell:?} is not drawn");
+                assert!(index_of(&config.storage, cell) < cells_snapshot.len());
             }
         }
-        let storage_cells: Vec<Control> = cells()
+        for cell in [
+            Control::Storage(StorageAction::AddRoot),
+            Control::Storage(StorageAction::RemoveRoot(0)),
+        ] {
+            assert!(cells_snapshot.contains(&cell), "{cell:?} is not drawn");
+        }
+
+        let storage_cells: Vec<Control> = cells_snapshot
             .into_iter()
             .filter(|control| matches!(control, Control::Storage(_)))
             .collect();
         assert_eq!(
             storage_cells.len(),
-            storage_section::cells().len(),
+            storage_section::cells(&config.storage).len(),
             "the screen and the section describe the same cells"
+        );
+    }
+
+    #[test]
+    fn a_removed_root_shrinks_the_focus_graph_by_one_cell() {
+        let mut config = AppConfig::default();
+        config.storage.add_library_root(PathBuf::from("/mnt/games"));
+        config.storage.add_library_root(PathBuf::from("/mnt/other"));
+        let before = cells(&config.storage).len();
+
+        apply(Control::Storage(StorageAction::RemoveRoot(0)), &mut config);
+
+        assert_eq!(
+            cells(&config.storage).len(),
+            before - 1,
+            "the focus graph follows the roots, so a removed root leaves no dead cell"
         );
     }
 
@@ -1720,23 +1924,32 @@ mod tests {
     #[test]
     fn the_focused_storage_row_resolves_to_its_target() {
         // The pad's `Search` types a folder only when the focus is on a storage
-        // row; this is the lookup it uses.
-        let edit = index_of(Control::Storage(StorageAction::Edit(StorageTarget::Store(
-            Store::Epic,
-        ))));
-        assert_eq!(
-            storage_target_at(edit),
-            Some(StorageTarget::Store(Store::Epic))
+        // cell that types something; this is the lookup it uses.
+        let config = AppConfig::default();
+        let edit = index_of(
+            &config.storage,
+            Control::Storage(StorageAction::Edit(StorageTarget::Store(Store::Epic))),
         );
-        let clear = index_of(Control::Storage(StorageAction::Clear(
-            StorageTarget::Store(Store::Amazon),
-        )));
         assert_eq!(
-            storage_target_at(clear),
+            storage_edit_at(edit, &config.storage),
+            Some(StorageEdit::Destination(StorageTarget::Store(Store::Epic)))
+        );
+        let clear = index_of(
+            &config.storage,
+            Control::Storage(StorageAction::Clear(StorageTarget::Store(Store::Amazon))),
+        );
+        assert_eq!(
+            storage_edit_at(clear, &config.storage),
             None,
             "a Clear cell is not a typing target"
         );
-        let theme = index_of(Control::Shell(Shell::Desktop));
-        assert_eq!(storage_target_at(theme), None);
+        // The Add cell types a new root.
+        let add = index_of(&config.storage, Control::Storage(StorageAction::AddRoot));
+        assert_eq!(
+            storage_edit_at(add, &config.storage),
+            Some(StorageEdit::NewRoot)
+        );
+        let theme = index_of(&config.storage, Control::Shell(Shell::Desktop));
+        assert_eq!(storage_edit_at(theme, &config.storage), None);
     }
 }

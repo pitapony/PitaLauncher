@@ -7,6 +7,12 @@
 //! and the `$PITAGAMES_GAMES_DIR` environment override that lets the CLI and
 //! tests point the root at a temp directory without a config file.
 //!
+//! The same section also carries the **extra library roots**: folders on another
+//! drive the launcher scans for local and imported games, read-only, the same
+//! way it scans the Heroic/Lutris/Bottles locations it already knows. They do
+//! not change where anything installs, and they never make a CLI store adopt an
+//! install its own tool did not create.
+//!
 //! The layering mirrors the prefix root (`platform::prefix`): a
 //! [`games_root`] resolver reads the override first, then the config, and falls
 //! back to today's [`paths::games_dir()`] so an unset setting changes nothing.
@@ -38,6 +44,14 @@ pub struct StorageConfig {
     /// Per-store overrides of [`games_dir`](Self::games_dir), so e.g. Epic and
     /// GOG libraries can live on separate disks.
     pub stores: StoreRoots,
+    /// Extra library roots to scan for local/imported games, beyond the
+    /// launcher's own locations. Empty means only its own locations are read.
+    ///
+    /// A root is another location the launcher scans *the same way* it scans
+    /// the Heroic/Lutris/Bottles records it already knows, so a user's drive
+    /// holding an existing install is discovered. It never makes a CLI store
+    /// (`legendary`/`nile`/`gogdl`) adopt an install it did not create.
+    pub library_roots: Vec<PathBuf>,
 }
 
 impl StorageConfig {
@@ -46,6 +60,30 @@ impl StorageConfig {
     #[must_use]
     pub fn root_for(&self, store: Store) -> Option<&Path> {
         self.stores.get(store).or(self.games_dir.as_deref())
+    }
+
+    /// The extra library roots, in the order the user registered them.
+    #[must_use]
+    pub fn library_roots(&self) -> &[PathBuf] {
+        &self.library_roots
+    }
+
+    /// Register `root` as an extra library root.
+    ///
+    /// A root already registered is left alone, so adding the same folder twice
+    /// is a no-op. Returns whether the list changed.
+    pub fn add_library_root(&mut self, root: PathBuf) -> bool {
+        if self.library_roots.contains(&root) {
+            return false;
+        }
+        self.library_roots.push(root);
+        true
+    }
+
+    /// Remove the library root at `index`. Returns the root removed, or `None`
+    /// when the index names nothing.
+    pub fn remove_library_root(&mut self, index: usize) -> Option<PathBuf> {
+        (index < self.library_roots.len()).then(|| self.library_roots.remove(index))
     }
 }
 
@@ -193,6 +231,7 @@ mod tests {
                 gog: Some(PathBuf::from("/mnt/huge/gog")),
                 ..StoreRoots::default()
             },
+            ..StorageConfig::default()
         };
 
         assert_eq!(
@@ -217,6 +256,7 @@ mod tests {
                 epic: Some(PathBuf::from("/mnt/epic")),
                 ..StoreRoots::default()
             },
+            ..StorageConfig::default()
         };
         let root = games_root(&config, Store::Epic);
 
@@ -263,6 +303,30 @@ mod tests {
             message.contains(&blocker.display().to_string()),
             "{message}"
         );
+    }
+
+    #[test]
+    fn extra_library_roots_are_added_once_and_removed_by_index() {
+        let mut config = StorageConfig::default();
+        assert!(config.library_roots().is_empty());
+
+        assert!(config.add_library_root(PathBuf::from("/mnt/games")));
+        assert!(
+            !config.add_library_root(PathBuf::from("/mnt/games")),
+            "the same root twice is a no-op"
+        );
+        config.add_library_root(PathBuf::from("/mnt/other"));
+        assert_eq!(
+            config.library_roots(),
+            [PathBuf::from("/mnt/games"), PathBuf::from("/mnt/other")]
+        );
+
+        assert_eq!(
+            config.remove_library_root(0),
+            Some(PathBuf::from("/mnt/games"))
+        );
+        assert_eq!(config.library_roots(), [PathBuf::from("/mnt/other")]);
+        assert_eq!(config.remove_library_root(5), None, "no such index");
     }
 
     #[test]

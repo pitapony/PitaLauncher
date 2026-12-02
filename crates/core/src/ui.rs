@@ -664,6 +664,14 @@ impl AppConfig {
             }
         }
 
+        // Extra library roots: drop a blank entry (a path of spaces is not a
+        // location) and collapse duplicates, keeping the first occurrence so
+        // the user's order survives a hand-edited file.
+        let mut seen = std::collections::HashSet::new();
+        self.storage
+            .library_roots
+            .retain(|root| !root.as_os_str().is_empty() && seen.insert(root.clone()));
+
         (self, warnings)
     }
 }
@@ -772,6 +780,7 @@ mod tests {
                     gog: Some(PathBuf::from("/mnt/gog")),
                     ..StoreRoots::default()
                 },
+                library_roots: vec![PathBuf::from("/mnt/extra")],
             },
             ..AppConfig::default()
         };
@@ -779,12 +788,35 @@ mod tests {
         let (loaded, warnings) = AppConfig::load(&path);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(loaded, config);
+        assert_eq!(
+            loaded.storage.library_roots(),
+            [PathBuf::from("/mnt/extra")]
+        );
 
         // An empty dir string is "not set", not a path of spaces.
         let blank = dir.path().join("blank.toml");
         std::fs::write(&blank, "[storage]\ngames_dir = \"\"\n").unwrap();
         let (loaded, _) = AppConfig::load(&blank);
         assert_eq!(loaded.storage.games_dir, None);
+    }
+
+    #[test]
+    fn blank_and_duplicate_library_roots_are_sanitized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roots.toml");
+        // A hand-written list with a blank entry and a duplicate.
+        std::fs::write(
+            &path,
+            "[storage]\nlibrary_roots = [\"/mnt/games\", \"\", \"/mnt/games\", \"/mnt/other\"]\n",
+        )
+        .unwrap();
+        let (loaded, warnings) = AppConfig::load(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            loaded.storage.library_roots(),
+            [PathBuf::from("/mnt/games"), PathBuf::from("/mnt/other")],
+            "a blank is dropped and a duplicate collapses, keeping order"
+        );
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! shows the **default destination** and each **per-store override**, lets the
 //! user pick a folder with the pointer, the pad or the on-screen keyboard, and
 //! reports whether the chosen folder exists, was created, or cannot be written.
+//! Ticket #68 adds the **extra library roots**: folders on another drive the
+//! launcher scans for local and imported games, addable and removable here.
 //!
 //! This module is the pure seam — the targets, the cells, the resolution, the
 //! commit and the validation — exactly as [`crate::settings`]'s `Control` and
@@ -131,24 +133,64 @@ pub enum StorageAction {
     Edit(StorageTarget),
     /// Clear this target back to "unset".
     Clear(StorageTarget),
+    /// Type a new extra library root on the on-screen keyboard.
+    AddRoot,
+    /// Drop the extra library root at this index.
+    RemoveRoot(usize),
 }
 
-/// The section's cells, in reading order: for every target, Edit then Clear.
+/// What the on-screen keyboard is editing: a destination folder, or a new
+/// extra library root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageEdit {
+    /// The install destination for a target.
+    Destination(StorageTarget),
+    /// A new entry for the extra library roots list.
+    NewRoot,
+}
+
+impl StorageEdit {
+    /// The seed the on-screen keyboard opens with: a destination's override, or
+    /// empty for a new root.
+    pub fn seed(self, config: &StorageConfig) -> String {
+        match self {
+            Self::Destination(target) => target.seed(config),
+            Self::NewRoot => String::new(),
+        }
+    }
+
+    /// The keyboard's title.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Destination(_) => t("settings.storage.osk_title"),
+            Self::NewRoot => t("settings.storage.roots_osk_title"),
+        }
+    }
+}
+
+/// The section's cells, in reading order: for every destination, Edit then
+/// Clear, then one Remove cell per configured extra root, then the "Add a
+/// library root" cell.
 ///
-/// A target with nothing set still shows Clear (a harmless no-op), so a cell id
-/// never shifts under the focus ring when a value is added or removed.
-pub fn cells() -> Vec<StorageAction> {
-    StorageTarget::ALL
+/// A destination with nothing set still shows Clear (a harmless no-op), so its
+/// cell id never shifts under the focus ring when a value is added or removed.
+/// The extra-root cells are the tail, appended in list order, so the
+/// destination cells above them keep their ids.
+pub fn cells(config: &StorageConfig) -> Vec<StorageAction> {
+    let mut cells: Vec<StorageAction> = StorageTarget::ALL
         .into_iter()
         .flat_map(|target| [StorageAction::Edit(target), StorageAction::Clear(target)])
-        .collect()
+        .collect();
+    cells.extend((0..config.library_roots().len()).map(StorageAction::RemoveRoot));
+    cells.push(StorageAction::AddRoot);
+    cells
 }
 
 /// The target a cell edits, if it is an Edit cell.
 pub fn edit_target(action: StorageAction) -> Option<StorageTarget> {
     match action {
         StorageAction::Edit(target) => Some(target),
-        StorageAction::Clear(_) => None,
+        _ => None,
     }
 }
 
@@ -349,6 +391,94 @@ pub fn ensure(dir: &Path) -> Validation {
     }
 }
 
+/// The verdict for an extra library root: a folder the scan can read, or not.
+///
+/// A root is a **read-only** location, so this never creates or writes
+/// anything: a missing path is nothing to scan and a file is not a folder. A
+/// read-only folder is fine — discovery only reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootCheck {
+    /// The folder exists and can be scanned.
+    Found,
+    /// The path does not exist.
+    Missing,
+    /// The path is not a directory (a file, or an unreadable path).
+    NotADirectory,
+}
+
+impl RootCheck {
+    /// The message the section prints, with the folder named.
+    pub fn message(self, path: &Path) -> String {
+        let named = path.display().to_string();
+        match self {
+            Self::Found => t("settings.storage.roots_found").replace("{path}", &named),
+            Self::Missing => t("settings.storage.roots_missing").replace("{path}", &named),
+            Self::NotADirectory => t("settings.storage.roots_not_dir").replace("{path}", &named),
+        }
+    }
+
+    /// Whether this verdict is a failure worth flagging in red.
+    pub fn is_error(self) -> bool {
+        !matches!(self, Self::Found)
+    }
+}
+
+/// Check an extra library root **without creating or writing anything**.
+pub fn check_root(dir: &Path) -> RootCheck {
+    match std::fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => RootCheck::Found,
+        Ok(_) => RootCheck::NotADirectory,
+        Err(_) => RootCheck::Missing,
+    }
+}
+
+/// What adding a typed extra library root decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootCommit {
+    /// Whether the list changed.
+    pub changed: bool,
+    /// The verdict for the attempted root.
+    pub verdict: RootCheck,
+}
+
+impl RootCommit {
+    /// Whether the caller should write `config.toml`: the list changed.
+    pub fn persist(self) -> bool {
+        self.changed
+    }
+}
+
+/// Add `text` as an extra library root, validating the folder first.
+///
+/// A blank adds nothing. A path that is not an existing folder is **refused**
+/// with the reason and the path; the list is left exactly as it was. A folder
+/// that is already registered is a no-op ([`StorageConfig::add_library_root`]).
+pub fn add_root(config: &mut StorageConfig, text: &str) -> RootCommit {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return RootCommit {
+            changed: false,
+            verdict: RootCheck::Missing,
+        };
+    }
+    let path = PathBuf::from(trimmed);
+    match check_root(&path) {
+        RootCheck::Found => RootCommit {
+            changed: config.add_library_root(path),
+            verdict: RootCheck::Found,
+        },
+        other => RootCommit {
+            changed: false,
+            verdict: other,
+        },
+    }
+}
+
+/// Remove the extra library root at `index`. `true` when one was removed.
+pub fn remove_root(config: &mut StorageConfig, index: usize) -> bool {
+    config.remove_library_root(index).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,13 +531,14 @@ mod tests {
 
     #[test]
     fn the_cells_cover_the_default_and_every_cli_store() {
-        let cells = cells();
-        // Edit + Clear for the default and the three CLI stores.
-        assert_eq!(cells.len(), 8);
+        let cells = cells(&StorageConfig::default());
+        // Edit + Clear for the default and the three CLI stores, then AddRoot.
+        assert_eq!(cells.len(), 9);
         for target in StorageTarget::ALL {
             assert!(cells.contains(&StorageAction::Edit(target)));
             assert!(cells.contains(&StorageAction::Clear(target)));
         }
+        assert!(cells.contains(&StorageAction::AddRoot));
         // Steam has no destination here: its library folders are Steam's own.
         assert!(!StorageTarget::ALL.contains(&StorageTarget::Store(Store::Steam)));
         // Only an Edit cell names a target to type.
@@ -419,6 +550,62 @@ mod tests {
             edit_target(StorageAction::Clear(StorageTarget::Default)),
             None
         );
+        assert_eq!(edit_target(StorageAction::AddRoot), None);
+    }
+
+    #[test]
+    fn each_extra_root_gets_a_remove_cell_before_the_add_cell() {
+        let mut config = StorageConfig::default();
+        config.add_library_root(PathBuf::from("/mnt/games"));
+        config.add_library_root(PathBuf::from("/mnt/other"));
+
+        let cells = cells(&config);
+        assert_eq!(cells.len(), 11, "nine + one Remove per root");
+        assert_eq!(cells[8], StorageAction::RemoveRoot(0));
+        assert_eq!(cells[9], StorageAction::RemoveRoot(1));
+        assert_eq!(cells[10], StorageAction::AddRoot);
+    }
+
+    #[test]
+    fn a_root_is_added_only_when_it_is_an_existing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = StorageConfig::default();
+
+        // A missing path is refused with the reason and nothing is added.
+        let missing = dir.path().join("nope");
+        let outcome = add_root(&mut config, &missing.display().to_string());
+        assert_eq!(outcome.verdict, RootCheck::Missing);
+        assert!(!outcome.persist());
+        assert!(config.library_roots().is_empty());
+        assert!(outcome.verdict.message(&missing).contains("nope"));
+
+        // A file is not a folder.
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let outcome = add_root(&mut config, &file.display().to_string());
+        assert_eq!(outcome.verdict, RootCheck::NotADirectory);
+        assert!(config.library_roots().is_empty());
+
+        // An existing folder is added, and adding it again changes nothing.
+        let outcome = add_root(&mut config, &dir.path().display().to_string());
+        assert_eq!(outcome.verdict, RootCheck::Found);
+        assert!(outcome.persist());
+        assert_eq!(config.library_roots(), [dir.path().to_path_buf()]);
+        let again = add_root(&mut config, &dir.path().display().to_string());
+        assert_eq!(again.verdict, RootCheck::Found);
+        assert!(!again.persist(), "a duplicate root is not a change");
+        assert_eq!(config.library_roots().len(), 1);
+    }
+
+    #[test]
+    fn removing_a_root_drops_it_by_index() {
+        let mut config = StorageConfig::default();
+        config.add_library_root(PathBuf::from("/mnt/games"));
+        config.add_library_root(PathBuf::from("/mnt/other"));
+
+        assert!(remove_root(&mut config, 0));
+        assert_eq!(config.library_roots(), [PathBuf::from("/mnt/other")]);
+        assert!(!remove_root(&mut config, 9), "no such index");
     }
 
     #[test]
