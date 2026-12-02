@@ -50,11 +50,13 @@ what a first-use fetch needs, and by M4 it already existed (`mods::release`,
   is no "check for the latest".
 - **`lgogdownloader` is the exception that stays a package dependency.** It
   publishes no prebuilt Linux binary (source tarball only, linking shared Boost,
-  curl and libxml2), so GOG's *library listing* remains the residual case that
-  needs a package, with the read-only Heroic importer as fallback.
-- **`gogdl` needs system `python3`.** Its published asset is a zipapp; the
-  launcher checks for an interpreter and reports the missing dependency rather
-  than failing opaquely.
+  curl and libxml2), and it owns GOG's browser sign-in as well as its library
+  listing, so both remain the residual cases that need a package, with the
+  read-only Heroic importer as fallback.
+- **`gogdl` needs system `python3`.** Its published asset is a zipapp, so it
+  needs a system Python interpreter. The launcher does not fetch one and does
+  not probe for it; the GOG row's hint tells the user `gogdl` needs `python3`,
+  and a missing interpreter surfaces when the tool is actually run.
 - **ADR-0030's Proton/GE clause is untouched.** This record supersedes *only*
   ADR-0030's store-CLI sentence ("`legendary`, `nile`, `lgogdownloader` and
   `gogdl` are never self-updated here"). The Proton/GE decision — pinned,
@@ -77,9 +79,9 @@ what a first-use fetch needs, and by M4 it already existed (`mods::release`,
   never hidden behind a half-present tool.
 - Negative: a new upstream tool release needs a new shipped pin, so tooling can
   lag upstream until PitaGames ships.
-- Follow-up: GOG's library listing still needs `lgogdownloader` from the package
-  manager, and `gogdl` still needs `python3`; both are documented dependencies,
-  not launcher responsibilities.
+- Follow-up: GOG's sign-in and library listing still need `lgogdownloader` from
+  the package manager, and `gogdl` still needs `python3`; both are documented
+  dependencies, not launcher responsibilities.
 
 ## Alternatives considered
 

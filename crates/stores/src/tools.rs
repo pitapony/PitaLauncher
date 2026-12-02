@@ -2,9 +2,10 @@
 //!
 //! PitaGames can manage three of the store CLIs itself — `legendary`
 //! (Epic), `nile` (Amazon) and `gogdl` (GOG) — because each publishes a
-//! self-contained Linux x86_64 binary. Rather than ask the user to install them
-//! from the AUR, the launcher fetches them on demand from their own pinned
-//! GitHub release and runs them from its own data directory.
+//! ready-to-run Linux x86_64 artifact: `legendary` and `nile` as self-contained
+//! binaries, `gogdl` as a zipapp that needs the system `python3`. Rather than ask
+//! the user to install them from the AUR, the launcher fetches them on demand
+//! from their own pinned GitHub release and runs them from its own data directory.
 //!
 //! This module is framework-free. It names the tools, where their pins live,
 //! which of them are already on disk, and it carries the opt-in install pipeline
