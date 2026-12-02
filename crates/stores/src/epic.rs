@@ -31,7 +31,7 @@
 //! Everything here is headless: no Dioxus, no SQLite, no Steam. The GUI's store
 //! status and library sync land on top of these functions.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pitagames_core::paths;
 use pitagames_core::{Game, GameId, OwnedGame, Store};
@@ -117,16 +117,23 @@ pub fn spec_with_program(program: impl Into<String>) -> CliSpec {
     }
 }
 
-/// Where a default Epic install goes: `games/epic/<app name>` under the data dir.
+/// Where an Epic install goes under an explicit root: `<root>/epic/<app name>`.
 ///
 /// The name is sanitized because an app name comes from legendary's JSON (or a
 /// command line) and becomes one path component: no separator, no control
-/// character, and never `.`/`..`. `None` only when there is no data directory.
+/// character, and never `.`/`..`. The root is the resolved games root
+/// ([`pitagames_core::storage::games_root`]), not necessarily the data dir.
+pub fn install_dir_in(root: &Path, app_name: &str) -> PathBuf {
+    root.join("epic")
+        .join(paths::safe_component(app_name, "epic-game"))
+}
+
+/// Where a default Epic install goes: `games/epic/<app name>` under the data dir.
+///
+/// `None` only when there is no data directory. A configured or environment
+/// games root is applied by the install planner, not here.
 pub fn install_dir(app_name: &str) -> Option<PathBuf> {
-    paths::games_dir().map(|dir| {
-        dir.join("epic")
-            .join(paths::safe_component(app_name, "epic-game"))
-    })
+    paths::games_dir().map(|dir| install_dir_in(&dir, app_name))
 }
 
 /// The Epic backend.

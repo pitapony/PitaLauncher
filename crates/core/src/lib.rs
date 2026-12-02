@@ -22,8 +22,16 @@ pub mod profile;
 pub mod profile_file;
 pub mod release;
 pub mod session;
+pub mod storage;
 pub mod store;
 pub mod ui;
+
+/// Serialises the unit tests that mutate process-wide environment variables.
+///
+/// `paths` and `storage` both read `XDG_*`/`HOME`/the games-root override, so a
+/// single lock keeps the tests from racing each other.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(unix)]
 pub use activation::{Activation, ActivationError, ActivationServer, request_focus};
@@ -61,6 +69,7 @@ pub use session::{
     SessionError, SystemdUnit, UNIT_NAME, gamescope_arguments, launcher_argv,
     packaged_entry as packaged_session_entry, packaged_unit as packaged_session_unit, session_exec,
 };
+pub use storage::{GAMES_DIR_ENV, StorageConfig, StorageError, StoreRoots, ensure_dir, games_root};
 pub use store::{AntiCheat, Game, GameId, OwnedGame, Store, UnknownAntiCheat, UnknownStore};
 pub use ui::{
     AppConfig, CompatConfig, ConfigError, DisplayConfig, SessionDisplay, SessionResolution, Shell,

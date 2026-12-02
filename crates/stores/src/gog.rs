@@ -52,7 +52,7 @@
 //! Everything here is headless: no Dioxus, no SQLite, no Steam. The GUI's store
 //! status and library sync land on top of these functions.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pitagames_core::paths;
 use pitagames_core::{GameId, OwnedGame, Store};
@@ -197,16 +197,21 @@ pub fn auth_file() -> Option<PathBuf> {
     paths::config_dir().map(|dir| dir.join("gog").join("auth.json"))
 }
 
-/// Where a default GOG install goes: `games/gog/<game name>`.
+/// Where a GOG install goes under an explicit root: `<root>/gog/<name>`.
 ///
 /// The name is sanitized for the same reason as Epic's and Amazon's: it comes
 /// from the CLI's JSON (or a command line) and becomes one path component.
-/// `None` only when there is no data directory.
+pub fn install_dir_in(root: &Path, game_name: &str) -> PathBuf {
+    root.join("gog")
+        .join(paths::safe_component(game_name, "gog-game"))
+}
+
+/// Where a default GOG install goes: `games/gog/<game name>`.
+///
+/// `None` only when there is no data directory. A configured or environment
+/// games root is applied by the install planner, not here.
 pub fn install_dir(game_name: &str) -> Option<PathBuf> {
-    paths::games_dir().map(|dir| {
-        dir.join("gog")
-            .join(paths::safe_component(game_name, "gog-game"))
-    })
+    paths::games_dir().map(|dir| install_dir_in(&dir, game_name))
 }
 
 /// The GOG backend: the library program plus the game program.

@@ -47,7 +47,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pitagames_core::{Game, GameId, Store};
+use pitagames_core::storage::{self, StorageConfig};
+use pitagames_core::{AppConfig, Game, GameId, Store};
 
 use crate::amazon;
 use crate::cli::{CliCommand, CliError, CliHandle, CliOptions, CliOutcome, ProgressEvent};
@@ -252,22 +253,46 @@ pub const fn is_installable(store: Store) -> bool {
 
 /// Plan an install for `id`/`title`.
 ///
-/// The target comes from the store's own module (`epic::install_dir` and
-/// friends), so the path is the same one `pitagames-cli epic install` uses and
-/// the two cannot drift. Nothing is created here.
+/// The target comes from the store's own module (`epic::install_dir_in` and
+/// friends) under the **resolved games root** — the configured `[storage]`
+/// setting, or `$PITAGAMES_GAMES_DIR`, or today's default. The path is the same
+/// one `pitagames-cli` uses and the two cannot drift. Nothing is created here.
 pub fn plan(id: &GameId, title: &str) -> Result<InstallPlan, InstallerError> {
-    let (target, program) = match id.store {
-        Store::Epic => (epic::install_dir(title), epic::PROGRAM),
-        Store::Amazon => (amazon::install_dir(title), amazon::PROGRAM),
-        Store::Gog => (gog::install_dir(title), gog::GAME_PROGRAM),
+    let (config, _warnings) = AppConfig::load_default();
+    plan_in(&config.storage, id, title)
+}
+
+/// Plan an install under an explicit [`StorageConfig`].
+///
+/// The pure half of [`plan`]: the GUI and CLI pass the loaded config, while a
+/// test passes the config it built, so the resolution is testable without a
+/// config file. The environment override still wins over the passed config, so
+/// a temp directory can be forced with no file at all.
+pub fn plan_in(
+    config: &StorageConfig,
+    id: &GameId,
+    title: &str,
+) -> Result<InstallPlan, InstallerError> {
+    let program = match id.store {
+        Store::Epic => epic::PROGRAM,
+        Store::Amazon => amazon::PROGRAM,
+        Store::Gog => gog::GAME_PROGRAM,
         other => return Err(InstallerError::Unsupported(other)),
+    };
+    let root = storage::games_root(config, id.store).ok_or(InstallerError::NoDataDir)?;
+    let target = match id.store {
+        Store::Epic => epic::install_dir_in(&root, title),
+        Store::Amazon => amazon::install_dir_in(&root, title),
+        Store::Gog => gog::install_dir_in(&root, title),
+        // The match above already admitted only the three CLI stores.
+        _ => return Err(InstallerError::Unsupported(id.store)),
     };
 
     Ok(InstallPlan {
         id: id.clone(),
         title: title.to_string(),
         program,
-        target: target.ok_or(InstallerError::NoDataDir)?,
+        target,
         kind: JobKind::Install,
     })
 }
@@ -357,6 +382,13 @@ pub fn run(
 ) -> Result<InstallRun, String> {
     if !is_installable(job.id.store) {
         return Err(InstallerError::Unsupported(job.id.store).to_string());
+    }
+
+    // The chosen destination must exist and be writable before the store CLI is
+    // invoked, so a bad folder is refused with the path named rather than after
+    // a half-finished download. A run cancelled before it starts creates nothing.
+    if job.kind.installs() && !control.is_cancelled() {
+        storage::ensure_dir(&job.target).map_err(|error| error.to_string())?;
     }
 
     let mut install = InstallRun {
@@ -686,6 +718,7 @@ const STAGE_LIMIT: usize = 200;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pitagames_core::storage::StoreRoots;
     use std::fs;
     use std::path::Path;
 
@@ -774,6 +807,92 @@ mod tests {
         }
 
         unsafe { std::env::remove_var("XDG_DATA_HOME") };
+    }
+
+    #[test]
+    fn a_plan_uses_the_configured_games_root() {
+        let config = StorageConfig {
+            games_dir: Some(PathBuf::from("/mnt/games")),
+            ..StorageConfig::default()
+        };
+        let plan = plan_in(&config, &game(Store::Epic, "Gizmo"), "Gizmo Deluxe").unwrap();
+        assert_eq!(plan.target, PathBuf::from("/mnt/games/epic/Gizmo Deluxe"));
+        assert_eq!(plan.program, "legendary");
+    }
+
+    #[test]
+    fn a_per_store_override_changes_only_that_store() {
+        let config = StorageConfig {
+            games_dir: Some(PathBuf::from("/mnt/games")),
+            stores: StoreRoots {
+                gog: Some(PathBuf::from("/mnt/gog")),
+                ..StoreRoots::default()
+            },
+        };
+
+        let gog = plan_in(&config, &game(Store::Gog, "1207658930"), "A/B").unwrap();
+        assert_eq!(gog.target, PathBuf::from("/mnt/gog/gog/A-B"));
+
+        // Epic has no override, so it keeps the configured default.
+        let epic = plan_in(&config, &game(Store::Epic, "Gizmo"), "Gizmo").unwrap();
+        assert_eq!(epic.target, PathBuf::from("/mnt/games/epic/Gizmo"));
+    }
+
+    #[test]
+    fn the_environment_override_points_the_planner_at_a_temp_dir() {
+        let _guard = env_lock();
+        let data = tempfile::tempdir().unwrap();
+
+        unsafe { std::env::set_var(pitagames_core::GAMES_DIR_ENV, data.path()) };
+        let plan = plan(&game(Store::Epic, "Gizmo"), "Gizmo").unwrap();
+        unsafe { std::env::remove_var(pitagames_core::GAMES_DIR_ENV) };
+
+        assert_eq!(plan.target, data.path().join("epic/Gizmo"));
+    }
+
+    #[test]
+    fn a_recorded_install_dir_wins_over_the_stores_directory() {
+        let installed = tempfile::tempdir().unwrap();
+        let mut game = Game::new(game(Store::Epic, "Gizmo"), "Gizmo");
+        game.installed = true;
+        game.install_dir = Some(installed.path().join("Gizmo"));
+
+        // The row already knows where the game is; a re-install/update must use
+        // that path, never re-derive one from the title.
+        let plan = update_plan(&game).unwrap();
+        assert_eq!(plan.target, installed.path().join("Gizmo"));
+    }
+
+    #[test]
+    fn a_run_refuses_an_unwritable_destination_before_the_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let program = script(
+            dir.path(),
+            "legendary",
+            &format!("#!/bin/sh\n: > '{m}'\nexit 0\n", m = marker.display()),
+        );
+        let backends = backends(program.to_str().unwrap(), "/nonexistent/nile", "gogdl");
+
+        // A file where the install directory should be: the destination cannot
+        // be created, so the run must refuse before spawning the store CLI.
+        let target = dir.path().join("blocked");
+        fs::write(&target, b"x").unwrap();
+        let job = InstallJob::new(game(Store::Epic, "Gizmo"), "Gizmo", target.clone());
+
+        let error = run(
+            &backends,
+            &job,
+            &options(),
+            &InstallControl::new(),
+            |_| {},
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert!(error.contains("cannot install into"), "{error}");
+        assert!(error.contains(&target.display().to_string()), "{error}");
+        assert!(!marker.exists(), "the store CLI must not have run");
     }
 
     #[test]

@@ -128,16 +128,21 @@ pub fn spec_with_program(program: impl Into<String>) -> CliSpec {
     }
 }
 
-/// Where a default Amazon install goes: `games/amazon/<game name>`.
+/// Where an Amazon install goes under an explicit root: `<root>/amazon/<name>`.
 ///
 /// The name is sanitized for the same reason as Epic's: it comes from nile's
-/// JSON or a command line and becomes one path component. `None` only when
-/// there is no data directory.
+/// JSON or a command line and becomes one path component.
+pub fn install_dir_in(root: &Path, game_name: &str) -> PathBuf {
+    root.join("amazon")
+        .join(paths::safe_component(game_name, "amazon-game"))
+}
+
+/// Where a default Amazon install goes: `games/amazon/<game name>`.
+///
+/// `None` only when there is no data directory. A configured or environment
+/// games root is applied by the install planner, not here.
 pub fn install_dir(game_name: &str) -> Option<PathBuf> {
-    paths::games_dir().map(|dir| {
-        dir.join("amazon")
-            .join(paths::safe_component(game_name, "amazon-game"))
-    })
+    paths::games_dir().map(|dir| install_dir_in(&dir, game_name))
 }
 
 /// nile's own config directory (`$XDG_CONFIG_HOME/nile`).
