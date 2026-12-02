@@ -206,14 +206,6 @@ pub fn install_dir_in(root: &Path, game_name: &str) -> PathBuf {
         .join(paths::safe_component(game_name, "gog-game"))
 }
 
-/// Where a default GOG install goes: `games/gog/<game name>`.
-///
-/// `None` only when there is no data directory. A configured or environment
-/// games root is applied by the install planner, not here.
-pub fn install_dir(game_name: &str) -> Option<PathBuf> {
-    paths::games_dir().map(|dir| install_dir_in(&dir, game_name))
-}
-
 /// The GOG backend: the library program plus the game program.
 #[derive(Debug, Clone)]
 pub struct Gog {
@@ -747,27 +739,24 @@ mod tests {
         let guard = TEST_ENV_LOCK.lock().unwrap();
         // SAFETY: only the tests under this lock touch XDG_DATA_HOME.
         unsafe { std::env::set_var("XDG_DATA_HOME", "/tmp/xdg-gog") };
-        let plain = install_dir("The Witcher 3");
-        let hostile = install_dir("../../etc/passwd");
-        let dots = install_dir("..");
+        let root = paths::games_dir().expect("a data dir under XDG_DATA_HOME");
+        let plain = install_dir_in(&root, "The Witcher 3");
+        let hostile = install_dir_in(&root, "../../etc/passwd");
+        let dots = install_dir_in(&root, "..");
         unsafe { std::env::remove_var("XDG_DATA_HOME") };
         drop(guard);
 
         assert_eq!(
             plain,
-            Some(PathBuf::from(
-                "/tmp/xdg-gog/pitagames/games/gog/The Witcher 3"
-            ))
+            PathBuf::from("/tmp/xdg-gog/pitagames/games/gog/The Witcher 3")
         );
         assert_eq!(
-            hostile.as_deref(),
-            Some(Path::new(
-                "/tmp/xdg-gog/pitagames/games/gog/..-..-etc-passwd"
-            ))
+            hostile,
+            PathBuf::from("/tmp/xdg-gog/pitagames/games/gog/..-..-etc-passwd")
         );
         assert_eq!(
-            dots.as_deref(),
-            Some(Path::new("/tmp/xdg-gog/pitagames/games/gog/gog-game"))
+            dots,
+            PathBuf::from("/tmp/xdg-gog/pitagames/games/gog/gog-game")
         );
     }
 

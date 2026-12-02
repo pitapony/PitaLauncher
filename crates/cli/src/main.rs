@@ -5368,6 +5368,30 @@ fn parse_steam_account_args(args: &[String]) -> Result<SteamAccountArgs> {
     Ok(parsed)
 }
 
+/// Resolve a store's default install directory under the configured games root.
+///
+/// A thin wrapper over the install planner's one resolver
+/// ([`installer::configured_install_dir`]), which layers the config's
+/// `[storage]` section and `$PITAGAMES_GAMES_DIR` over today's default.
+/// `None` only when no root can be determined (no data dir and no config).
+fn configured_install_dir(store: Store, title: &str) -> Option<PathBuf> {
+    let (config, _warnings) = pitagames_core::ui::AppConfig::load_default();
+    installer::configured_install_dir(&config.storage, store, title)
+}
+
+/// Refuse a destination that cannot be created or written, before the store CLI.
+///
+/// The CLI's one wrapper over [`pitagames_core::storage::ensure_dir`]: a
+/// `--dry-run` must touch nothing, so the check is skipped there. All three
+/// `*_install` paths go through this, so the validation cannot drift between
+/// stores.
+fn check_install_dir(dry_run: bool, dir: &Path) -> Result<()> {
+    if !dry_run {
+        pitagames_core::storage::ensure_dir(dir)?;
+    }
+    Ok(())
+}
+
 /// The Epic Games Store backend, through the `legendary` CLI.
 ///
 /// Every subcommand is a thin wrapper over `stores::epic`, the same code the GUI
@@ -5375,22 +5399,6 @@ fn parse_steam_account_args(args: &[String]) -> Result<SteamAccountArgs> {
 /// library, `auth`/`logout` for the session, and `install`/`verify`/`launch`
 /// with the driver's live progress. `--dry-run` prints the argv without running
 /// anything, which is how the preset is checked on a machine without legendary.
-/// Resolve a store's default install directory under the configured games root.
-///
-/// The CLI's single games-root resolution, shared with the install planner:
-/// `[storage]` in the config, or `$PITAGAMES_GAMES_DIR`, or today's default.
-/// `None` only when no root can be determined (no data dir and no config).
-fn configured_install_dir(store: Store, title: &str) -> Option<PathBuf> {
-    let (config, _warnings) = pitagames_core::ui::AppConfig::load_default();
-    let root = pitagames_core::storage::games_root(&config.storage, store)?;
-    Some(match store {
-        Store::Epic => epic::install_dir_in(&root, title),
-        Store::Amazon => amazon::install_dir_in(&root, title),
-        Store::Gog => gog::install_dir_in(&root, title),
-        _ => return None,
-    })
-}
-
 fn epic(args: &[String]) -> Result<()> {
     let parsed = parse_store_args(args, StoreCli::Epic)?;
     if parsed.help {
@@ -5605,9 +5613,7 @@ fn epic_install(backend: &Epic, parsed: &StoreArgs) -> Result<()> {
             .with_context(|| "no data directory; pass --dir <path>".to_string())?,
     };
     // Refuse a destination that cannot be created or written before the CLI.
-    if !parsed.dry_run {
-        pitagames_core::storage::ensure_dir(&dir)?;
-    }
+    check_install_dir(parsed.dry_run, &dir)?;
     let command = CliCommand::Install {
         id: id.to_string(),
         install_dir: dir.clone(),
@@ -5911,9 +5917,7 @@ fn amazon_install(backend: &Amazon, parsed: &StoreArgs) -> Result<()> {
             .with_context(|| "no data directory; pass --dir <path>".to_string())?,
     };
     // Refuse a destination that cannot be created or written before the CLI.
-    if !parsed.dry_run {
-        pitagames_core::storage::ensure_dir(&dir)?;
-    }
+    check_install_dir(parsed.dry_run, &dir)?;
     let command = CliCommand::Install {
         id: id.to_string(),
         install_dir: dir.clone(),
@@ -6183,9 +6187,7 @@ fn gog_install(backend: &Gog, parsed: &StoreArgs) -> Result<()> {
             .with_context(|| "no data directory; pass --dir <path>".to_string())?,
     };
     // Refuse a destination that cannot be created or written before the CLI.
-    if !parsed.dry_run {
-        pitagames_core::storage::ensure_dir(&dir)?;
-    }
+    check_install_dir(parsed.dry_run, &dir)?;
     let command = CliCommand::Install {
         id: id.to_string(),
         install_dir: dir.clone(),
@@ -6706,14 +6708,6 @@ fn launch_usage() -> String {
         .to_string()
 }
 
-/// Show each CLI store's status, its updates, or sync its library.
-/// The store status rows and the unified update list.
-///
-/// `stores` probes each CLI store without installing anything: is the program
-/// on `PATH`, which version, is there a session, and how many games the store
-/// sees. `stores updates` unifies the update signals — Steam's manifest state
-/// and the CLI stores' own install flags — into one list. `stores sync` is the
-/// write side: it folds each store's listings into the database's `games` table.
 /// Read or set where new store games are installed.
 ///
 /// The storage setting lives in `<config>/pitagames/config.toml`'s `[storage]`
@@ -6736,6 +6730,10 @@ fn games(args: &[String]) -> Result<()> {
     }
 
     if let Some(dir) = parsed.set.clone() {
+        // The destination is validated at set time with the same check the
+        // install path uses: created if missing, refused (path named) if it
+        // cannot be created or written.
+        pitagames_core::storage::ensure_dir(&dir)?;
         if let Some(store) = parsed.store {
             config.storage.stores.set(store, Some(dir));
         } else {
@@ -6888,6 +6886,14 @@ fn games_usage() -> String {
         .to_string()
 }
 
+/// Show each CLI store's status, its updates, or sync its library.
+/// The store status rows and the unified update list.
+///
+/// `stores` probes each CLI store without installing anything: is the program
+/// on `PATH`, which version, is there a session, and how many games the store
+/// sees. `stores updates` unifies the update signals — Steam's manifest state
+/// and the CLI stores' own install flags — into one list. `stores sync` is the
+/// write side: it folds each store's listings into the database's `games` table.
 fn stores(args: &[String]) -> Result<()> {
     let parsed = parse_stores_args(args)?;
     if parsed.help {
@@ -10627,6 +10633,39 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(unknown.contains("unknown store"), "{unknown}");
+    }
+
+    #[test]
+    fn a_dry_run_is_not_refused_by_the_install_dir_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("never-created");
+
+        // A dry run must touch nothing, even a directory that does not exist.
+        check_install_dir(true, &target).unwrap();
+        assert!(!target.exists());
+
+        // A real run refuses a destination it cannot create, naming the path.
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, b"x").unwrap();
+        let error = check_install_dir(false, &blocker).unwrap_err().to_string();
+        assert!(error.contains("cannot install into"), "{error}");
+        assert!(error.contains(&blocker.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn games_set_refuses_a_destination_it_cannot_create() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the games folder should be: `--set` must refuse it before
+        // writing the config, with the path named.
+        let blocker = dir.path().join("blocked");
+        fs::write(&blocker, b"x").unwrap();
+
+        let error = games(&["--set".to_string(), blocker.display().to_string()])
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("cannot install into"), "{error}");
+        assert!(error.contains(&blocker.display().to_string()), "{error}");
     }
 
     #[test]

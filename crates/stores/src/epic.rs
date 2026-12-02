@@ -128,14 +128,6 @@ pub fn install_dir_in(root: &Path, app_name: &str) -> PathBuf {
         .join(paths::safe_component(app_name, "epic-game"))
 }
 
-/// Where a default Epic install goes: `games/epic/<app name>` under the data dir.
-///
-/// `None` only when there is no data directory. A configured or environment
-/// games root is applied by the install planner, not here.
-pub fn install_dir(app_name: &str) -> Option<PathBuf> {
-    paths::games_dir().map(|dir| install_dir_in(&dir, app_name))
-}
-
 /// The Epic backend.
 #[derive(Debug, Clone)]
 pub struct Epic {
@@ -677,25 +669,24 @@ mod tests {
         let guard = TEST_ENV_LOCK.lock().unwrap();
         // SAFETY: only the tests under this lock touch XDG_DATA_HOME.
         unsafe { std::env::set_var("XDG_DATA_HOME", "/tmp/xdg-epic") };
-        let plain = install_dir("Gizmo");
-        let hostile = install_dir("../../etc/passwd");
-        let dots = install_dir("..");
+        let root = paths::games_dir().expect("a data dir under XDG_DATA_HOME");
+        let plain = install_dir_in(&root, "Gizmo");
+        let hostile = install_dir_in(&root, "../../etc/passwd");
+        let dots = install_dir_in(&root, "..");
         unsafe { std::env::remove_var("XDG_DATA_HOME") };
         drop(guard);
 
         assert_eq!(
             plain,
-            Some(PathBuf::from("/tmp/xdg-epic/pitagames/games/epic/Gizmo"))
+            PathBuf::from("/tmp/xdg-epic/pitagames/games/epic/Gizmo")
         );
         assert_eq!(
-            hostile.as_deref(),
-            Some(Path::new(
-                "/tmp/xdg-epic/pitagames/games/epic/..-..-etc-passwd"
-            ))
+            hostile,
+            PathBuf::from("/tmp/xdg-epic/pitagames/games/epic/..-..-etc-passwd")
         );
         assert_eq!(
-            dots.as_deref(),
-            Some(Path::new("/tmp/xdg-epic/pitagames/games/epic/epic-game"))
+            dots,
+            PathBuf::from("/tmp/xdg-epic/pitagames/games/epic/epic-game")
         );
     }
 

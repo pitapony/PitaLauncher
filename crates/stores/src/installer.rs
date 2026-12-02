@@ -251,12 +251,43 @@ pub const fn is_installable(store: Store) -> bool {
     matches!(store, Store::Epic | Store::Amazon | Store::Gog)
 }
 
+/// The default install directory for one store under an explicit root.
+///
+/// The single store → layout dispatch: [`plan_in`] and the CLI both call it, so
+/// the two can never drift. `None` for a store with no CLI installer.
+#[must_use]
+pub fn install_dir_for(store: Store, root: &Path, title: &str) -> Option<PathBuf> {
+    Some(match store {
+        Store::Epic => epic::install_dir_in(root, title),
+        Store::Amazon => amazon::install_dir_in(root, title),
+        Store::Gog => gog::install_dir_in(root, title),
+        _ => return None,
+    })
+}
+
+/// The default install directory for `store` under the configured games root.
+///
+/// Resolves the root with the one games-root resolver
+/// ([`storage::games_root`]: `$PITAGAMES_GAMES_DIR`, then the store's own
+/// override, then the default games folder, then today's default) and lays the
+/// store's own path under it. `None` when no root can be determined or the
+/// store has no CLI installer.
+#[must_use]
+pub fn configured_install_dir(
+    config: &StorageConfig,
+    store: Store,
+    title: &str,
+) -> Option<PathBuf> {
+    let root = storage::games_root(config, store)?;
+    install_dir_for(store, &root, title)
+}
+
 /// Plan an install for `id`/`title`.
 ///
-/// The target comes from the store's own module (`epic::install_dir_in` and
-/// friends) under the **resolved games root** — the configured `[storage]`
-/// setting, or `$PITAGAMES_GAMES_DIR`, or today's default. The path is the same
-/// one `pitagames-cli` uses and the two cannot drift. Nothing is created here.
+/// The target comes from the store's own module under the **resolved games
+/// root** — the configured `[storage]` setting, or `$PITAGAMES_GAMES_DIR`, or
+/// today's default. The path is the same one `pitagames-cli` uses and the two
+/// cannot drift. Nothing is created here.
 pub fn plan(id: &GameId, title: &str) -> Result<InstallPlan, InstallerError> {
     let (config, _warnings) = AppConfig::load_default();
     plan_in(&config.storage, id, title)
@@ -277,16 +308,11 @@ pub fn plan_in(
         Store::Epic => epic::PROGRAM,
         Store::Amazon => amazon::PROGRAM,
         Store::Gog => gog::GAME_PROGRAM,
+        // A store with no CLI installer has no target to resolve.
         other => return Err(InstallerError::Unsupported(other)),
     };
-    let root = storage::games_root(config, id.store).ok_or(InstallerError::NoDataDir)?;
-    let target = match id.store {
-        Store::Epic => epic::install_dir_in(&root, title),
-        Store::Amazon => amazon::install_dir_in(&root, title),
-        Store::Gog => gog::install_dir_in(&root, title),
-        // The match above already admitted only the three CLI stores.
-        _ => return Err(InstallerError::Unsupported(id.store)),
-    };
+    let target =
+        configured_install_dir(config, id.store, title).ok_or(InstallerError::NoDataDir)?;
 
     Ok(InstallPlan {
         id: id.clone(),
@@ -384,10 +410,13 @@ pub fn run(
         return Err(InstallerError::Unsupported(job.id.store).to_string());
     }
 
-    // The chosen destination must exist and be writable before the store CLI is
-    // invoked, so a bad folder is refused with the path named rather than after
-    // a half-finished download. A run cancelled before it starts creates nothing.
-    if job.kind.installs() && !control.is_cancelled() {
+    // A **fresh install**'s chosen destination must exist and be writable before
+    // the store CLI is invoked, so a bad folder is refused with the path named
+    // rather than after a half-finished download. An update installs into the
+    // game's recorded directory, which already exists and is the store's to
+    // write; probing it here would refuse an update the CLI would have handled.
+    // A run cancelled before it starts creates nothing.
+    if job.kind == JobKind::Install && !control.is_cancelled() {
         storage::ensure_dir(&job.target).map_err(|error| error.to_string())?;
     }
 
@@ -893,6 +922,50 @@ mod tests {
         assert!(error.contains("cannot install into"), "{error}");
         assert!(error.contains(&target.display().to_string()), "{error}");
         assert!(!marker.exists(), "the store CLI must not have run");
+    }
+
+    #[test]
+    fn an_update_does_not_probe_its_recorded_directory_for_writability() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_marker = dir.path().join("installed");
+        let verify_marker = dir.path().join("verified");
+        let program = script(
+            dir.path(),
+            "legendary",
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                 install) : > '{installed}'; exit 0 ;;\n\
+                 verify) : > '{verified}'; \
+                 echo 'Verification finished successfully.'; exit 0 ;;\n\
+                 *) exit 2 ;;\n\
+                 esac\n",
+                installed = install_marker.display(),
+                verified = verify_marker.display(),
+            ),
+        );
+        let backends = backends(program.to_str().unwrap(), "/nonexistent/nile", "gogdl");
+
+        // The recorded directory is a *file* here, so `storage::ensure_dir` would
+        // refuse it — yet an update into an existing recorded path must never be
+        // blocked by that probe. The run succeeding proves the probe is skipped.
+        let target = dir.path().join("recorded");
+        fs::write(&target, b"x").unwrap();
+        let job = InstallJob::new(game(Store::Epic, "Gizmo"), "Gizmo", target.clone()).as_update();
+
+        let run = run(
+            &backends,
+            &job,
+            &options(),
+            &InstallControl::new(),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+
+        assert!(!run.cancelled);
+        assert!(install_marker.exists(), "the update's install phase ran");
+        assert!(verify_marker.exists(), "the update's verify ran");
     }
 
     #[test]

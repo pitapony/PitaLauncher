@@ -137,14 +137,6 @@ pub fn install_dir_in(root: &Path, game_name: &str) -> PathBuf {
         .join(paths::safe_component(game_name, "amazon-game"))
 }
 
-/// Where a default Amazon install goes: `games/amazon/<game name>`.
-///
-/// `None` only when there is no data directory. A configured or environment
-/// games root is applied by the install planner, not here.
-pub fn install_dir(game_name: &str) -> Option<PathBuf> {
-    paths::games_dir().map(|dir| install_dir_in(&dir, game_name))
-}
-
 /// nile's own config directory (`$XDG_CONFIG_HOME/nile`).
 ///
 /// `NILE_CONFIG_PATH` is honored the way nile reads it: it is a *base* directory
@@ -893,29 +885,24 @@ mod tests {
         let guard = TEST_ENV_LOCK.lock().unwrap();
         // SAFETY: only the tests under this lock touch XDG_DATA_HOME.
         unsafe { std::env::set_var("XDG_DATA_HOME", "/tmp/xdg-amazon") };
-        let plain = install_dir("Adios");
-        let hostile = install_dir("../../etc/passwd");
-        let dots = install_dir("..");
+        let root = paths::games_dir().expect("a data dir under XDG_DATA_HOME");
+        let plain = install_dir_in(&root, "Adios");
+        let hostile = install_dir_in(&root, "../../etc/passwd");
+        let dots = install_dir_in(&root, "..");
         unsafe { std::env::remove_var("XDG_DATA_HOME") };
         drop(guard);
 
         assert_eq!(
             plain,
-            Some(PathBuf::from(
-                "/tmp/xdg-amazon/pitagames/games/amazon/Adios"
-            ))
+            PathBuf::from("/tmp/xdg-amazon/pitagames/games/amazon/Adios")
         );
         assert_eq!(
-            hostile.as_deref(),
-            Some(Path::new(
-                "/tmp/xdg-amazon/pitagames/games/amazon/..-..-etc-passwd"
-            ))
+            hostile,
+            PathBuf::from("/tmp/xdg-amazon/pitagames/games/amazon/..-..-etc-passwd")
         );
         assert_eq!(
-            dots.as_deref(),
-            Some(Path::new(
-                "/tmp/xdg-amazon/pitagames/games/amazon/amazon-game"
-            ))
+            dots,
+            PathBuf::from("/tmp/xdg-amazon/pitagames/games/amazon/amazon-game")
         );
     }
 
