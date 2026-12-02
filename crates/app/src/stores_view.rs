@@ -20,9 +20,11 @@ use futures_util::StreamExt as _;
 use futures_util::lock::Mutex as AsyncMutex;
 use pitagames_core::Store;
 use pitagames_core::i18n::t;
+use pitagames_net::HttpFetcher;
 use pitagames_stores::cli::CliOptions;
 use pitagames_stores::status::{self, RowState, SessionState, StoreStatusReport};
 use pitagames_stores::sync::{Backends, StoreLibrary};
+use pitagames_stores::tools as store_tools;
 
 use crate::View;
 use crate::auth;
@@ -33,6 +35,7 @@ use crate::store_sync;
 use crate::terminal::{
     self, Terminal, TerminalChannel, TerminalEvent, TerminalInputs, TerminalStatus,
 };
+use crate::tools_install::{self, InstallChannel, InstallStatus, ToolVerdict, ToolsInstall};
 use pitagames_input::Action;
 
 /// A finished probe: the rows and the `list` flag they were fetched with.
@@ -158,6 +161,11 @@ pub fn StoresView(props: StoresViewProps) -> Element {
     let mut auth_inputs = use_signal(|| None::<TerminalInputs>);
     let mut auth_store = use_signal(|| None::<Store>);
     let mut auth_text = use_signal(String::new);
+    // The one-click "Install store support" run: its progress, the per-tool
+    // verdict and the transcript path. `None` until the user asks.
+    let mut tools_state = use_signal(|| None::<ToolsInstall>);
+    // Set only when the run cannot even start (no data dir, a bad user pin file).
+    let tools_notice = use_signal(String::new);
 
     let mut session = crate::context::use_session();
     let actions = props.actions;
@@ -167,6 +175,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
     let syncs = use_hook(Channel::<SyncReply>::new);
     let auth_channel = use_hook(TerminalChannel::new);
     let auth_events = use_signal(|| Some(auth_channel.sender()));
+    let tools_channel = use_hook(InstallChannel::new);
     let db_state = props.db;
     let mut library_state = props.library;
 
@@ -264,6 +273,28 @@ pub fn StoresView(props: StoresViewProps) -> Element {
         }
     });
 
+    // The install drain: a run that installed something re-probes the rows so
+    // the affected store reads `ready` without a restart, keeping the user's
+    // current counts setting rather than forcing it off.
+    let drain_tools = tools_channel.clone();
+    let reprobe_tools = probes.clone();
+    use_future(move || {
+        let drain = drain_tools.clone();
+        let reprobe = reprobe_tools.clone();
+        async move {
+            while let Some(event) = drain.next().await {
+                let reprobe_needed = {
+                    let mut guard = tools_state.write();
+                    guard.as_mut().is_some_and(|state| state.apply(&event))
+                };
+                if reprobe_needed {
+                    pending.set(true);
+                    start_probe(reprobe.sender.clone(), counts());
+                }
+            }
+        }
+    });
+
     let refresh_probes = probes.clone();
     let counts_probes = probes.clone();
     let sync_starter = syncs.clone();
@@ -286,16 +317,18 @@ pub fn StoresView(props: StoresViewProps) -> Element {
     };
 
     // The Stores screen's action drain. The app's one pump posts here; this
-    // screen owns its own graph. Without the modal the cells are the three top
-    // actions followed by one cell per store row; with the modal open they are
-    // its Cancel/Close and Send buttons. Back leaves the screen (or closes the
-    // modal when one is open).
+    // screen owns its own graph. Without the modal the cells are the four top
+    // actions (refresh, counts, sync, install store support) followed by one
+    // cell per store row; with the modal open they are its Cancel/Close and Send
+    // buttons. Back leaves the screen (or closes the modal when one is open).
     let action_probes = probes.clone();
     let action_syncs = syncs.clone();
+    let action_tools = tools_channel.clone();
     use_future(move || {
         let channel = actions.clone();
         let probes = action_probes.clone();
         let syncs = action_syncs.clone();
+        let tools = action_tools.clone();
         async move {
             while let Some(action) = channel.next().await {
                 if session.read().view() != View::Stores {
@@ -327,7 +360,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                 }
 
                 let reports = (*rows.read()).clone().unwrap_or_default();
-                let count = 3 + reports.len();
+                let count = 4 + reports.len();
                 match action {
                     Action::Back => session.write().set_view(View::Library),
                     action if action.is_navigation() => {
@@ -349,8 +382,20 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                             sync_problems.set(Vec::new());
                             start_sync(syncs.sender.clone());
                         }
-                        Some(index) if index >= 3 => {
-                            if let Some(report) = reports.get(index - 3) {
+                        Some(3) => {
+                            // Guard exactly as the button is guarded: a second
+                            // Confirm while a run is in flight must not replace
+                            // the state and spawn a second worker.
+                            let running = tools_state
+                                .read()
+                                .as_ref()
+                                .is_some_and(ToolsInstall::running);
+                            if !running {
+                                start_tools_install(tools_state, &tools, tools_notice);
+                            }
+                        }
+                        Some(index) if index >= 4 => {
+                            if let Some(report) = reports.get(index - 4) {
                                 start_sign_in(
                                     report.store,
                                     auth_state,
@@ -369,15 +414,25 @@ pub fn StoresView(props: StoresViewProps) -> Element {
         }
     });
 
-    // Focus rings for the three top actions and the modal's two buttons. The
+    // Focus rings for the four top actions and the modal's two buttons. The
     // row rings are computed by `StoreRow` from its own cell index. Reading
     // `screen_focus` here subscribes the render to a move, so the ring repaints
     // without a click.
     let refresh_ring = focus::ring_style(screen_focus.index() == Some(0));
     let counts_ring = focus::ring_style(screen_focus.index() == Some(1));
     let sync_ring = focus::ring_style(screen_focus.index() == Some(2));
+    let install_ring = focus::ring_style(screen_focus.index() == Some(3));
     let cancel_ring = focus::ring_style(screen_focus.index() == Some(0));
     let send_ring = focus::ring_style(screen_focus.index() == Some(1));
+    let install_channel_click = tools_channel.clone();
+    // The install run's state, `None` until the user asks — so nothing is
+    // fetched or shown on startup. Reading it here subscribes the render.
+    let install_state = tools_state.read().clone();
+    let install_running = install_state.as_ref().is_some_and(ToolsInstall::running);
+    let install_failed = install_state
+        .as_ref()
+        .is_some_and(|state| state.status() == &InstallStatus::Failed);
+    let install_notice = tools_notice();
 
     rsx! {
         div {
@@ -427,6 +482,12 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                     style: "{action_style(!is_syncing)}{sync_ring}",
                     {t("stores.sync")}
                 }
+                button {
+                    disabled: install_running,
+                    onclick: move |_| start_tools_install(tools_state, &install_channel_click, tools_notice),
+                    style: "{action_style(!install_running)}{install_ring}",
+                    {if install_running { t("stores.tools_installing") } else if install_failed { t("stores.tools_retry") } else { t("stores.tools_install") }}
+                }
                 if is_pending {
                     span {
                         style: "font-size:var(--text-micro);color:var(--accent);",
@@ -437,6 +498,67 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                     span {
                         style: "font-size:var(--text-micro);color:var(--accent);",
                         {t("stores.syncing")}
+                    }
+                }
+            }
+
+            span {
+                style: "font-size:var(--text-micro);color:var(--text-muted);line-height:1.5;",
+                {t("stores.tools_hint")}
+            }
+
+            if !install_notice.is_empty() {
+                div {
+                    style: "padding:8px 12px;border-radius:8px;background:#2a2420;color:#e0b090;font-size:var(--text-micro);overflow-wrap:anywhere;",
+                    "{install_notice}"
+                }
+            }
+
+            if let Some(install) = install_state {
+                div {
+                    style: "display:flex;flex-direction:column;gap:6px;padding:12px 14px;border-radius:10px;background:#1e1e28;border:1px solid #2c2c38;",
+                    div {
+                        style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap;",
+                        span {
+                            style: "font-size:var(--text-body);font-weight:600;color:#ffffff;",
+                            {t("stores.tools_title")}
+                        }
+                        if let Some(tool) = install.current() {
+                            span {
+                                style: "font-size:var(--text-micro);color:var(--accent);",
+                                {t("stores.tools_progress").replace("{tool}", tool)}
+                            }
+                        }
+                    }
+                    for (index, (line, ok)) in install.verdicts().iter().map(verdict_line).enumerate() {
+                        span {
+                            key: "{index}",
+                            style: if ok { "font-size:var(--text-caption);color:var(--text-secondary);overflow-wrap:anywhere;" } else { "font-size:var(--text-caption);color:#e0a890;overflow-wrap:anywhere;" },
+                            "{line}"
+                        }
+                    }
+                    if let Some(message) = install.error() {
+                        span {
+                            style: "font-size:var(--text-caption);color:#e0a890;overflow-wrap:anywhere;",
+                            "{message}"
+                        }
+                    } else if !install.running() || !install.planned().is_empty() {
+                        span {
+                            style: "font-size:var(--text-caption);color:var(--text-secondary);",
+                            {install_summary(&install)}
+                        }
+                    }
+                    if install.status() == &InstallStatus::Failed {
+                        span {
+                            style: "font-size:var(--text-caption);color:#e0c090;line-height:1.5;",
+                            {t("stores.tools_failed_summary")}
+                        }
+                    }
+                    if let Some(log) = install.log() {
+                        span {
+                            style: "font-size:var(--text-micro);color:var(--text-muted);overflow-wrap:anywhere;",
+                            {t("stores.transcript").replace("{path}", &log.display().to_string())}
+                        }
                     }
                 }
             }
@@ -461,7 +583,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                     StoreRow {
                         key: "{report.store.as_str()}",
                         report: report.clone(),
-                        focused: screen_focus.index() == Some(3 + row_index),
+                        focused: screen_focus.index() == Some(4 + row_index),
                         focus: screen_focus,
                         auth: auth_state,
                         auth_inputs,
@@ -642,6 +764,87 @@ fn start_sign_in(
     auth_inputs.set(Some(inputs));
     auth_store.set(Some(store));
     auth_state.set(Some(Terminal::new(run, store_label(store))));
+}
+
+/// Start the one-click store-support install from a controller or keyboard
+/// action.
+///
+/// The top action button does the same steps; this is the one copy the action
+/// drain calls, so a controller cannot start a run the pointer could not. The
+/// pins are the shipped registry with the user override merged over it, the
+/// fetcher is the app's production HTTP client, and the transcript lands beside
+/// the other launcher logs. It starts only here — never on startup.
+fn start_tools_install(
+    mut tools_state: Signal<Option<ToolsInstall>>,
+    channel: &InstallChannel,
+    mut tools_notice: Signal<String>,
+) {
+    let Some(dir) = store_tools::default_dir() else {
+        tools_notice.set(t("stores.tools_no_data_dir").to_string());
+        return;
+    };
+    let registry =
+        match store_tools::Registry::effective(store_tools::default_user_path().as_deref()) {
+            Ok(registry) => registry,
+            Err(error) => {
+                tools_notice.set(error.to_string());
+                return;
+            }
+        };
+    tools_notice.set(String::new());
+    let run = tools_install::next_run();
+    tools_state.set(Some(ToolsInstall::new(run)));
+    tools_install::spawn(
+        run,
+        dir,
+        registry,
+        Box::new(HttpFetcher::new()),
+        pitagames_core::paths::logs_dir(),
+        channel.sender(),
+    );
+}
+
+/// The display line for one tool's verdict, and whether it succeeded.
+fn verdict_line(verdict: &ToolVerdict) -> (String, bool) {
+    match verdict {
+        ToolVerdict::Installed { .. } => (
+            t("stores.tools_installed_tool")
+                .replace("{tool}", verdict.tool())
+                .replace("{tag}", verdict.tag().unwrap_or_default()),
+            true,
+        ),
+        ToolVerdict::AlreadyInstalled { .. } => (
+            t("stores.tools_already")
+                .replace("{tool}", verdict.tool())
+                .replace("{tag}", verdict.tag().unwrap_or_default()),
+            true,
+        ),
+        ToolVerdict::Failed { .. } => (
+            t("stores.tools_failed_tool")
+                .replace("{tool}", verdict.tool())
+                .replace("{message}", verdict.message().unwrap_or_default()),
+            false,
+        ),
+    }
+}
+
+/// The one-line summary under the run's verdicts.
+///
+/// The total is the run's plan of every pinned tool, so while one is still in
+/// flight the line already reads `1 of 3` rather than counting up from nothing.
+fn install_summary(state: &ToolsInstall) -> String {
+    let total = state.planned().len();
+    if total == 0 {
+        return t("stores.tools_none").to_string();
+    }
+    let installed = state
+        .verdicts()
+        .iter()
+        .filter(|verdict| verdict.installed())
+        .count();
+    t("stores.tools_summary")
+        .replace("{installed}", &installed.to_string())
+        .replace("{total}", &total.to_string())
 }
 
 fn status_label(status: &TerminalStatus) -> &'static str {
