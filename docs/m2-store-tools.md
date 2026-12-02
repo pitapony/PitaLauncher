@@ -19,14 +19,15 @@ launcher whose point is not needing a terminal — and, in console mode, not nee
 keyboard — that is a dead end, and a Steam-only user should not have to think about
 any of it at all.
 
-Three of the four tools publish self-contained Linux x86_64 binaries, so the launcher
-fetches them itself, on demand, from each project's own pinned GitHub release, and
-runs them from its own data directory. ADR-0033 records the decision (it supersedes
+Three of the four tools publish ready-to-run Linux x86_64 artifacts — `legendary` and
+`nile` as self-contained binaries, `gogdl` as a zipapp that needs the system
+`python3` — so the launcher fetches them itself, on demand, from each project's own
+pinned GitHub release, and runs them from its own data directory. ADR-0033 records the decision (it supersedes
 only ADR-0030's store-CLI clause; the Proton/GE update rule is untouched), and
 ADR-0024 supplies the pinned-release rule this reuses.
 
 ```text
- Registry (shipped + user) ──► ToolPin { tool, program, tag, asset, sha256 }
+ Registry (shipped + user) ──► ToolPin { tool, program, source, project, tag, asset, sha256 }
           │                                │
           ├─ status(dir)                   ├─ pinned() ──► PinnedRelease
           └─ available(dir) ──► opt-in ────┴─ install(pin, dir, fetcher)
@@ -159,11 +160,13 @@ pitagames-cli stores tools [--dir <path>] [--install] [--json]
   One tool's failure does not hide the others: every missing tool is attempted, each
   result is reported, and the command exits non-zero if any failed, naming each
   `tool: reason` pair. Nothing already installed is re-fetched.
-- `--dir` overrides the tools root (default `tools::default_dir()`); `--json` prints
-  the model as-is.
-- The CLI is the one network boundary here: it drives `pitagames_net::HttpFetcher`,
-  the same production `Fetcher` the NR/HelixSR panels use, while the module's tests
-  drive `MapFetcher`.
+- `--dir` overrides the tools root (default `tools::default_dir()`). `--json` prints
+  the status model (`{ dir, tools }`) for a plain `stores tools`, but for `--install`
+  it prints `{ dir, installed, failed }` — the run's result, not the status rows.
+- The CLI is the only **command-line** network boundary here; the GUI's Install store
+  support action fetches too. It drives `pitagames_net::HttpFetcher`, the same
+  production `Fetcher` the NR/HelixSR panels use, while the module's tests drive
+  `MapFetcher`.
 
 ## "Install store support" (the GUI action)
 
@@ -210,14 +213,15 @@ fetch pipeline; it is a documented runtime dependency of one tool.
 manage: it publishes no prebuilt Linux binary (a source tarball only, linking shared
 Boost, curl and libxml2), so it stays a **package dependency**. GOG is split by
 capability between two CLIs (ADR-0012): `lgogdownloader` is the only one that lists
-owned games with titles and owns the browser login, while `gogdl` installs a
-launchable directory, repairs it and launches it.
+owned games with titles and owns the browser login (so GOG **sign-in** needs it),
+while `gogdl` installs a launchable directory, repairs it and launches it.
 
-The consequence is honest and narrow: **GOG's library listing remains the one part
-that still needs a package**, with the read-only Heroic importer as the fallback when
+The consequence is honest and narrow: **GOG sign-in and library listing are the parts
+that still need a package**, with the read-only Heroic importer as the fallback when
 it is absent. `gogdl` — the runner — is fetched like the other two, so once it is
-present the launcher can install and launch GOG games from the couch; only *listing*
-owned games predates the fetch.
+present the launcher can install and launch GOG games from the couch;
+authentication (`lgogdownloader --browser-login`) and listing owned games predate the
+fetch and still need the package.
 
 ## Verification
 
