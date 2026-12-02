@@ -169,20 +169,20 @@ impl StorageEdit {
 }
 
 /// The section's cells, in reading order: for every destination, Edit then
-/// Clear, then one Remove cell per configured extra root, then the "Add a
-/// library root" cell.
+/// Clear, then the "Add a library root" cell, then one Remove cell per
+/// configured extra root.
 ///
-/// A destination with nothing set still shows Clear (a harmless no-op), so its
-/// cell id never shifts under the focus ring when a value is added or removed.
-/// The extra-root cells are the tail, appended in list order, so the
-/// destination cells above them keep their ids.
+/// A destination with nothing set still shows Clear (a harmless no-op) and the
+/// Add cell sits *before* the roots, so adding or removing a root never shifts
+/// the destination cells or the Add cell under the focus ring; only the Remove
+/// cells after it renumber.
 pub fn cells(config: &StorageConfig) -> Vec<StorageAction> {
     let mut cells: Vec<StorageAction> = StorageTarget::ALL
         .into_iter()
         .flat_map(|target| [StorageAction::Edit(target), StorageAction::Clear(target)])
         .collect();
-    cells.extend((0..config.library_roots().len()).map(StorageAction::RemoveRoot));
     cells.push(StorageAction::AddRoot);
+    cells.extend((0..config.library_roots().len()).map(StorageAction::RemoveRoot));
     cells
 }
 
@@ -394,42 +394,78 @@ pub fn ensure(dir: &Path) -> Validation {
 /// The verdict for an extra library root: a folder the scan can read, or not.
 ///
 /// A root is a **read-only** location, so this never creates or writes
-/// anything: a missing path is nothing to scan and a file is not a folder. A
-/// read-only folder is fine — discovery only reads it.
+/// anything: a missing path is nothing to scan, a file is not a folder, and an
+/// unreadable folder would silently find nothing — all three are refused. A
+/// read-only folder is fine; discovery only reads it.
+///
+/// It is a separate enum from [`Validation`] (the install destinations) because
+/// the question differs: a destination is asked "can I create/write it?", a root
+/// "can I read it?". The two share one rule for [`RootCommit::persist`] /
+/// [`Commit::persist`] — a change is written only when it is not an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootCheck {
+    /// Nothing was entered: a blank adds nothing.
+    NotSet,
     /// The folder exists and can be scanned.
     Found,
     /// The path does not exist.
     Missing,
-    /// The path is not a directory (a file, or an unreadable path).
+    /// The path is not a directory (a file).
     NotADirectory,
+    /// The folder exists but cannot be read, so the scan would find nothing.
+    NotReadable,
 }
 
 impl RootCheck {
     /// The message the section prints, with the folder named.
+    ///
+    /// [`RootCheck::NotSet`] is a silent no-op, so it names nothing.
     pub fn message(self, path: &Path) -> String {
         let named = path.display().to_string();
         match self {
+            Self::NotSet => String::new(),
             Self::Found => t("settings.storage.roots_found").replace("{path}", &named),
             Self::Missing => t("settings.storage.roots_missing").replace("{path}", &named),
             Self::NotADirectory => t("settings.storage.roots_not_dir").replace("{path}", &named),
+            Self::NotReadable => t("settings.storage.roots_not_readable").replace("{path}", &named),
         }
     }
 
     /// Whether this verdict is a failure worth flagging in red.
     pub fn is_error(self) -> bool {
-        !matches!(self, Self::Found)
+        matches!(
+            self,
+            Self::Missing | Self::NotADirectory | Self::NotReadable
+        )
+    }
+}
+
+/// Classify a path from its directory-ness and readability.
+///
+/// Split out so the "not a folder" and "unreadable folder" answers are
+/// testable without a real permission-denied directory (a test running as root
+/// cannot create one).
+fn classify_root(is_dir: bool, read: std::io::Result<()>) -> RootCheck {
+    if !is_dir {
+        return RootCheck::NotADirectory;
+    }
+    match read {
+        Ok(()) => RootCheck::Found,
+        Err(_) => RootCheck::NotReadable,
     }
 }
 
 /// Check an extra library root **without creating or writing anything**.
+///
+/// A folder that exists but cannot be listed is [`RootCheck::NotReadable`]: it
+/// would be saved and then silently find nothing, so it is refused with its
+/// path instead.
 pub fn check_root(dir: &Path) -> RootCheck {
-    match std::fs::metadata(dir) {
-        Ok(metadata) if metadata.is_dir() => RootCheck::Found,
-        Ok(_) => RootCheck::NotADirectory,
-        Err(_) => RootCheck::Missing,
-    }
+    let Ok(metadata) = std::fs::metadata(dir) else {
+        return RootCheck::Missing;
+    };
+    let read = std::fs::read_dir(dir).map(|_| ());
+    classify_root(metadata.is_dir(), read)
 }
 
 /// What adding a typed extra library root decided.
@@ -442,23 +478,28 @@ pub struct RootCommit {
 }
 
 impl RootCommit {
-    /// Whether the caller should write `config.toml`: the list changed.
+    /// Whether the caller should write `config.toml`: the list changed **and**
+    /// the root is usable.
+    ///
+    /// The same rule as [`Commit::persist`], so an error is never written even
+    /// if a caller forgot to clear `changed`.
     pub fn persist(self) -> bool {
-        self.changed
+        self.changed && !self.verdict.is_error()
     }
 }
 
 /// Add `text` as an extra library root, validating the folder first.
 ///
-/// A blank adds nothing. A path that is not an existing folder is **refused**
-/// with the reason and the path; the list is left exactly as it was. A folder
-/// that is already registered is a no-op ([`StorageConfig::add_library_root`]).
+/// A blank (or only spaces) adds nothing — a silent no-op, not an error. A path
+/// that is not a readable existing folder is **refused** with the reason and the
+/// path; the list is left exactly as it was. A folder already registered is a
+/// no-op ([`StorageConfig::add_library_root`]).
 pub fn add_root(config: &mut StorageConfig, text: &str) -> RootCommit {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return RootCommit {
             changed: false,
-            verdict: RootCheck::Missing,
+            verdict: RootCheck::NotSet,
         };
     }
     let path = PathBuf::from(trimmed);
@@ -554,16 +595,23 @@ mod tests {
     }
 
     #[test]
-    fn each_extra_root_gets_a_remove_cell_before_the_add_cell() {
+    fn the_add_cell_keeps_a_stable_id_when_roots_change() {
+        let empty = cells(&StorageConfig::default());
+        let add = empty
+            .iter()
+            .position(|cell| *cell == StorageAction::AddRoot)
+            .expect("the Add cell is drawn");
+        assert_eq!(add, 8, "Add follows the eight destination cells");
+
         let mut config = StorageConfig::default();
         config.add_library_root(PathBuf::from("/mnt/games"));
         config.add_library_root(PathBuf::from("/mnt/other"));
-
         let cells = cells(&config);
-        assert_eq!(cells.len(), 11, "nine + one Remove per root");
-        assert_eq!(cells[8], StorageAction::RemoveRoot(0));
-        assert_eq!(cells[9], StorageAction::RemoveRoot(1));
-        assert_eq!(cells[10], StorageAction::AddRoot);
+        assert_eq!(cells.len(), 11);
+        // The Add cell did not move; the roots follow it.
+        assert_eq!(cells[add], StorageAction::AddRoot);
+        assert_eq!(cells[add + 1], StorageAction::RemoveRoot(0));
+        assert_eq!(cells[add + 2], StorageAction::RemoveRoot(1));
     }
 
     #[test]
@@ -595,6 +643,53 @@ mod tests {
         assert_eq!(again.verdict, RootCheck::Found);
         assert!(!again.persist(), "a duplicate root is not a change");
         assert_eq!(config.library_roots().len(), 1);
+    }
+
+    #[test]
+    fn a_blank_root_is_a_silent_no_op() {
+        let mut config = StorageConfig::default();
+
+        for blank in ["", "   ", "\t"] {
+            let outcome = add_root(&mut config, blank);
+            assert_eq!(outcome.verdict, RootCheck::NotSet, "{blank:?}");
+            assert!(!outcome.verdict.is_error(), "{blank:?} is not an error");
+            assert!(!outcome.persist(), "{blank:?} writes nothing");
+            assert_eq!(outcome.verdict.message(Path::new("")), "");
+        }
+        assert!(config.library_roots().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_folder_is_refused_as_a_root() {
+        // The classification seam: a folder that exists but cannot be listed
+        // would silently find nothing, so it is an error, not `Found`. Written
+        // as a pure check because a real permission-denied folder is readable
+        // by a root test runner.
+        assert_eq!(classify_root(true, Ok(())), RootCheck::Found);
+        assert_eq!(
+            classify_root(
+                true,
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            ),
+            RootCheck::NotReadable
+        );
+        assert_eq!(classify_root(false, Ok(())), RootCheck::NotADirectory);
+        assert_eq!(
+            classify_root(
+                false,
+                Err(std::io::Error::from(std::io::ErrorKind::NotADirectory))
+            ),
+            RootCheck::NotADirectory,
+            "a file is 'not a directory', not 'unreadable'"
+        );
+
+        let error = RootCheck::NotReadable;
+        assert!(error.is_error());
+        assert!(
+            error
+                .message(Path::new("/mnt/locked"))
+                .contains("/mnt/locked")
+        );
     }
 
     #[test]

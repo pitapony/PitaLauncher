@@ -144,9 +144,10 @@ fn rows(storage: &pitagames_core::storage::StorageConfig) -> Vec<Vec<Control>> {
     ];
     // Games storage, right after the compat section: one row per destination —
     // the default folder and each CLI store — each with Choose and Clear, then
-    // one row per extra library root (its Remove) and the Add cell. The rows
+    // the Add cell and one row per extra library root (its Remove). The rows
     // are the section model's own cells, so the two cannot drift; the extra-root
-    // cells each get their own band, exactly like the rows the screen draws.
+    // cells each get their own band, exactly like the rows the screen draws (Add
+    // above the list, so its focus id is stable as roots come and go).
     let section_cells = storage_section::cells(storage);
     let (destinations, roots) = section_cells.split_at(StorageTarget::ALL.len() * 2);
     for pair in destinations.chunks(2) {
@@ -453,21 +454,14 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                     let press = osk.write().handle(action);
                     if press == OskPress::Submit {
                         let text = osk.read().text().to_string();
-                        match storage_edit().unwrap_or(StorageEdit::NewRoot) {
-                            StorageEdit::Destination(target) => {
-                                commit_storage(
-                                    target,
-                                    text,
-                                    config,
-                                    validations,
-                                    status,
-                                    status_error,
-                                );
-                            }
-                            StorageEdit::NewRoot => {
-                                commit_root(text, config, status, status_error);
-                            }
-                        }
+                        commit_edit(
+                            storage_edit(),
+                            text,
+                            config,
+                            validations,
+                            status,
+                            status_error,
+                        );
                         osk_open.set(false);
                     } else if press == OskPress::Cancel {
                         osk_open.set(false);
@@ -790,6 +784,13 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                         style: "font-size:var(--text-caption);font-weight:600;color:var(--text-secondary);",
                         {t("settings.storage.roots")}
                     }
+                    // Add sits above the list so its focus cell id is stable
+                    // as roots come and go; each root then gets its Remove row.
+                    button {
+                        onclick: move |_| activate(Control::Storage(StorageAction::AddRoot), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                        style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::AddRoot))))}",
+                        {t("settings.storage.add_root")}
+                    }
                     for (index, root) in current.storage.library_roots().iter().enumerate() {
                         div {
                             key: "root-{index}",
@@ -804,11 +805,6 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                                 {t("settings.storage.remove")}
                             }
                         }
-                    }
-                    button {
-                        onclick: move |_| activate(Control::Storage(StorageAction::AddRoot), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::AddRoot))))}",
-                        {t("settings.storage.add_root")}
                     }
                     span {
                         style: "{hint_style()}",
@@ -935,14 +931,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                         .to_string(),
                     keyboard: osk,
                     on_done: move |text| {
-                        match storage_edit().unwrap_or(StorageEdit::NewRoot) {
-                            StorageEdit::Destination(target) => {
-                                commit_storage(target, text, config, validations, status, status_error);
-                            }
-                            StorageEdit::NewRoot => {
-                                commit_root(text, config, status, status_error);
-                            }
-                        }
+                        commit_edit(storage_edit(), text, config, validations, status, status_error);
                         osk_open.set(false);
                     },
                     on_cancel: move |_| osk_open.set(false),
@@ -1387,10 +1376,32 @@ fn commit_storage(
     }
 }
 
+/// Commit one on-screen-keyboard submission for whatever the sheet is editing.
+///
+/// The one dispatch the action drain and the sheet's `on_done` both use, so the
+/// two cannot disagree about what a typed path does.
+fn commit_edit(
+    edit: Option<StorageEdit>,
+    text: String,
+    config: Signal<AppConfig>,
+    validations: Signal<Validations>,
+    status: Signal<String>,
+    status_error: Signal<bool>,
+) {
+    match edit.unwrap_or(StorageEdit::NewRoot) {
+        StorageEdit::Destination(target) => {
+            commit_storage(target, text, config, validations, status, status_error);
+        }
+        StorageEdit::NewRoot => commit_root(text, config, status, status_error),
+    }
+}
+
 /// Register a typed extra library root, persist only when the model approves.
 ///
-/// The model ([`storage_section::add_root`]) refuses a path that is not an
-/// existing folder, naming it; only a real folder is added and written.
+/// The model ([`storage_section::add_root`]) refuses a path that is not a
+/// readable existing folder, naming it; only a real folder is added and written.
+/// A blank or an already-registered root is a silent no-op: nothing is written
+/// and nothing is reported.
 fn commit_root(
     text: String,
     mut config: Signal<AppConfig>,
@@ -1402,9 +1413,9 @@ fn commit_root(
     if outcome.persist() {
         config.set(next.clone());
         save(&next, status, status_error);
-    } else {
+    } else if outcome.verdict.is_error() {
         status.set(outcome.verdict.message(std::path::Path::new(text.trim())));
-        status_error.set(outcome.verdict.is_error());
+        status_error.set(true);
     }
 }
 

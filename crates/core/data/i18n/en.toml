@@ -134,6 +134,7 @@
 "settings.storage.roots_found" = "Scanning: {path}"
 "settings.storage.roots_missing" = "Not found: {path}"
 "settings.storage.roots_not_dir" = "Not a folder: {path}"
+"settings.storage.roots_not_readable" = "Cannot read: {path}"
 
 # -- Shared store names ----------------------------------------------------
 "store.steam" = "Steam"

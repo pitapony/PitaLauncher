@@ -242,10 +242,19 @@ impl Importer {
     #[must_use]
     pub fn configured(config: &StorageConfig) -> Self {
         let mut importer = Self::default_roots();
-        for root in config.library_roots() {
-            importer.add_library_root(root);
-        }
+        importer.add_library_roots(config);
         importer
+    }
+
+    /// Add every extra library root a [`StorageConfig`] registers.
+    ///
+    /// The one seeding loop: [`configured`](Self::configured) and the headless
+    /// CLI both call it, so a root set in Settings is scanned by both and the
+    /// two cannot drift.
+    pub fn add_library_roots(&mut self, config: &StorageConfig) {
+        for root in config.library_roots() {
+            self.add_library_root(root);
+        }
     }
 
     /// Add `root` as a location scanned for every launcher's own records.
