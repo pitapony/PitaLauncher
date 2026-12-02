@@ -40,7 +40,7 @@ macOS development host; only `crates/app` needs the Arch container.
 |---|---|---|
 | `crates/core` | `pitagames-core` | Domain types (`Store`, `GameId`, `Game`, `AntiCheat`, the launch profile), the argv-only launch composition and wrapper validation, the shim-profile contract, XDG paths, the single-instance lock, the activation socket, the `.desktop` renderer, UI/design tokens and the session-file model. The shared vocabulary lives here. |
 | `crates/db` | `pitagames-db` | The SQLite pool, migrations and repositories: games, profiles, `game_metadata`, `owned_games` and the `launch_history` user-data table. |
-| `crates/stores` | `pitagames-stores` | Native Steam: VDF/ACF scan with install phases, `localconfig.vdf` playtime/last-played, the steamapps watcher and install monitor, the guarded Steam-config writers, and the shared PTY **CLI driver** plus the Epic/Amazon/GOG **store backends**, the store-status row, the library sync, the read-only importers and the serial **install queue**. |
+| `crates/stores` | `pitagames-stores` | Native Steam: VDF/ACF scan with install phases, `localconfig.vdf` playtime/last-played, the steamapps watcher and install monitor, the guarded Steam-config writers, and the shared PTY **CLI driver** plus the Epic/Amazon/GOG **store backends**, the store-status row, the library sync, the read-only importers, the serial **install queue**, and the pinned **store-tools registry** + on-demand install (`stores::tools`). |
 | `crates/metadata` | `pitagames-metadata` | Steam `appdetails` fetch/parse with a token bucket and cache policy, plus the `GetOwnedGames` client. |
 | `crates/platform` | `pitagames-platform` | Proton discovery and selection, the non-Steam **prefix** layout, disk-space checks, the **compat DB** loader, **anti-cheat** detection and the EAC v2 gate, the **capability matrix**, the **env compiler** (`envc`), the NR backends/installer/verify/uninstall, the support bundle and the umu/Proton **launch hand-off**. |
 | `crates/art` | `pitagames-art` | Art download, cover-crop, the 2× WebP cache and the token-guarded loopback server. |
@@ -149,6 +149,7 @@ Two stores, by decision (ADR-0008), under the XDG directories
 | Per-run logs | `<data>/pitagames/logs/` | raw transcripts, tailed read-only |
 | Non-Steam prefixes | `<data>/pitagames/prefixes/` | one directory per game |
 | Managed Proton builds | `<data>/pitagames/proton/` | fetched from a pinned release |
+| Managed store tools (`legendary`/`nile`/`gogdl`) | `<data>/pitagames/tools/<tool>/<tag>/` + `bin/` | fetched from each project's pinned release (ADR-0033); user pins at `<config>/pitagames/tools/pins.toml` |
 | Single-instance lock / activation socket | `<data>/pitagames/` | flock + Unix socket |
 
 A missing file means the defaults; a malformed one is a warning plus the

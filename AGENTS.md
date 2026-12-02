@@ -86,7 +86,7 @@ in `Cargo.toml` at 1.89 or higher.
 | --- | --- | --- |
 | `pitagames-core` | Domain types + XDG paths; argv-only launch composition (`launch`), per-game profiles (`profile`, `profile_file`), design tokens (`design`), display/UI config (`ui`), i18n catalog (`i18n`), a11y (`a11y`), perf-budget model (`perf`), release/version helpers (`release`), console-session files (`session`), single-instance lock (`lock`), activation socket (`activation`), the `.desktop` entry renderer (`desktop`) | `docs/architecture.md`, `m1-profile.md`, `m1-wrappers.md`, `m2.5-design.md`, `m2.5-shells.md`, `m4-perf-budgets.md`, `v1.1-session.md`, `m1-single-instance.md`, `m1-desktop-integration.md` |
 | `pitagames-db` | SQLite persistence: games / profiles / `game_metadata` / `owned_games`, the `launch_history` table, and the persisted install queue (migrations) | `docs/m2-launch-history.md`, `m4-crash-recovery.md` |
-| `pitagames-stores` | Steam VDF/ACF scan + writers, and the M2 backends (Epic/Amazon/GOG) on one shared PTY CLI driver; importers; install queue + installer | `docs/m2-cli-backend.md`, `m2-epic.md`, `m2-amazon.md`, `m2-gog.md`, `m2-importers.md`, `m2-store-sync.md`, `m2-store-installs.md`, `m2-cancel-install.md`, `m1-launch-options.md`, `m1-compat-tool.md` |
+| `pitagames-stores` | Steam VDF/ACF scan + writers, and the M2 backends (Epic/Amazon/GOG) on one shared PTY CLI driver; importers; install queue + installer; the pinned store-tools registry + on-demand install (`tools`) | `docs/m2-cli-backend.md`, `m2-epic.md`, `m2-amazon.md`, `m2-gog.md`, `m2-importers.md`, `m2-store-sync.md`, `m2-store-installs.md`, `m2-cancel-install.md`, `m2-store-tools.md`, `m1-launch-options.md`, `m1-compat-tool.md` |
 | `pitagames-metadata` | Steam `appdetails` fetch + `IPlayerService/GetOwnedGames`, rate limiting, cache policy | `docs/m1-metadata.md`, `m1-owned-games.md` |
 | `pitagames-platform` | Host detection + compilation: Proton, GPU, compat DB, capability matrix, `envc`, prefixes/disk, launch hand-off, NR, HelixSR (pin/install/uninstall), EAC, power, logs, verify/support | `docs/m1-proton.md`, `m3-gpu.md`, `m3-capability.md`, `m3-tiera.md`, `m1-compat-db.md`, `dlssnr.md`, `m3.5-nr-*.md`, `m3.5-helixsr.md`, `m3.5-helixsr-uninstall.md`, `eac-v2.md`, `m1-anticheat.md`, `m2-launch.md`, `m2-prefixes.md`, `v1.1-power.md`, `m1-diagnostics.md` |
 | `pitagames-mods` | Mod primitives: manifest + backup/restore (file-based `install` and the record-after ledger), release fetch + SHA-256 verify, INI patch, launch-option capture, Tier B deploy, conflict scan | `docs/mods-manifest.md`, `mods-primitives.md`, `m3-tierb.md`, `m3-injection-slot.md` |
@@ -152,8 +152,11 @@ in `Cargo.toml` at 1.89 or higher.
 - **Safe mode:** `--safe-mode` disables the DMABUF renderer, animations and blur, and a
   webview init failure must auto-retry into it. A black screen with no keyboard is
   unacceptable.
-- **Updates ride the install queue** (ADR-0030); the store CLIs (`legendary`, `nile`,
-  `lgogdownloader`, `gogdl`) are the package manager's job and are never self-updated.
+- **Updates ride the install queue** (ADR-0030); the store tools (`legendary`,
+  `nile`, `gogdl`) are fetched on demand from each project's own **pinned** release
+  and verified against a SHA-256 we ship (ADR-0033), never self-updated silently or
+  on a schedule. `lgogdownloader` has no prebuilt binary and stays a package
+  dependency; Proton/GE updates are unchanged (pinned, opt-in, into `proton/`).
 
 ## Compatibility claims
 
@@ -170,6 +173,12 @@ Implemented and container-verified, all merged to `main`:
 - **M0–M2** — the Steam scan/writers/metadata/art, the shim profile, the three store
   backends on one PTY CLI driver, the importers, the install queue with GUI installs and
   cancellation, the umu/Proton and store-client launch hand-off, and the launch history.
+- **Managed store tools (M2; spec #59 / ADR-0033)** — the pinned store-tools registry
+  (`stores::tools`, shipped `store-tools.toml` + a user override), the atomic
+  fetch/verify/install into `<data>/pitagames/tools/`, the `PATH` resolution seam, the
+  `pitagames-cli stores tools` diagnostic and the opt-in **Install store support**
+  action on the Stores screen (`app::tools_install`). `lgogdownloader` stays a package
+  dependency; `gogdl` still needs `python3`.
 - **M2.5** — the console shell (input layer, focus graph, gamepad pump, remap, on-screen
   keyboard, home, overlay, launch hand-off, safe mode, the 10-foot design pass, the test
   backbone) and the console library + game page.

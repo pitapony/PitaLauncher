@@ -29,9 +29,13 @@ Two rules shape this slice:
   pinned GE-Proton release through the shared `mods::release` pipeline into its
   own `proton/` directory, where `platform::proton` discovery already looks.
 
-**Store CLIs are the package manager's job.** `legendary`, `nile`,
-`lgogdownloader` and `gogdl` are never self-updated here; that is the distro's
-package.
+**Store tools are the launcher's job, fetched on demand (ADR-0033).**
+`legendary`, `nile` and `gogdl` are fetched from each project's own **pinned**
+release into `<data>/pitagames/tools/` and verified against a SHA-256 we ship,
+never self-updated silently or on a schedule (`stores::tools`,
+`docs/m2-store-tools.md`). `lgogdownloader` publishes no prebuilt binary and stays
+a package dependency. This supersedes the earlier "Store CLIs are the package
+manager's job" rule; ADR-0030's Proton/GE clause is untouched.
 
 ## Store-game updates ride the install queue
 
