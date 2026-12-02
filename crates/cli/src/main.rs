@@ -6704,6 +6704,10 @@ fn stores(args: &[String]) -> Result<()> {
         );
     }
 
+    if parsed.install && parsed.subcommand.as_deref() != Some("tools") {
+        bail!("--install belongs to `stores tools`\n\n{}", stores_usage());
+    }
+
     match parsed.subcommand.as_deref() {
         Some("updates") => stores_updates(&parsed),
         Some("sync") => stores_sync(&parsed),
@@ -6941,12 +6945,15 @@ fn stores_status(parsed: &StoresArgs) -> Result<()> {
 }
 
 /// List the store tools PitaGames can manage: the pinned version, whether it is
-/// installed, and where.
+/// installed, and where. With `--install`, fetch, verify and install every pin
+/// that is not on disk yet.
 ///
-/// This is the pin registry and the on-disk status only — it never downloads or
-/// installs anything. "Installed" means the exact pinned version is present
-/// under the tools dir; `--dir` points that root somewhere other than the XDG
-/// default.
+/// The listing is the pin registry and the on-disk status only — it never
+/// downloads. "Installed" means the exact pinned version is present under the
+/// tools dir; `--dir` points that root somewhere other than the XDG default.
+/// `--install` is the opt-in fetch: it reuses the pinned-release seam (and the
+/// CLI's one [`FetchSource`] selection) so each tool is verified against the
+/// SHA-256 we ship before a byte lands.
 fn stores_tools(parsed: &StoresArgs) -> Result<()> {
     if !parsed.filters.is_empty()
         || parsed.list
@@ -6974,6 +6981,14 @@ fn stores_tools(parsed: &StoresArgs) -> Result<()> {
     // The shipped pins, with a user override file merged over them (a missing
     // file is not an error).
     let registry = tools::Registry::effective(tools::default_user_path().as_deref())?;
+
+    if parsed.install {
+        // The CLI's one network boundary: the production HTTP client here, the
+        // same seam the module's tests drive with `MapFetcher`.
+        let fetcher = FetchSource::new(None);
+        return install_store_tools(&dir, &registry, &fetcher, parsed.json);
+    }
+
     let states = tools::status(&dir, &registry);
 
     if parsed.json {
@@ -7007,6 +7022,90 @@ fn stores_tools(parsed: &StoresArgs) -> Result<()> {
             state_label,
             state.path.display()
         );
+    }
+    if states.iter().any(|state| !state.installed) {
+        println!("\nInstall the missing tools with `pitagames-cli stores tools --install`.");
+    }
+    Ok(())
+}
+
+/// One tool that failed to install, with the reason it failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FailedTool {
+    tool: String,
+    reason: String,
+}
+
+/// Fetch, verify and install every pinned tool that is not on disk yet.
+///
+/// Every missing tool is attempted, so one failure does not hide the others: the
+/// per-tool result is reported for each, a failure names the tool and the
+/// reason, and the command exits non-zero if any failed — the returned error
+/// carries each `tool: reason` pair, not just the names. Nothing already
+/// installed is re-fetched.
+fn install_store_tools(
+    dir: &Path,
+    registry: &tools::Registry,
+    fetcher: &dyn Fetcher,
+    json: bool,
+) -> Result<()> {
+    // Each candidate arrives with its pin, so there is no name lookup here.
+    let pending = tools::available(dir, registry);
+    let mut installed = Vec::new();
+    let mut failed: Vec<FailedTool> = Vec::new();
+
+    for (state, pin) in &pending {
+        match tools::install(pin, dir, fetcher) {
+            Ok(report) => installed.push(report),
+            Err(error) => failed.push(FailedTool {
+                tool: state.tool.clone(),
+                reason: error.to_string(),
+            }),
+        }
+    }
+
+    if json {
+        let failures: Vec<serde_json::Value> = failed
+            .iter()
+            .map(|failure| serde_json::json!({ "tool": failure.tool, "reason": failure.reason }))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dir": dir,
+                "installed": installed,
+                "failed": failures,
+            }))?
+        );
+    } else {
+        if pending.is_empty() {
+            println!(
+                "All pinned store tools are already installed under {}.",
+                dir.display()
+            );
+        }
+        for report in &installed {
+            println!(
+                "Installed {} ({}) at {}",
+                report.program,
+                report.tag,
+                report.path.display()
+            );
+            println!("  link       {}", report.link.display());
+            println!("  sha256     {}", report.sha256);
+        }
+        for failure in &failed {
+            eprintln!("Failed to install {}: {}", failure.tool, failure.reason);
+        }
+    }
+
+    if !failed.is_empty() {
+        let details = failed
+            .iter()
+            .map(|failure| format!("{}: {}", failure.tool, failure.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
+        bail!("failed to install store tool(s): {details}");
     }
     Ok(())
 }
@@ -7393,6 +7492,8 @@ struct StoresArgs {
     title: Option<String>,
     /// `update`: the game's existing install directory.
     dir: Option<PathBuf>,
+    /// `tools --install`: fetch, verify and install every missing tool.
+    install: bool,
     dry_run: bool,
     json: bool,
     help: bool,
@@ -7407,6 +7508,7 @@ fn parse_stores_args(args: &[String]) -> Result<StoresArgs> {
         match arg {
             "--json" => parsed.json = true,
             "--list" => parsed.list = true,
+            "--install" => parsed.install = true,
             "--dry-run" => parsed.dry_run = true,
             "--with-stores" => parsed.with_stores = true,
             "-h" | "--help" => parsed.help = true,
@@ -9897,7 +9999,7 @@ fn stores_usage() -> String {
      \x20                 pitagames-cli stores sync [--store <name>] [--db <path>] [--dry-run] [--json]\n\
      \x20                 pitagames-cli stores update --store <name> <id> [--title <t>] [--dir <dir>] [--dry-run] [--json]\n\
       \x20                 pitagames-cli stores verify --store <name> <id> [--title <t>] [--dir <dir>] [--dry-run] [--json]\n\
-      \x20                 pitagames-cli stores tools [--dir <path>] [--json]\n\n\
+      \x20                 pitagames-cli stores tools [--dir <path>] [--install] [--json]\n\n\
      SUBCOMMANDS:\n    \
      status                 Each CLI store's row (default)\n    \
      updates                The unified 'update available' list\n    \
@@ -9916,6 +10018,7 @@ fn stores_usage() -> String {
      --db <path>            Database to write (sync only; default: the XDG one)\n    \
      --title <title>        The game's title for the update's plan (update only; default: the id)\n    \
      --dir <dir>            The game's existing install directory (update), or the tools root (tools)\n    \
+     --install              Fetch, verify and install every missing store tool (tools only)\n    \
      --dry-run              Print the planned commands, do not run (sync, update)\n    \
      --json                 Print the result as JSON\n    \
      -h, --help             Show this help\n\n\
@@ -9933,7 +10036,10 @@ fn stores_usage() -> String {
      like an install (Steam updates stay `steam://install`).\n\n\
      tools lists the store tools PitaGames ships a pin for (legendary, nile, gogdl):\n\
      each tool's program, pinned version, whether that exact version is installed\n\
-     under the tools directory, and the path it lives at. It downloads nothing."
+     under the tools directory, and the path it lives at. It downloads nothing\n\
+     until `--install`: that fetches each missing tool from its project's pinned\n\
+     release, verifies it against the SHA-256 we ship, installs it under the tools\n\
+     directory and links it into `tools/bin`. A failure names the tool and the reason."
         .to_string()
 }
 
@@ -11755,15 +11861,125 @@ mod tests {
             "tools".to_string(),
             "--dir".to_string(),
             "/tmp/tools".to_string(),
+            "--install".to_string(),
             "--json".to_string(),
         ])
         .unwrap();
         assert_eq!(parsed.subcommand.as_deref(), Some("tools"));
         assert_eq!(parsed.dir, Some(PathBuf::from("/tmp/tools")));
-        assert!(parsed.json && !parsed.help);
+        assert!(parsed.install && parsed.json && !parsed.help);
 
-        // `tools` takes no positional, and `--dir` is its only extra flag.
+        // `tools` takes no positional, and `--install` is a tools-only flag.
         assert!(parse_stores_args(&["tools".to_string(), "extra".to_string()]).is_err());
+        assert!(stores(&["--install".to_string()]).is_err());
+        assert!(stores(&["updates".to_string(), "--install".to_string()]).is_err());
+    }
+
+    /// A pin for `tool` whose SHA-256 is the one `bytes` actually hash to.
+    fn tool_pin(tool: &str, tag: &str, bytes: &[u8]) -> tools::ToolPin {
+        tools::ToolPin {
+            tool: tool.to_string(),
+            program: format!("{tool}-bin"),
+            source: pitagames_mods::release::ReleaseSource::GitHub,
+            project: format!("example/{tool}"),
+            tag: tag.to_string(),
+            asset: format!("{tool}_linux_x86_64"),
+            sha256: pitagames_mods::release::sha256_hex(bytes),
+        }
+    }
+
+    /// A [`MapFetcher`] answering one tool pin's release JSON and asset bytes.
+    fn tool_fetcher(pin: &tools::ToolPin, bytes: Vec<u8>) -> MapFetcher {
+        let body = serde_json::json!({
+            "tag_name": pin.tag,
+            "assets": [{
+                "name": pin.asset,
+                "browser_download_url": format!("https://dl.test/{}", pin.asset),
+            }],
+        })
+        .to_string();
+        MapFetcher::new()
+            .with(pin.source.release_url(&pin.project, &pin.tag), body)
+            .with(format!("https://dl.test/{}", pin.asset), bytes)
+    }
+
+    #[test]
+    fn stores_tools_install_writes_every_missing_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let legendary_bytes = b"#!/bin/sh\necho legendary\n".to_vec();
+        let nile_bytes = b"#!/bin/sh\necho nile\n".to_vec();
+        let legendary = tool_pin("legendary", "0.21.1", &legendary_bytes);
+        let nile = tool_pin("nile", "v1.2.0", &nile_bytes);
+
+        let fetcher = tool_fetcher(&legendary, legendary_bytes.clone())
+            .with(
+                nile.source.release_url(&nile.project, &nile.tag),
+                serde_json::json!({
+                    "tag_name": nile.tag,
+                    "assets": [{
+                        "name": nile.asset,
+                        "browser_download_url": format!("https://dl.test/{}", nile.asset),
+                    }],
+                })
+                .to_string(),
+            )
+            .with(
+                format!("https://dl.test/{}", nile.asset),
+                nile_bytes.clone(),
+            );
+
+        let registry = tools::Registry {
+            tools: vec![legendary.clone(), nile.clone()],
+        };
+        install_store_tools(dir.path(), &registry, &fetcher, false).unwrap();
+
+        for (pin, bytes) in [(&legendary, &legendary_bytes), (&nile, &nile_bytes)] {
+            let versioned = dir.path().join(&pin.tool).join(&pin.tag).join(&pin.program);
+            assert_eq!(std::fs::read(&versioned).unwrap(), *bytes);
+            let link = dir.path().join("bin").join(&pin.program);
+            assert!(
+                link.symlink_metadata().unwrap().file_type().is_symlink(),
+                "{} is linked into bin/",
+                pin.program
+            );
+        }
+        // Now the status reflects what landed on disk.
+        let states = tools::status(dir.path(), &registry);
+        assert!(states.iter().all(|state| state.installed));
+    }
+
+    #[test]
+    fn stores_tools_install_names_a_failing_tool_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"#!/bin/sh\n".to_vec();
+        let mut pin = tool_pin("legendary", "0.21.1", &bytes);
+        pin.sha256 = "0".repeat(64);
+        let fetcher = tool_fetcher(&pin, bytes);
+
+        let registry = tools::Registry {
+            tools: vec![pin.clone()],
+        };
+        let error = install_store_tools(dir.path(), &registry, &fetcher, true).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("legendary"),
+            "the failure names the tool: {message}"
+        );
+        assert!(
+            message.contains("digest mismatch"),
+            "the failure carries the reason, not just the name: {message}"
+        );
+        assert!(!dir.path().join("legendary").exists());
+    }
+
+    /// A live-network install of the shipped tools, kept out of CI.
+    #[test]
+    #[ignore = "network: fetches real pinned store tools"]
+    fn installing_store_tools_over_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = tools::Registry::shipped();
+        let fetcher = FetchSource::new(None);
+        install_store_tools(dir.path(), &registry, &fetcher, true).unwrap();
     }
 
     #[test]

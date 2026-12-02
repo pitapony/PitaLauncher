@@ -6,18 +6,23 @@
 //! from the AUR, the launcher fetches them on demand from their own pinned
 //! GitHub release and runs them from its own data directory.
 //!
-//! This module is the framework-free foundation, and it is **data plus status
-//! only**: it names the tools, where their pins live, and which of them are
-//! already on disk. Nothing here downloads or installs anything — that is the
-//! install pipeline's job. The premise that the launcher fetches these tools
-//! itself, rather than leaving them to the package manager, is [ADR-0033]:
-//! on-demand, opt-in, from each project's own pinned GitHub release.
+//! This module is framework-free. It names the tools, where their pins live,
+//! which of them are already on disk, and it carries the opt-in install pipeline
+//! ([`install`]) that fetches a pin, verifies it against the SHA-256 we ship and
+//! lands it in the `tools/` directory. Nothing here runs on its own: a caller
+//! asks for [`available`] and installs only when the user opts in. The premise
+//! that the launcher fetches these tools itself, rather than leaving them to the
+//! package manager, is [ADR-0033]: on-demand, opt-in, from each project's own
+//! pinned GitHub release.
 //!
 //! ```text
 //!  Registry (shipped + user) ──► ToolPin { tool, program, tag, asset, sha256 }
 //!          │                                │
-//!          ├─ status(dir)                   └─ .pinned() ──► PinnedRelease
-//!          └─ available(dir)
+//!          ├─ status(dir)                   ├─ .pinned() ──► PinnedRelease
+//!          └─ available(dir) ──► opt-in ────┴─ install(pin, dir, fetcher)
+//!                                                   │ fetch → verify → write
+//!                                                   ▼
+//!                                    <dir>/<tool>/<tag>/<program>  +  bin/<program>
 //! ```
 //!
 //! **The pins are shipped data, not code.** A pin is the same "shipped data"
@@ -39,11 +44,14 @@
 //! [ADR-0033]: docs/adr/0033-store-tools-fetched-on-demand.md
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process;
 
 use pitagames_core::paths;
-use pitagames_mods::release::{PinnedRelease, ReleaseSource};
+use pitagames_mods::release::{Fetcher, PinnedRelease, ReleaseError, ReleaseSource};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// The shipped pin registry, embedded at build time.
 ///
@@ -243,29 +251,232 @@ pub fn status(dir: &Path, registry: &Registry) -> Vec<ToolState> {
     registry
         .tools
         .iter()
-        .map(|pin| {
-            let path = dir.join(&pin.tool).join(&pin.tag).join(&pin.program);
-            ToolState {
-                tool: pin.tool.clone(),
-                program: pin.program.clone(),
-                tag: pin.tag.clone(),
-                installed: path.is_file(),
-                path,
-            }
+        .map(|pin| state_for(pin, dir))
+        .collect()
+}
+
+/// The [`ToolState`] a single pin resolves to under `dir`.
+///
+/// "Installed" means the versioned entry is a **regular executable file**, not
+/// merely that something exists at the path: an interrupted install (a truncated
+/// or non-executable leftover) is *not* installed, so the tool stays available
+/// for a retry rather than being hidden behind a half-present file.
+fn state_for(pin: &ToolPin, dir: &Path) -> ToolState {
+    let path = dir.join(&pin.tool).join(&pin.tag).join(&pin.program);
+    ToolState {
+        tool: pin.tool.clone(),
+        program: pin.program.clone(),
+        tag: pin.tag.clone(),
+        installed: is_regular_executable(&path),
+        path,
+    }
+}
+
+/// The pinned tools whose exact version is not installed yet, each with its pin.
+///
+/// These are the opt-in candidates an install action offers; ticket #61's
+/// install pipeline turns each one into a fetch. The pin travels with its state
+/// so a caller never has to look it back up by name.
+pub fn available<'a>(dir: &Path, registry: &'a Registry) -> Vec<(ToolState, &'a ToolPin)> {
+    registry
+        .tools
+        .iter()
+        .filter_map(|pin| {
+            let state = state_for(pin, dir);
+            (!state.installed).then_some((state, pin))
         })
         .collect()
 }
 
-/// The pinned tools whose exact version is not installed yet.
+/// What an install did, for a log line or a JSON payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ToolReport {
+    /// The tool's registry name.
+    pub tool: String,
+    /// The program name (the binary and the `bin/` symlink).
+    pub program: String,
+    /// The pinned tag / version that was installed.
+    pub tag: String,
+    /// The asset that was fetched.
+    pub asset: String,
+    /// The SHA-256 the bytes actually had (equal to the pin on success).
+    pub sha256: String,
+    /// Where the versioned executable landed: `<dir>/<tool>/<tag>/<program>`.
+    pub path: PathBuf,
+    /// The stable symlink that points at it: `<dir>/bin/<program>`.
+    pub link: PathBuf,
+}
+
+/// Why a tool could not be installed.
+#[derive(Debug, thiserror::Error)]
+pub enum ToolInstallError {
+    /// The fetch or the digest check failed.
+    #[error(transparent)]
+    Release(#[from] ReleaseError),
+
+    /// The bytes written are not a regular executable file, so the tool must
+    /// not be reported as installed (the analogue of `proton_update`'s
+    /// `NotAProtonBuild` guard).
+    #[error("`{program}` did not install as a regular executable file at {path}")]
+    NotExecutable { program: String, path: PathBuf },
+
+    /// A filesystem operation failed.
+    #[error("cannot {action} {}: {source}", path.display())]
+    Io {
+        /// The operation.
+        action: &'static str,
+        /// The path.
+        path: PathBuf,
+        /// The underlying error.
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Fetch, verify and install one pinned tool under `dir`.
 ///
-/// These are the opt-in candidates an install action offers; ticket #61's
-/// install pipeline turns each one into a fetch. Kept public and separate from
-/// [`status`] so a caller can ask "what is missing" without filtering.
-pub fn available(dir: &Path, registry: &Registry) -> Vec<ToolState> {
-    status(dir, registry)
-        .into_iter()
-        .filter(|state| !state.installed)
-        .collect()
+/// Opt-in: nothing calls this on its own. The asset is fetched through the
+/// pinned-release seam, which verifies its SHA-256 **before** a byte is written,
+/// so a digest mismatch leaves nothing behind. On success the executable lands
+/// at `<dir>/<tool>/<tag>/<program>` with mode `0o755` and is exposed via a
+/// relative symlink at `<dir>/bin/<program>` — a single stable `PATH` entry
+/// while versions stay side by side. Re-running with a newer pin repoints that
+/// symlink without disturbing the older version's directory.
+///
+/// The bytes are written to a sibling temp file and `rename`d into place, so an
+/// interrupted install never leaves a half-written file at the final path (see
+/// [`status`], which only counts a regular executable as installed). Only after
+/// the rename is the `bin/` symlink created or repointed.
+pub fn install(
+    pin: &ToolPin,
+    dir: &Path,
+    fetcher: &dyn Fetcher,
+) -> Result<ToolReport, ToolInstallError> {
+    // Fetch + verify first: a digest mismatch returns before anything is written.
+    let fetched = pin.pinned().fetch(fetcher)?;
+
+    let path = dir.join(&pin.tool).join(&pin.tag).join(&pin.program);
+    atomic_write_executable(&path, &fetched.bytes)?;
+
+    // Confirm what we are about to report: the atomic rename produced a regular
+    // executable file (not a truncation, a directory, or a plain data file).
+    if !is_regular_executable(&path) {
+        return Err(ToolInstallError::NotExecutable {
+            program: pin.program.clone(),
+            path,
+        });
+    }
+
+    let link = link_tool(dir, pin)?;
+
+    Ok(ToolReport {
+        tool: pin.tool.clone(),
+        program: pin.program.clone(),
+        tag: pin.tag.clone(),
+        asset: fetched.asset,
+        sha256: fetched.sha256,
+        path,
+        link,
+    })
+}
+
+/// Write `bytes` to `path` atomically, as a `0o755` executable.
+///
+/// The bytes go to a sibling temp file, get their mode and an `fsync`, and are
+/// then `rename`d into place, so a reader never observes a truncated file: the
+/// final path is either absent or a complete executable. This is the same
+/// temp-file-beside-the-target shape `core::profile_file` and the store writers
+/// use. On any failure the temp file is removed and the destination is left
+/// untouched.
+fn atomic_write_executable(path: &Path, bytes: &[u8]) -> Result<(), ToolInstallError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&directory).map_err(|source| ToolInstallError::Io {
+        action: "create",
+        path: directory.clone(),
+        source,
+    })?;
+
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tool".to_string());
+    let stamp = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let temp = directory.join(format!(".{name}.tmp-{}-{stamp}", process::id()));
+
+    let result = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        file.sync_all()?;
+        fs::rename(&temp, path)?;
+        // Best-effort durability of the rename itself.
+        if let Ok(dir) = fs::File::open(&directory) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if let Err(source) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(ToolInstallError::Io {
+            action: "write",
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// Whether `path` is a regular file with at least one executable bit set.
+///
+/// This is the install confirmation: a missing path, a directory, or a plain
+/// data file is not a tool we may report as installed.
+fn is_regular_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    match fs::metadata(path) {
+        Ok(metadata) => metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+        Err(_) => false,
+    }
+}
+
+/// Point the stable `<dir>/bin/<program>` symlink at the pinned version.
+///
+/// The target is relative (`../<tool>/<tag>/<program>`) so the whole `tools/`
+/// directory can move as one. An existing entry at the stable path is replaced,
+/// so a newer pin repoints it rather than failing.
+fn link_tool(dir: &Path, pin: &ToolPin) -> Result<PathBuf, ToolInstallError> {
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).map_err(|source| ToolInstallError::Io {
+        action: "create",
+        path: bin.clone(),
+        source,
+    })?;
+    let link = bin.join(&pin.program);
+    if link.symlink_metadata().is_ok() {
+        fs::remove_file(&link).map_err(|source| ToolInstallError::Io {
+            action: "remove",
+            path: link.clone(),
+            source,
+        })?;
+    }
+    let target = Path::new("..")
+        .join(&pin.tool)
+        .join(&pin.tag)
+        .join(&pin.program);
+    std::os::unix::fs::symlink(&target, &link).map_err(|source| ToolInstallError::Io {
+        action: "symlink",
+        path: link.clone(),
+        source,
+    })?;
+    Ok(link)
 }
 
 /// Why a registry could not be read or is not valid.
@@ -312,11 +523,17 @@ mod tests {
         }
     }
 
-    /// Write the pinned version's binary for `tool` under `dir`.
+    /// Write the pinned version's binary for `tool` under `dir`, executable.
     fn install_script(dir: &Path, tool: &str, tag: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
         let versioned = dir.join(tool).join(tag);
         fs::create_dir_all(&versioned).unwrap();
-        fs::write(versioned.join(format!("{tool}-bin")), "#!/bin/sh\n").unwrap();
+        let path = versioned.join(format!("{tool}-bin"));
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
     }
 
     #[test]
@@ -415,7 +632,29 @@ mod tests {
 
         let available = available(dir.path(), &registry);
         assert_eq!(available.len(), 1);
-        assert_eq!(available[0].tool, "nile");
+        assert_eq!(available[0].0.tool, "nile");
+        // The pin travels with the state, so a caller need not look it up.
+        assert_eq!(available[0].1.tool, "nile");
+    }
+
+    #[test]
+    fn a_non_executable_leftover_is_not_installed_and_is_offered_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry(&["legendary"]);
+
+        // An interrupted install's tail: a regular file at the final path, but
+        // not executable (the atomic rename never happened).
+        let versioned = dir.path().join("legendary").join("v9.9.9");
+        fs::create_dir_all(&versioned).unwrap();
+        fs::write(versioned.join("legendary-bin"), b"truncated").unwrap();
+
+        let states = status(dir.path(), &registry);
+        assert!(
+            !states[0].installed,
+            "a non-executable leftover must not count as installed"
+        );
+        // So a re-install is still offered.
+        assert_eq!(available(dir.path(), &registry).len(), 1);
     }
 
     #[test]
@@ -578,5 +817,178 @@ sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let path = dir.path().join("pins.toml");
         fs::write(&path, empty_digest).unwrap();
         assert!(Registry::effective(Some(&path)).is_err());
+    }
+
+    // -- the install pipeline ----------------------------------------------
+
+    use pitagames_mods::release::{MapFetcher, ReleaseError, sha256_hex};
+
+    /// A pin for `tool` at `tag` whose SHA-256 is the one `bytes` actually hash
+    /// to, so a fixture fetch verifies. The program and asset are distinctive.
+    fn pin_for(tool: &str, tag: &str, bytes: &[u8]) -> ToolPin {
+        ToolPin {
+            tool: tool.to_string(),
+            program: format!("{tool}-bin"),
+            source: ReleaseSource::GitHub,
+            project: format!("example/{tool}"),
+            tag: tag.to_string(),
+            asset: format!("{tool}_linux_x86_64"),
+            sha256: sha256_hex(bytes),
+        }
+    }
+
+    /// A [`MapFetcher`] answering one pin's release JSON and asset bytes.
+    fn fetcher_for(pin: &ToolPin, bytes: Vec<u8>) -> MapFetcher {
+        let body = serde_json::json!({
+            "tag_name": pin.tag,
+            "assets": [{
+                "name": pin.asset,
+                "browser_download_url": format!("https://dl.test/{}", pin.asset),
+            }],
+        })
+        .to_string();
+        MapFetcher::new()
+            .with(pin.source.release_url(&pin.project, &pin.tag), body)
+            .with(format!("https://dl.test/{}", pin.asset), bytes)
+    }
+
+    fn is_executable(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn install_writes_the_executable_and_a_stable_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"#!/bin/sh\necho legendary\n".to_vec();
+        let pin = pin_for("legendary", "0.21.1", &bytes);
+        let fetcher = fetcher_for(&pin, bytes.clone());
+
+        let report = install(&pin, dir.path(), &fetcher).unwrap();
+
+        // The versioned executable landed with the pinned bytes and mode 0o755.
+        let versioned = dir
+            .path()
+            .join("legendary")
+            .join("0.21.1")
+            .join("legendary-bin");
+        assert_eq!(report.path, versioned);
+        assert_eq!(report.asset, pin.asset);
+        assert_eq!(report.sha256, pin.sha256);
+        assert_eq!(fs::read(&versioned).unwrap(), bytes);
+        assert!(is_executable(&versioned), "the executable is chmod 0o755");
+
+        // The stable bin/ symlink is relative and resolves to the executable.
+        let link = dir.path().join("bin").join("legendary-bin");
+        assert_eq!(report.link, link);
+        assert!(
+            link.symlink_metadata().unwrap().file_type().is_symlink(),
+            "the stable path is a symlink"
+        );
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from("../legendary/0.21.1/legendary-bin")
+        );
+        assert_eq!(fs::read(&link).unwrap(), bytes);
+    }
+
+    #[test]
+    fn install_leaves_no_temp_file_beside_the_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"#!/bin/sh\necho legendary\n".to_vec();
+        let pin = pin_for("legendary", "0.21.1", &bytes);
+        install(&pin, dir.path(), &fetcher_for(&pin, bytes)).unwrap();
+
+        // The atomic write renames its temp file into place, so only the
+        // executable remains in the version directory.
+        let names: Vec<String> = fs::read_dir(dir.path().join("legendary").join("0.21.1"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["legendary-bin"]);
+    }
+
+    #[test]
+    fn a_digest_mismatch_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"#!/bin/sh\n".to_vec();
+        let mut pin = pin_for("legendary", "0.21.1", &bytes);
+        pin.sha256 = "0".repeat(64);
+        let fetcher = fetcher_for(&pin, bytes);
+
+        let error = install(&pin, dir.path(), &fetcher).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ToolInstallError::Release(ReleaseError::DigestMismatch { .. })
+            ),
+            "{error}"
+        );
+        assert!(
+            !dir.path().join("legendary").exists(),
+            "a refused fetch must not leave a tool behind"
+        );
+        assert!(
+            !dir.path().join("bin").exists(),
+            "a refused fetch must not leave a symlink behind"
+        );
+    }
+
+    #[test]
+    fn the_executable_confirmation_rejects_what_is_not_one() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A missing path is not an executable.
+        assert!(!is_regular_executable(&dir.path().join("nope")));
+
+        // A regular file with no executable bit is not one either.
+        let plain = dir.path().join("plain");
+        fs::write(&plain, b"data").unwrap();
+        assert!(!is_regular_executable(&plain));
+
+        // A directory is not a regular executable file.
+        assert!(!is_regular_executable(dir.path()));
+
+        // A regular file with an executable bit is.
+        let script = dir.path().join("script");
+        fs::write(&script, b"#!/bin/sh\n").unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).unwrap();
+        assert!(is_regular_executable(&script));
+    }
+
+    #[test]
+    fn reinstalling_a_newer_pin_repoints_the_stable_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let old = b"#!/bin/sh\necho old\n".to_vec();
+        let old_pin = pin_for("legendary", "0.21.1", &old);
+        install(&old_pin, dir.path(), &fetcher_for(&old_pin, old)).unwrap();
+
+        let new = b"#!/bin/sh\necho new\n".to_vec();
+        let new_pin = pin_for("legendary", "0.22.0", &new);
+        install(&new_pin, dir.path(), &fetcher_for(&new_pin, new.clone())).unwrap();
+
+        // The stable path points at the newer version, and only there.
+        let link = dir.path().join("bin").join("legendary-bin");
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from("../legendary/0.22.0/legendary-bin")
+        );
+        assert_eq!(fs::read(&link).unwrap(), new);
+
+        // The older version stays side by side, untouched.
+        assert!(
+            dir.path()
+                .join("legendary")
+                .join("0.21.1")
+                .join("legendary-bin")
+                .is_file()
+        );
     }
 }

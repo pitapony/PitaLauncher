@@ -80,7 +80,10 @@ pub use steam_config::{
     read_launch_options, restore_compat_tool, restore_launch_options,
 };
 pub use sync::{Backends, StoreLibrary, SyncReport};
-pub use tools::{Registry as ToolRegistry, ToolPin, ToolState};
+pub use tools::{
+    Registry as ToolRegistry, ToolInstallError, ToolPin, ToolReport, ToolState,
+    install as install_tool,
+};
 pub use watch::{ChangeOp, DEFAULT_DEBOUNCE, Debouncer, LibraryChange, LibraryWatcher, WatchError};
 
 /// One lock for every test that mutates the process environment.
