@@ -734,6 +734,23 @@ mod tests {
     }
 
     #[test]
+    fn a_relocated_install_dir_is_the_launch_working_directory() {
+        // The user moved the game's folder and re-pointed the row (per-game
+        // relocate): launch runs with the row's recorded directory as its
+        // working directory, not the old one.
+        let temp = tempfile::tempdir().unwrap();
+        let moved = temp.path().join("Moved");
+        fs::create_dir_all(&moved).unwrap();
+        let exe = write_exe(&moved, "Gizmo.exe", "");
+        let mut game = game(Store::Epic, "Gizmo", Some(exe));
+        game.install_dir = Some(moved.clone());
+
+        let prepared = prepare(&handoff(&game, None, Some(&proton()), temp.path())).unwrap();
+
+        assert_eq!(prepared.spec.cwd.as_deref(), Some(moved.as_path()));
+    }
+
+    #[test]
     fn a_windows_game_without_proton_is_refused() {
         let temp = tempfile::tempdir().unwrap();
         let exe = write_exe(temp.path(), "Gizmo.exe", "");

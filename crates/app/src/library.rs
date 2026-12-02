@@ -565,6 +565,22 @@ impl Library {
         true
     }
 
+    /// Point one game at the folder it now lives in, in memory.
+    ///
+    /// The caller has already run the pure model
+    /// ([`crate::relocate::relocate`]), which refuses a path that is not an
+    /// existing folder; this only swaps the row so the grid and the open detail
+    /// page re-render without a scan. Nothing is queued and no store re-sync
+    /// runs: a moved folder is not a new download. Returns whether the row was
+    /// found.
+    pub fn apply_relocate(&mut self, game: Game) -> bool {
+        let Some(entry) = self.games.iter_mut().find(|entry| entry.game.id == game.id) else {
+            return false;
+        };
+        entry.game = game;
+        true
+    }
+
     /// Copy cached store metadata onto the rows, matched by store and id.
     ///
     /// Negative cache entries are copied too: they carry the fetch timestamp
@@ -1559,5 +1575,32 @@ mod tests {
             Some(Path::new("/games/epic/Gizmo"))
         );
         assert!(!library.apply_install(&GameId::new(Store::Gog, "1"), Path::new("/games")));
+    }
+
+    #[test]
+    fn applying_a_relocate_repoints_only_that_row() {
+        let mut library = Library::default();
+        library.apply_store_rows(&[
+            store_row(Store::Epic, "Gizmo", "Gizmo", false),
+            store_row(Store::Epic, "Sugar", "Sugar", false),
+        ]);
+        let gizmo = GameId::new(Store::Epic, "Gizmo");
+        assert!(library.apply_install(&gizmo, Path::new("/games/epic/Gizmo")));
+
+        let mut moved = library.games[0].game.clone();
+        moved.install_dir = Some(PathBuf::from("/mnt/big/Gizmo"));
+        assert!(library.apply_relocate(moved));
+
+        assert_eq!(
+            library.games[0].game.install_dir.as_deref(),
+            Some(Path::new("/mnt/big/Gizmo"))
+        );
+        assert!(
+            library.games[1].game.install_dir.is_none(),
+            "the other row keeps its own directory: no library-wide replacement"
+        );
+        // A row that is not in the grid is not added.
+        assert!(!library.apply_relocate(Game::new(GameId::new(Store::Gog, "1"), "Ghost")));
+        assert_eq!(library.games.len(), 2);
     }
 }

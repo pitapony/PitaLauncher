@@ -894,6 +894,26 @@ mod tests {
     }
 
     #[test]
+    fn a_relocated_install_dir_is_what_an_update_and_a_verify_use() {
+        // The user moved the game's folder and re-pointed the row (per-game
+        // relocate): the recorded directory wins for both an update and a
+        // verify, so neither falls back to the store's own directory.
+        let old = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        let mut game = Game::new(game(Store::Epic, "Gizmo"), "Gizmo");
+        game.installed = true;
+        game.install_dir = Some(old.path().join("Gizmo"));
+        game.install_dir = Some(moved.path().join("Moved Gizmo"));
+
+        let update = update_plan(&game).unwrap();
+        assert_eq!(update.target, moved.path().join("Moved Gizmo"));
+
+        let verify = verify_plan(&game).unwrap();
+        assert_eq!(verify.target, moved.path().join("Moved Gizmo"));
+        assert!(!verify.kind.installs(), "a verify never re-downloads");
+    }
+
+    #[test]
     fn a_run_refuses_an_unwritable_destination_before_the_cli() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");

@@ -1377,6 +1377,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relocating_one_games_install_dir_leaves_other_rows_and_the_queue_alone() {
+        let db = Db::open_in_memory().await.unwrap();
+        let mut gizmo = epic_game("Gizmo", "Gizmo");
+        gizmo.installed = true;
+        gizmo.install_dir = Some(PathBuf::from("/games/epic/Gizmo"));
+        let mut sugar = epic_game("Sugar", "Sugar");
+        sugar.installed = true;
+        sugar.install_dir = Some(PathBuf::from("/games/epic/Sugar"));
+        db.upsert_games(&[gizmo.clone(), sugar.clone()])
+            .await
+            .unwrap();
+
+        // The per-game relocate: only this one row's directory changes.
+        let mut moved = gizmo.clone();
+        moved.install_dir = Some(PathBuf::from("/mnt/big/Gizmo"));
+        db.upsert_game(&moved).await.unwrap();
+
+        let loaded = db.game(&gizmo.id).await.unwrap().unwrap();
+        assert_eq!(loaded.install_dir, Some(PathBuf::from("/mnt/big/Gizmo")));
+        // The other row is untouched: no library-wide replacement ran.
+        let other = db.game(&sugar.id).await.unwrap().unwrap();
+        assert_eq!(other.install_dir, sugar.install_dir);
+        // Nothing was queued: a relocate is not an install or an update.
+        assert!(db.stored_queue().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn games_are_listed_case_insensitively_by_title() {
         let db = Db::open_in_memory().await.unwrap();
         for (id, title) in [("1", "zeta"), ("2", "Alpha"), ("3", "beta")] {
