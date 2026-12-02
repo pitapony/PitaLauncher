@@ -16,7 +16,6 @@
 
 use dioxus::prelude::*;
 use pitagames_core::GameId;
-use pitagames_core::StorageConfig;
 use pitagames_core::i18n::t;
 use pitagames_core::paths;
 use pitagames_core::profile::GamescopeOptions;
@@ -32,7 +31,7 @@ use crate::focus::{self, ActionChannel};
 use crate::library::Library;
 use crate::session::Session;
 use crate::shell;
-use crate::storage_section::{self, StorageAction, StorageTarget, Validation};
+use crate::storage_section::{self, StorageAction, StorageTarget, Validation, Validations};
 
 /// The step a `−`/`+` press applies to the UI scale.
 pub const UI_SCALE_STEP: f32 = 0.25;
@@ -422,10 +421,10 @@ pub fn SettingsView(props: SettingsProps) -> Element {
     let mut osk_open = use_signal(|| false);
     let mut osk = use_signal(OnScreenKeyboard::new);
     let storage_edit = use_signal(|| None::<StorageTarget>);
-    // The verdict shown per destination. Seeded non-destructively, so opening
-    // Settings never creates a folder; a commit re-runs the creating check.
-    let storage_checks = storage_section::check_all(&config.read().storage);
-    let validations = use_signal(move || storage_checks.clone());
+    // The verdicts are read once when the screen opens. `check` creates nothing
+    // (it reads the mode, no probe file), and this initializer runs only on the
+    // first render, so a d-pad move never re-reads the filesystem.
+    let validations = use_signal(|| Validations::checked(&config.read().storage));
 
     use_future(move || {
         let channel = actions.clone();
@@ -453,7 +452,7 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                 if action == Action::Search
                     && let Some(target) = focused_storage_target(screen_focus)
                 {
-                    let seed = storage_seed(&config.read().storage, target);
+                    let seed = target.seed(&config.read().storage);
                     open_storage_osk(target, seed, storage_edit, osk, osk_open);
                     continue;
                 }
@@ -727,11 +726,11 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                             }
                             span {
                                 style: "font-family:monospace;font-size:var(--text-caption);color:var(--text);overflow-wrap:anywhere;",
-                                {storage_value(target, &current.storage)}
+                                {target.display_value(&current.storage)}
                             }
                             span {
-                                style: "{storage_verdict_style(validations_snapshot.as_slice(), target)}",
-                                {storage_verdict_text(validations_snapshot.as_slice(), target, &current.storage)}
+                                style: "{verdict_style(validations_snapshot.get(target))}",
+                                {target.verdict_message(&validations_snapshot, &current.storage)}
                             }
                         }
                         div {
@@ -748,10 +747,6 @@ pub fn SettingsView(props: SettingsProps) -> Element {
                             }
                         }
                     }
-                }
-                span {
-                    style: "{hint_style()}",
-                    {t("settings.storage.steam_note")}
                 }
             }
 
@@ -893,7 +888,7 @@ fn activate(
     status: Signal<String>,
     status_error: Signal<bool>,
     export: Signal<Option<String>>,
-    validations: Signal<Vec<(StorageTarget, Validation)>>,
+    mut validations: Signal<Validations>,
     storage_edit: Signal<Option<StorageTarget>>,
     osk: Signal<OnScreenKeyboard>,
     osk_open: Signal<bool>,
@@ -902,7 +897,7 @@ fn activate(
     let intent = apply(control, &mut next);
     // Clearing a destination drops its verdict to "unset" right away.
     if let Control::Storage(StorageAction::Clear(target)) = control {
-        set_validation(validations, target, Validation::NotSet);
+        validations.write().set(target, Validation::NotSet);
     }
     match intent {
         Intent::Save => {
@@ -928,7 +923,7 @@ fn activate(
             save_export(selected, export, status, status_error);
         }
         Intent::EditStorage(target) => {
-            let seed = storage_seed(&next.storage, target);
+            let seed = target.seed(&next.storage);
             open_storage_osk(target, seed, storage_edit, osk, osk_open);
         }
     }
@@ -946,7 +941,7 @@ fn handle_action(
     status: Signal<String>,
     status_error: Signal<bool>,
     export: Signal<Option<String>>,
-    validations: Signal<Vec<(StorageTarget, Validation)>>,
+    validations: Signal<Validations>,
     storage_edit: Signal<Option<StorageTarget>>,
     osk: Signal<OnScreenKeyboard>,
     osk_open: Signal<bool>,
@@ -1230,59 +1225,22 @@ fn runtime_lines(
     lines
 }
 
-/// The folder a destination currently holds, or the "using the default" words.
-fn storage_value(target: StorageTarget, config: &StorageConfig) -> String {
-    target
-        .current(config)
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| t("settings.storage.unset").to_string())
-}
-
-/// The verdict stored for one destination, defaulting to "unset".
-fn storage_verdict(
-    validations: &[(StorageTarget, Validation)],
-    target: StorageTarget,
-) -> Validation {
-    validations
-        .iter()
-        .find(|(checked, _)| *checked == target)
-        .map(|(_, verdict)| *verdict)
-        .unwrap_or(Validation::NotSet)
-}
-
-/// The verdict's message, with the folder named when there is one.
-fn storage_verdict_text(
-    validations: &[(StorageTarget, Validation)],
-    target: StorageTarget,
-    config: &StorageConfig,
-) -> String {
-    storage_verdict(validations, target).message(target.current(config))
+/// The storage row's card: the label/path/verdict on the left, buttons right.
+///
+/// The surface is the palette card token, so the text on it is contrast-gated
+/// like every other card (ADR-0028) rather than a one-off off-palette fill.
+fn storage_row_style() -> &'static str {
+    "display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:8px;background:var(--card);border:1px solid #26262f;"
 }
 
 /// The verdict line's colour: red for a failure, muted otherwise.
-fn storage_verdict_style(
-    validations: &[(StorageTarget, Validation)],
-    target: StorageTarget,
-) -> String {
+fn verdict_style(verdict: Validation) -> String {
     let base = "font-size:var(--text-micro);line-height:1.5;";
-    if storage_verdict(validations, target).is_error() {
+    if verdict.is_error() {
         format!("{base}color:var(--danger);")
     } else {
         format!("{base}color:var(--text-muted);")
     }
-}
-
-/// The storage row's card: the label/path/verdict on the left, buttons right.
-fn storage_row_style() -> &'static str {
-    "display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:8px;background:#181820;border:1px solid #26262f;"
-}
-
-/// The text the keyboard opens with for a destination (empty for "unset").
-fn storage_seed(config: &StorageConfig, target: StorageTarget) -> String {
-    target
-        .current(config)
-        .map(|path| path.display().to_string())
-        .unwrap_or_default()
 }
 
 /// Open the on-screen keyboard for `target`, seeded with its current folder.
@@ -1311,43 +1269,31 @@ fn storage_target_at(index: usize) -> Option<StorageTarget> {
     }
 }
 
-/// Commit typed text to a destination and record its verdict.
+/// Commit typed text to a destination, persist only when the model approves.
 ///
-/// The commit re-reads the config from disk (so it cannot clobber another
-/// writer), writes it only on a real change, and runs the creating check —
-/// a missing folder is made now and reported, an unwritable one is refused
-/// with the path, so the next store install does not fail halfway.
+/// The model ([`storage_section::commit_checked`]) validates the destination
+/// and refuses an unwritable one; the view then writes `config.toml` only for an
+/// approved change and surfaces a refusal (with the path) on the status line,
+/// leaving the previous destination in effect.
 fn commit_storage(
     target: StorageTarget,
     text: String,
     mut config: Signal<AppConfig>,
-    validations: Signal<Vec<(StorageTarget, Validation)>>,
-    status: Signal<String>,
-    status_error: Signal<bool>,
+    mut validations: Signal<Validations>,
+    mut status: Signal<String>,
+    mut status_error: Signal<bool>,
 ) {
     let (mut next, _warnings) = AppConfig::load_default();
-    let changed = storage_section::commit(&mut next.storage, target, &text);
-    set_validation(
-        validations,
-        target,
-        storage_section::ensure_target(&next.storage, target),
-    );
-    if changed {
+    let outcome = storage_section::commit_checked(&mut next.storage, target, &text);
+    validations.write().set(target, outcome.verdict);
+    if outcome.persist() {
         config.set(next.clone());
         save(&next, status, status_error);
-    }
-}
-
-/// Store one destination's verdict, replacing any earlier one for it.
-fn set_validation(
-    mut validations: Signal<Vec<(StorageTarget, Validation)>>,
-    target: StorageTarget,
-    verdict: Validation,
-) {
-    let mut list = validations.write();
-    match list.iter_mut().find(|(checked, _)| *checked == target) {
-        Some(slot) => slot.1 = verdict,
-        None => list.push((target, verdict)),
+    } else if outcome.verdict.is_error() {
+        // Refused: keep the previous configuration and say why, with the path.
+        let stored = config.read();
+        status.set(outcome.verdict.message(target.current(&stored.storage)));
+        status_error.set(true);
     }
 }
 

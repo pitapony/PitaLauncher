@@ -6,8 +6,8 @@
 //! user pick a folder with the pointer, the pad or the on-screen keyboard, and
 //! reports whether the chosen folder exists, was created, or cannot be written.
 //!
-//! This module is the pure seam — the targets, the cells, the commit and the
-//! validation — exactly as [`crate::settings`]'s `Control` and
+//! This module is the pure seam — the targets, the cells, the resolution, the
+//! commit and the validation — exactly as [`crate::settings`]'s `Control` and
 //! [`crate::tools_install`]'s state are pure. The Dioxus screen
 //! ([`crate::settings::SettingsView`]) only renders it and drives it through the
 //! screen's one `FocusGraph`/`ActionChannel`; the on-screen keyboard supplies
@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use pitagames_core::Store;
 use pitagames_core::i18n::t;
+use pitagames_core::paths;
 use pitagames_core::storage::{self, StorageConfig};
 
 /// The destinations the section edits: the default games folder and one
@@ -57,6 +58,44 @@ impl StorageTarget {
         }
     }
 
+    /// The folder actually in effect: this target's own override, else the
+    /// default destination (`[storage] games_dir`, or today's XDG games dir).
+    ///
+    /// This is what an unset row shows, so the user can see where "unset"
+    /// actually lands instead of a bare "using the default".
+    pub fn resolved(self, config: &StorageConfig) -> Option<PathBuf> {
+        self.current(config)
+            .map(Path::to_path_buf)
+            .or_else(|| config.games_dir.clone().or_else(paths::games_dir))
+    }
+
+    /// What the row prints: the configured override, or the resolved default.
+    pub fn display_value(self, config: &StorageConfig) -> String {
+        match self.current(config) {
+            Some(path) => path.display().to_string(),
+            None => self
+                .resolved(config)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| t("settings.storage.unset").to_string()),
+        }
+    }
+
+    /// The seed the on-screen keyboard opens with: the override, or empty.
+    pub fn seed(self, config: &StorageConfig) -> String {
+        self.current(config)
+            .map(|path| path.display().to_string())
+            .unwrap_or_default()
+    }
+
+    /// The verdict's message for this target, with the folder named.
+    pub fn verdict_message(self, validations: &Validations, config: &StorageConfig) -> String {
+        let verdict = validations.get(self);
+        match self.current(config) {
+            Some(path) => verdict.message(Some(path)),
+            None => verdict.message(self.resolved(config).as_deref()),
+        }
+    }
+
     /// Set, or clear with `None`, this target's folder.
     pub fn set(self, config: &mut StorageConfig, dir: Option<PathBuf>) {
         match self {
@@ -66,13 +105,21 @@ impl StorageTarget {
     }
 
     /// The label a row prints.
+    ///
+    /// Only the default and the three CLI stores have a row; anything else has
+    /// no destination here.
     pub fn label(self) -> &'static str {
         match self {
             Self::Default => t("settings.storage.default"),
             Self::Store(Store::Epic) => t("settings.storage.epic"),
             Self::Store(Store::Amazon) => t("settings.storage.amazon"),
             Self::Store(Store::Gog) => t("settings.storage.gog"),
-            Self::Store(_) => t("settings.storage.store"),
+            // No `StorageTarget` for these is ever built (`StorageTarget::ALL`
+            // lists the three CLI stores); Steam's library folders are Steam's
+            // own (ADR-0008) and `Local` games have no store destination.
+            Self::Store(Store::Steam | Store::Local) => {
+                unreachable!("only the three CLI stores have a games destination")
+            }
         }
     }
 }
@@ -110,7 +157,8 @@ pub fn edit_target(action: StorageAction) -> Option<StorageTarget> {
 /// A blank string (or only spaces) clears the target back to "unset"; anything
 /// else becomes the folder. The text is trimmed, so a stray space is not a
 /// different path. Returns whether the config changed, so the caller writes the
-/// file only on a real edit.
+/// file only on a real edit. This does **not** validate — [`commit_checked`] is
+/// the surface the screen uses.
 pub fn commit(config: &mut StorageConfig, target: StorageTarget, text: &str) -> bool {
     let trimmed = text.trim();
     let next = if trimmed.is_empty() {
@@ -123,6 +171,51 @@ pub fn commit(config: &mut StorageConfig, target: StorageTarget, text: &str) -> 
     }
     target.set(config, next);
     true
+}
+
+/// What committing a destination decided, so the view only persists an approved
+/// change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Commit {
+    /// Whether the stored value changed.
+    pub changed: bool,
+    /// The verdict for the attempted destination.
+    pub verdict: Validation,
+}
+
+impl Commit {
+    /// Whether the caller should write `config.toml`: the value changed and the
+    /// destination is usable.
+    pub fn persist(self) -> bool {
+        self.changed && !self.verdict.is_error()
+    }
+}
+
+/// Commit `text` to `target`, validating the destination first.
+///
+/// A blank clears the target (always allowed). A non-blank destination runs
+/// through [`ensure`]; one that cannot be created or written is **refused** —
+/// the config is left exactly as it was and [`Commit::verdict`] carries the
+/// reason and the path. Only a usable destination is stored.
+pub fn commit_checked(config: &mut StorageConfig, target: StorageTarget, text: &str) -> Commit {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Commit {
+            changed: commit(config, target, ""),
+            verdict: Validation::NotSet,
+        };
+    }
+    let verdict = ensure(Path::new(trimmed));
+    if verdict.is_error() {
+        return Commit {
+            changed: false,
+            verdict,
+        };
+    }
+    Commit {
+        changed: commit(config, target, trimmed),
+        verdict,
+    }
 }
 
 /// The verdict for a destination folder.
@@ -161,28 +254,84 @@ impl Validation {
     }
 }
 
-/// Check `dir` **without creating anything**: exists / missing / not writable.
+/// The verdicts the section shows, keyed by destination.
+///
+/// Built once when the screen opens with [`Validations::checked`], and updated
+/// per destination as the user commits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Validations {
+    entries: Vec<(StorageTarget, Validation)>,
+}
+
+impl Validations {
+    /// Check every configured target once, in [`StorageTarget::ALL`] order.
+    ///
+    /// Unset targets are not checked (there is nothing there yet), so this is
+    /// safe to run when the screen opens: [`check`] creates nothing.
+    pub fn checked(config: &StorageConfig) -> Self {
+        let entries = StorageTarget::ALL
+            .into_iter()
+            .filter_map(|target| target.current(config).map(|dir| (target, check(dir))))
+            .collect();
+        Self { entries }
+    }
+
+    /// The verdict for `target`; [`Validation::NotSet`] when never stored.
+    pub fn get(&self, target: StorageTarget) -> Validation {
+        self.entries
+            .iter()
+            .find(|(checked, _)| *checked == target)
+            .map(|(_, verdict)| *verdict)
+            .unwrap_or(Validation::NotSet)
+    }
+
+    /// Store `target`'s verdict, replacing any earlier one for it.
+    pub fn set(&mut self, target: StorageTarget, verdict: Validation) {
+        match self
+            .entries
+            .iter_mut()
+            .find(|(checked, _)| *checked == target)
+        {
+            Some(slot) => slot.1 = verdict,
+            None => self.entries.push((target, verdict)),
+        }
+    }
+}
+
+/// Check `dir` **without creating or writing anything**: exists / missing / not
+/// writable.
 ///
 /// The non-destructive half of validation, so merely opening the Settings screen
-/// never makes a folder. A path that is a file, or a directory this process
-/// cannot write to, is [`Validation::NotWritable`].
+/// never makes a folder **or a probe temp file**. It reads the metadata and the
+/// mode's write bits; the honest probe write lives in [`ensure`] and runs only
+/// when the user commits a folder. A path that is a file is
+/// [`Validation::NotWritable`].
 pub fn check(dir: &Path) -> Validation {
-    if !dir.exists() {
-        return Validation::Missing;
-    }
-    if !dir.is_dir() {
+    let metadata = match std::fs::metadata(dir) {
+        Ok(metadata) => metadata,
+        Err(_) => return Validation::Missing,
+    };
+    if !metadata.is_dir() {
         return Validation::NotWritable;
     }
-    // `create_dir_all`-style existence is not enough: a directory may exist and
-    // still refuse a write (mode 0555), and only a probe is honest.
-    let probe = dir.join(format!(".pitagames-write-test-{}", std::process::id()));
-    match std::fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            Validation::Exists
-        }
-        Err(_) => Validation::NotWritable,
+    if dir_is_writable(&metadata) {
+        Validation::Exists
+    } else {
+        Validation::NotWritable
     }
+}
+
+/// Whether a directory carries a write bit (no write is attempted).
+#[cfg(unix)]
+fn dir_is_writable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o222 != 0
+}
+
+/// Whether a directory is writable, off unix (the app only ships on Linux).
+#[cfg(not(unix))]
+fn dir_is_writable(metadata: &std::fs::Metadata) -> bool {
+    !metadata.permissions().readonly()
 }
 
 /// Make sure `dir` exists and is writable, creating it when missing.
@@ -197,23 +346,6 @@ pub fn ensure(dir: &Path) -> Validation {
         Ok(()) if existed => Validation::Exists,
         Ok(()) => Validation::Created,
         Err(_) => Validation::NotWritable,
-    }
-}
-
-/// Check every configured target, in [`StorageTarget::ALL`] order. Unset targets
-/// are skipped (they have nothing to check).
-pub fn check_all(config: &StorageConfig) -> Vec<(StorageTarget, Validation)> {
-    StorageTarget::ALL
-        .into_iter()
-        .filter_map(|target| target.current(config).map(|dir| (target, check(dir))))
-        .collect()
-}
-
-/// Validate `target`'s configured folder, creating it when the user just set it.
-pub fn ensure_target(config: &StorageConfig, target: StorageTarget) -> Validation {
-    match target.current(config) {
-        Some(dir) => ensure(dir),
-        None => Validation::NotSet,
     }
 }
 
@@ -290,6 +422,34 @@ mod tests {
     }
 
     #[test]
+    fn an_unset_row_shows_the_resolved_default_destination() {
+        let mut config = StorageConfig {
+            games_dir: Some(PathBuf::from("/mnt/big/games")),
+            ..StorageConfig::default()
+        };
+        // An unset store falls back to the default, named rather than "unset".
+        assert_eq!(
+            StorageTarget::Store(Store::Epic).display_value(&config),
+            "/mnt/big/games"
+        );
+        assert_eq!(
+            StorageTarget::Store(Store::Epic).resolved(&config),
+            Some(PathBuf::from("/mnt/big/games"))
+        );
+
+        // A configured override still shows itself.
+        commit(&mut config, StorageTarget::Store(Store::Epic), "/mnt/epic");
+        assert_eq!(
+            StorageTarget::Store(Store::Epic).display_value(&config),
+            "/mnt/epic"
+        );
+
+        // The keyboard seeds from the override, empty when unset.
+        assert_eq!(StorageTarget::Store(Store::Epic).seed(&config), "/mnt/epic");
+        assert_eq!(StorageTarget::Default.seed(&StorageConfig::default()), "");
+    }
+
+    #[test]
     fn checking_a_missing_folder_reports_it_without_creating_it() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("games");
@@ -299,9 +459,14 @@ mod tests {
     }
 
     #[test]
-    fn checking_a_writable_folder_reports_it_exists() {
+    fn checking_an_existing_folder_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
+        let before = std::fs::read_dir(dir.path()).unwrap().count();
+
         assert_eq!(check(dir.path()), Validation::Exists);
+
+        let after = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(after, before, "check must not write a probe file");
     }
 
     #[test]
@@ -359,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn checking_every_target_skips_the_unset_ones() {
+    fn validations_report_the_checked_and_unset_targets() {
         let mut config = StorageConfig::default();
         let dir = tempfile::tempdir().unwrap();
         commit(
@@ -368,15 +533,78 @@ mod tests {
             &dir.path().join("shared").display().to_string(),
         );
 
-        let checks = check_all(&config);
-        assert_eq!(checks.len(), 1, "only the one configured target is checked");
-        assert_eq!(checks[0].0, StorageTarget::Default);
-        assert_eq!(checks[0].1, Validation::Missing);
-
-        // The store fallbacks are not themselves configured, so they are absent.
+        let checks = Validations::checked(&config);
+        // The child test module sees the private store: one entry, the one set.
         assert_eq!(
-            ensure_target(&config, StorageTarget::Store(Store::Epic)),
+            checks.entries.len(),
+            1,
+            "only the configured target is checked"
+        );
+        assert_eq!(checks.entries[0].0, StorageTarget::Default);
+        assert_eq!(checks.entries[0].1, Validation::Missing);
+
+        // An unset target reads back as `NotSet`.
+        assert_eq!(
+            checks.get(StorageTarget::Store(Store::Epic)),
             Validation::NotSet
         );
+        // Setting a verdict replaces the earlier one.
+        let mut checks = checks;
+        checks.set(StorageTarget::Default, Validation::Exists);
+        assert_eq!(checks.get(StorageTarget::Default), Validation::Exists);
+        assert_eq!(checks.entries.len(), 1, "set replaces, never duplicates");
+    }
+
+    #[test]
+    fn a_usable_destination_is_stored_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("games");
+        let mut config = StorageConfig::default();
+
+        let outcome = commit_checked(
+            &mut config,
+            StorageTarget::Store(Store::Gog),
+            &target.display().to_string(),
+        );
+
+        assert_eq!(outcome.verdict, Validation::Created);
+        assert!(outcome.persist(), "a usable destination is written");
+        assert_eq!(config.stores.get(Store::Gog), Some(target.as_path()));
+    }
+
+    #[test]
+    fn an_invalid_destination_is_refused_and_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+
+        // A good destination is in effect first.
+        let mut config = StorageConfig::default();
+        commit(&mut config, StorageTarget::Default, "/mnt/good/games");
+        let before = config.clone();
+
+        let outcome = commit_checked(
+            &mut config,
+            StorageTarget::Default,
+            &blocker.display().to_string(),
+        );
+
+        assert_eq!(outcome.verdict, Validation::NotWritable);
+        assert!(
+            !outcome.persist(),
+            "an unwritable destination must not be written"
+        );
+        assert_eq!(config, before, "the previous destination is left in effect");
+    }
+
+    #[test]
+    fn clearing_a_destination_is_always_allowed() {
+        let mut config = StorageConfig::default();
+        commit(&mut config, StorageTarget::Store(Store::Epic), "/mnt/epic");
+
+        let outcome = commit_checked(&mut config, StorageTarget::Store(Store::Epic), "   ");
+        assert_eq!(outcome.verdict, Validation::NotSet);
+        assert!(outcome.persist(), "a clear is a real change");
+        assert_eq!(config.stores.get(Store::Epic), None);
     }
 }

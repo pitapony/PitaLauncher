@@ -117,14 +117,19 @@ blank commit is "unset", not a path of spaces). The pointer clicks the same
 cells; the pad's `Search` also types for the focused row. Typing goes through
 `app::osk`, so the couch and the desktop share one editor.
 
-Validation is surfaced in the row, never only logged. `check` runs **without
-creating** anything when the screen opens, so merely visiting Settings never
-makes a folder: it reports *exists*, *missing*, or *not writable*. A commit runs
-`ensure` (the install planner's own `storage::ensure_dir`): a missing folder is
-created and reported *created*, one that cannot be written, or is a file, is
-refused with the path in the message — so a fresh install does not fail halfway.
-The choice is written through `AppConfig::save_default` (the atomic
-`safe_default` writer the shell and the CLI share), so it survives a restart.
+Validation is surfaced in the row, never only logged. `check` runs **once** when
+the screen opens and creates **nothing** — it reads the metadata and the write
+bits (no probe file), so merely visiting Settings never makes a folder or churns
+a temp file in the games directory. It reports *exists*, *missing*, or *not
+writable*. A commit runs `ensure` (the install planner's own
+`storage::ensure_dir`): a missing folder is created and reported *created*; one
+that cannot be written, or is a file, is **refused** — `commit_checked` leaves
+the previous destination in effect and the view shows the reason with the path,
+so a bad choice never reaches `config.toml` and a fresh install does not fail
+halfway. An approved change is written through `AppConfig::save_default` (the
+atomic writer the shell and the CLI share), so it survives a restart. A row with
+nothing configured shows the **resolved** destination (the `[storage] games_dir`
+or today's XDG games dir), not a bare "using the default".
 
 ## Reading the rest
 

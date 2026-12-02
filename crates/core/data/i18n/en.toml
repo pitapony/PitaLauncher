@@ -116,7 +116,6 @@
 "settings.storage.epic" = "Epic"
 "settings.storage.amazon" = "Amazon"
 "settings.storage.gog" = "GOG"
-"settings.storage.store" = "Store"
 "settings.storage.unset" = "Using the default"
 "settings.storage.choose" = "Change"
 "settings.storage.clear" = "Clear"
@@ -126,7 +125,6 @@
 "settings.storage.created" = "Created: {path}"
 "settings.storage.missing" = "Does not exist yet: {path}"
 "settings.storage.not_writable" = "Cannot write to {path}"
-"settings.storage.steam_note" = "Steam's library folders are read, never written."
 
 # -- Shared store names ----------------------------------------------------
 "store.steam" = "Steam"
