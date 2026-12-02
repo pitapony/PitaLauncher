@@ -78,12 +78,13 @@ impl<T> Channel<T> {
 }
 
 /// The CLI options the status probe and the library sync use: transcripts under
-/// the data dir, ordinary timeouts.
+/// the data dir, ordinary timeouts, and the managed store tools on `PATH`.
 fn cli_options() -> CliOptions {
     CliOptions {
         log_dir: pitagames_core::paths::logs_dir(),
         ..CliOptions::default()
     }
+    .with_store_tools()
 }
 
 /// The CLI options a sign-in uses: no idle timeout, because the person is in a
@@ -93,6 +94,7 @@ fn auth_options() -> CliOptions {
         log_dir: pitagames_core::paths::logs_dir(),
         ..CliOptions::interactive()
     }
+    .with_store_tools()
 }
 
 /// Probe every store on a worker thread. A CLI run can take seconds, so it must

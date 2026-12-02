@@ -7453,6 +7453,7 @@ fn stores_options(parsed: &StoresArgs) -> CliOptions {
         log_dir,
         ..CliOptions::default()
     }
+    .with_store_tools()
 }
 
 /// Parses the `--store` filters into the three CLI stores.
@@ -7597,11 +7598,13 @@ fn store_options(parsed: &StoreArgs, interactive: bool) -> CliOptions {
             log_dir,
             ..CliOptions::interactive()
         }
+        .with_store_tools()
     } else {
         CliOptions {
             log_dir,
             ..CliOptions::default()
         }
+        .with_store_tools()
     }
 }
 
