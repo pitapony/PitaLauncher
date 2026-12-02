@@ -144,6 +144,7 @@ fn run() -> Result<()> {
         "logs" => logs(&args.collect::<Vec<_>>()),
         "import" => import(&args.collect::<Vec<_>>()),
         "prefix" => prefix(&args.collect::<Vec<_>>()),
+        "games" => games(&args.collect::<Vec<_>>()),
         "disk" => disk(&args.collect::<Vec<_>>()),
         "perf" => perf(&args.collect::<Vec<_>>()),
         "mods" => mods(&args.collect::<Vec<_>>()),
@@ -5367,6 +5368,30 @@ fn parse_steam_account_args(args: &[String]) -> Result<SteamAccountArgs> {
     Ok(parsed)
 }
 
+/// Resolve a store's default install directory under the configured games root.
+///
+/// A thin wrapper over the install planner's one resolver
+/// ([`installer::configured_install_dir`]), which layers the config's
+/// `[storage]` section and `$PITAGAMES_GAMES_DIR` over today's default.
+/// `None` only when no root can be determined (no data dir and no config).
+fn configured_install_dir(store: Store, title: &str) -> Option<PathBuf> {
+    let (config, _warnings) = pitagames_core::ui::AppConfig::load_default();
+    installer::configured_install_dir(&config.storage, store, title)
+}
+
+/// Refuse a destination that cannot be created or written, before the store CLI.
+///
+/// The CLI's one wrapper over [`pitagames_core::storage::ensure_dir`]: a
+/// `--dry-run` must touch nothing, so the check is skipped there. All three
+/// `*_install` paths go through this, so the validation cannot drift between
+/// stores.
+fn check_install_dir(dry_run: bool, dir: &Path) -> Result<()> {
+    if !dry_run {
+        pitagames_core::storage::ensure_dir(dir)?;
+    }
+    Ok(())
+}
+
 /// The Epic Games Store backend, through the `legendary` CLI.
 ///
 /// Every subcommand is a thin wrapper over `stores::epic`, the same code the GUI
@@ -5584,9 +5609,11 @@ fn epic_install(backend: &Epic, parsed: &StoreArgs) -> Result<()> {
     let id = positional(parsed, 1, "Epic app name")?;
     let dir = match &parsed.dir {
         Some(dir) => dir.clone(),
-        None => epic::install_dir(id)
+        None => configured_install_dir(Store::Epic, id)
             .with_context(|| "no data directory; pass --dir <path>".to_string())?,
     };
+    // Refuse a destination that cannot be created or written before the CLI.
+    check_install_dir(parsed.dry_run, &dir)?;
     let command = CliCommand::Install {
         id: id.to_string(),
         install_dir: dir.clone(),
@@ -5886,9 +5913,11 @@ fn amazon_install(backend: &Amazon, parsed: &StoreArgs) -> Result<()> {
     let id = positional(parsed, 1, "Amazon product id")?;
     let dir = match &parsed.dir {
         Some(dir) => dir.clone(),
-        None => amazon::install_dir(&amazon_display_name(backend, parsed, id))
+        None => configured_install_dir(Store::Amazon, &amazon_display_name(backend, parsed, id))
             .with_context(|| "no data directory; pass --dir <path>".to_string())?,
     };
+    // Refuse a destination that cannot be created or written before the CLI.
+    check_install_dir(parsed.dry_run, &dir)?;
     let command = CliCommand::Install {
         id: id.to_string(),
         install_dir: dir.clone(),
@@ -6154,9 +6183,11 @@ fn gog_install(backend: &Gog, parsed: &StoreArgs) -> Result<()> {
     let id = positional(parsed, 1, "GOG product id")?;
     let dir = match &parsed.dir {
         Some(dir) => dir.clone(),
-        None => gog::install_dir(&gog_display_name(backend, parsed, id))
+        None => configured_install_dir(Store::Gog, &gog_display_name(backend, parsed, id))
             .with_context(|| "no data directory; pass --dir <path>".to_string())?,
     };
+    // Refuse a destination that cannot be created or written before the CLI.
+    check_install_dir(parsed.dry_run, &dir)?;
     let command = CliCommand::Install {
         id: id.to_string(),
         install_dir: dir.clone(),
@@ -6674,6 +6705,184 @@ fn launch_usage() -> String {
      --log <path>        Transcript for --run (default: <logs>/<store>-<id>-<ts>.log)\n    \
      --json              Print the prepared launch as JSON\n    \
      -h, --help          Show this help"
+        .to_string()
+}
+
+/// Read or set where new store games are installed.
+///
+/// The storage setting lives in `<config>/pitagames/config.toml`'s `[storage]`
+/// section: a default games folder plus an optional override per store. With no
+/// arguments this prints the current setting and today's built-in default; a
+/// `--store` also prints the root that store's next install would resolve to.
+/// `--set` changes the default (or, with `--store`, that store's override);
+/// `--unset` clears it back to the default. `$PITAGAMES_GAMES_DIR` still wins
+/// for one run without touching the file.
+fn games(args: &[String]) -> Result<()> {
+    let parsed = parse_games_args(args)?;
+    if parsed.help {
+        println!("{}", games_usage());
+        return Ok(());
+    }
+
+    let (mut config, warnings) = pitagames_core::ui::AppConfig::load_default();
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
+
+    if let Some(dir) = parsed.set.clone() {
+        // The destination is validated at set time with the same check the
+        // install path uses: created if missing, refused (path named) if it
+        // cannot be created or written.
+        pitagames_core::storage::ensure_dir(&dir)?;
+        if let Some(store) = parsed.store {
+            config.storage.stores.set(store, Some(dir));
+        } else {
+            config.storage.games_dir = Some(dir);
+        }
+        config
+            .save_default()
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    } else if parsed.unset {
+        if let Some(store) = parsed.store {
+            config.storage.stores.set(store, None);
+        } else {
+            config.storage.games_dir = None;
+        }
+        config
+            .save_default()
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    }
+
+    let builtin = paths::games_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_else(|| "(none)".to_string());
+
+    if parsed.json {
+        let payload = serde_json::json!({
+            "default": config.storage.games_dir,
+            "builtin": paths::games_dir(),
+            "stores": {
+                "epic": config.storage.stores.epic,
+                "amazon": config.storage.stores.amazon,
+                "gog": config.storage.stores.gog,
+            },
+            "store": parsed.store.map(Store::as_str),
+            "resolved": parsed
+                .store
+                .and_then(|store| pitagames_core::storage::games_root(&config.storage, store)),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    match &config.storage.games_dir {
+        Some(dir) => println!("Default games folder:  {}", dir.display()),
+        None => println!("Default games folder:  (unset — built-in {builtin})"),
+    }
+    for store in [Store::Epic, Store::Amazon, Store::Gog] {
+        let root = match config.storage.stores.get(store) {
+            Some(dir) => dir.display().to_string(),
+            None => "(default)".to_string(),
+        };
+        println!("  {:<7} {root}", store.as_str());
+    }
+    if let Some(store) = parsed.store {
+        let resolved = pitagames_core::storage::games_root(&config.storage, store)
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_else(|| "(none)".to_string());
+        println!("Resolved root for {}: {resolved}", store.as_str());
+    }
+    Ok(())
+}
+
+/// Parsed `games` arguments.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GamesArgs {
+    store: Option<Store>,
+    set: Option<PathBuf>,
+    unset: bool,
+    json: bool,
+    help: bool,
+}
+
+fn parse_games_args(args: &[String]) -> Result<GamesArgs> {
+    let mut parsed = GamesArgs::default();
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--json" => parsed.json = true,
+            "--unset" => parsed.unset = true,
+            "--store" | "--set" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .with_context(|| format!("{arg} requires a value"))?;
+                apply_games_flag(&mut parsed, arg, value)?;
+            }
+            "-h" | "--help" => parsed.help = true,
+            _ if arg.starts_with("--store=") || arg.starts_with("--set=") => {
+                let (flag, value) = arg
+                    .split_once('=')
+                    .expect("the guard above requires an `=`");
+                apply_games_flag(&mut parsed, flag, value)?;
+            }
+            other => bail!(
+                "unexpected argument `{other}` for `games`\n\n{}",
+                games_usage()
+            ),
+        }
+        index += 1;
+    }
+
+    if parsed.set.is_some() && parsed.unset {
+        bail!(
+            "--set and --unset are mutually exclusive\n\n{}",
+            games_usage()
+        );
+    }
+    Ok(parsed)
+}
+
+fn apply_games_flag(parsed: &mut GamesArgs, flag: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("{flag} requires a value");
+    }
+    match flag {
+        "--set" => parsed.set = Some(PathBuf::from(value)),
+        "--store" => {
+            let store: Store = value.parse().map_err(|_| {
+                anyhow::anyhow!("unknown store `{value}`; expected epic, amazon or gog")
+            })?;
+            if !matches!(store, Store::Epic | Store::Amazon | Store::Gog) {
+                bail!(
+                    "`{value}` has no CLI store backend; Steam's library folders are Steam's own"
+                );
+            }
+            parsed.store = Some(store);
+        }
+        other => bail!("internal error: unknown games flag `{other}`"),
+    }
+    Ok(())
+}
+
+fn games_usage() -> String {
+    "USAGE:\n    \
+     pitagames-cli games [--store <store>] [--set <dir> | --unset] [--json]\n\n\
+     ARGS:\n    \
+     --store <store>        epic, amazon or gog (its own override)\n\n\
+     ACTIONS (default: show):\n    \
+     --set <dir>            Set the default games folder, or `--store`'s override\n    \
+     --unset                Clear it back to the built-in default\n\n\
+     OPTIONS:\n    \
+     --json                 Print the setting as JSON\n    \
+     -h, --help             Show this help\n\n\
+     The storage setting lives in `[storage]` of <config>/pitagames/config.toml.\n\
+     A configured folder is where a *fresh* store install goes; a game that\n\
+     already has a recorded install directory keeps it. `$PITAGAMES_GAMES_DIR`\n\
+     overrides the folder for one run without editing the file. Steam's library\n\
+     folders are read, never written, and are not affected."
         .to_string()
 }
 
@@ -9858,7 +10067,7 @@ fn usage() -> String {
     format!(
         "pitagames-cli — developer CLI for Pita Launcher\n\n{}\n\n{}",
         "USAGE:\n    pitagames-cli <command> [options]\n    pitagames-cli --version",
-        "COMMANDS:\n    scan       Scan installed Steam games\n    install    Ask Steam to install a game, then poll the appmanifest\n    metadata   Fetch Steam store metadata for appids (live, uncached)\n    proton     List the Proton builds; `proton update` fetches a pinned one\n    gpu        Report the detected GPU, its architecture and VRAM\n    capability Report which graphics options this machine may offer\n    nr         Resolve the neural-rendering backend, its pin and cost preset\n    helixsr    Print the pinned HelixSR release, or fetch, verify and unpack it\n    compat     List or validate the shipped compatibility database\n    anticheat  Detect a game's anti-cheat and show the injection gate\n    eac        Report EAC Linux v2 readiness and the game's verdict\n    profile    Show the compiled shim profile for one Steam appid\n    logs       List or tail the Pita Launcher log directory\n    import     List the games Heroic, Lutris and Bottles have installed\n    prefix     Show one non-Steam game's Wine/Proton prefix and umu env\n    disk       Report free space and check it against an install size\n    perf       Check a performance measurement against the plan's budgets\n    mods       Show a mod manifest, or run the release/ini/capture primitives\n    repair     Re-check mod trees, restore Steam config and check the database\n    history    List (or clear) the launch history Pita Launcher recorded\n    launch     Compose (and optionally run) one non-Steam game through umu\n    stores     Show each CLI store's status, updates, apply one update, or sync\n    desktop-entry  Print, install or remove the launcher's .desktop entry\n    session    Print, install or remove the console session entry + unit\n    activate   Ask a running Pita Launcher to come to the front\n    launch-options  Read, set, shim or restore one game's Steam launch options\n    compat-tool  Read, force, clear or restore one game's compatibility tool\n    steam-account  Read or manage the Steam Web API key and the owned-games list\n    epic       Epic Games Store through legendary (status, list, install, verify, launch)\n    amazon     Amazon Games through nile (status, list, installed, sync, install, verify, launch)\n    gog        GOG through lgogdownloader + gogdl (status, list, auth, install, verify, launch)\n\n         Run `pitagames-cli <command> --help` for command options."
+        "COMMANDS:\n    scan       Scan installed Steam games\n    install    Ask Steam to install a game, then poll the appmanifest\n    metadata   Fetch Steam store metadata for appids (live, uncached)\n    proton     List the Proton builds; `proton update` fetches a pinned one\n    gpu        Report the detected GPU, its architecture and VRAM\n    capability Report which graphics options this machine may offer\n    nr         Resolve the neural-rendering backend, its pin and cost preset\n    helixsr    Print the pinned HelixSR release, or fetch, verify and unpack it\n    compat     List or validate the shipped compatibility database\n    anticheat  Detect a game's anti-cheat and show the injection gate\n    eac        Report EAC Linux v2 readiness and the game's verdict\n    profile    Show the compiled shim profile for one Steam appid\n    logs       List or tail the Pita Launcher log directory\n    import     List the games Heroic, Lutris and Bottles have installed\n    prefix     Show one non-Steam game's Wine/Proton prefix and umu env\n    games      Read or set where new store games are installed\n    disk       Report free space and check it against an install size\n    perf       Check a performance measurement against the plan's budgets\n    mods       Show a mod manifest, or run the release/ini/capture primitives\n    repair     Re-check mod trees, restore Steam config and check the database\n    history    List (or clear) the launch history Pita Launcher recorded\n    launch     Compose (and optionally run) one non-Steam game through umu\n    stores     Show each CLI store's status, updates, apply one update, or sync\n    desktop-entry  Print, install or remove the launcher's .desktop entry\n    session    Print, install or remove the console session entry + unit\n    activate   Ask a running Pita Launcher to come to the front\n    launch-options  Read, set, shim or restore one game's Steam launch options\n    compat-tool  Read, force, clear or restore one game's compatibility tool\n    steam-account  Read or manage the Steam Web API key and the owned-games list\n    epic       Epic Games Store through legendary (status, list, install, verify, launch)\n    amazon     Amazon Games through nile (status, list, installed, sync, install, verify, launch)\n    gog        GOG through lgogdownloader + gogdl (status, list, auth, install, verify, launch)\n\n         Run `pitagames-cli <command> --help` for command options."
     )
 }
 
@@ -10387,6 +10596,76 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("unexpected argument"), "{error}");
+    }
+
+    #[test]
+    fn parses_games_read_and_set_actions() {
+        let parsed = parse_games_args(&[
+            "--store=epic".to_string(),
+            "--set".to_string(),
+            "/mnt/epic".to_string(),
+            "--json".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.store, Some(Store::Epic));
+        assert_eq!(parsed.set, Some(PathBuf::from("/mnt/epic")));
+        assert!(!parsed.unset && parsed.json && !parsed.help);
+
+        let plain = parse_games_args(&[]).unwrap();
+        assert_eq!(plain, GamesArgs::default());
+
+        let unset = parse_games_args(&["--unset".to_string()]).unwrap();
+        assert!(unset.unset && unset.set.is_none());
+
+        let conflict =
+            parse_games_args(&["--set".to_string(), "/a".to_string(), "--unset".to_string()])
+                .unwrap_err()
+                .to_string();
+        assert!(conflict.contains("mutually exclusive"), "{conflict}");
+
+        // Steam is not a CLI store; the setting does not apply to its library.
+        let steam = parse_games_args(&["--store=steam".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(steam.contains("no CLI store backend"), "{steam}");
+
+        let unknown = parse_games_args(&["--store=battlenet".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(unknown.contains("unknown store"), "{unknown}");
+    }
+
+    #[test]
+    fn a_dry_run_is_not_refused_by_the_install_dir_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("never-created");
+
+        // A dry run must touch nothing, even a directory that does not exist.
+        check_install_dir(true, &target).unwrap();
+        assert!(!target.exists());
+
+        // A real run refuses a destination it cannot create, naming the path.
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, b"x").unwrap();
+        let error = check_install_dir(false, &blocker).unwrap_err().to_string();
+        assert!(error.contains("cannot install into"), "{error}");
+        assert!(error.contains(&blocker.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn games_set_refuses_a_destination_it_cannot_create() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the games folder should be: `--set` must refuse it before
+        // writing the config, with the path named.
+        let blocker = dir.path().join("blocked");
+        fs::write(&blocker, b"x").unwrap();
+
+        let error = games(&["--set".to_string(), blocker.display().to_string()])
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("cannot install into"), "{error}");
+        assert!(error.contains(&blocker.display().to_string()), "{error}");
     }
 
     #[test]

@@ -84,7 +84,7 @@ in `Cargo.toml` at 1.89 or higher.
 
 | Crate | Role | Docs |
 | --- | --- | --- |
-| `pitagames-core` | Domain types + XDG paths; argv-only launch composition (`launch`), per-game profiles (`profile`, `profile_file`), design tokens (`design`), display/UI config (`ui`), i18n catalog (`i18n`), a11y (`a11y`), perf-budget model (`perf`), release/version helpers (`release`), console-session files (`session`), single-instance lock (`lock`), activation socket (`activation`), the `.desktop` entry renderer (`desktop`) | `docs/architecture.md`, `m1-profile.md`, `m1-wrappers.md`, `m2.5-design.md`, `m2.5-shells.md`, `m4-perf-budgets.md`, `v1.1-session.md`, `m1-single-instance.md`, `m1-desktop-integration.md` |
+| `pitagames-core` | Domain types + XDG paths; argv-only launch composition (`launch`), per-game profiles (`profile`, `profile_file`), design tokens (`design`), display/UI config (`ui`), storage/games-root config (`storage`), i18n catalog (`i18n`), a11y (`a11y`), perf-budget model (`perf`), release/version helpers (`release`), console-session files (`session`), single-instance lock (`lock`), activation socket (`activation`), the `.desktop` entry renderer (`desktop`) | `docs/architecture.md`, `m1-profile.md`, `m1-wrappers.md`, `m2.5-design.md`, `m2.5-shells.md`, `m4-perf-budgets.md`, `v1.1-session.md`, `m1-single-instance.md`, `m1-desktop-integration.md` |
 | `pitagames-db` | SQLite persistence: games / profiles / `game_metadata` / `owned_games`, the `launch_history` table, and the persisted install queue (migrations) | `docs/m2-launch-history.md`, `m4-crash-recovery.md` |
 | `pitagames-stores` | Steam VDF/ACF scan + writers, and the M2 backends (Epic/Amazon/GOG) on one shared PTY CLI driver; importers; install queue + installer; the pinned store-tools registry + on-demand install (`tools`) | `docs/m2-cli-backend.md`, `m2-epic.md`, `m2-amazon.md`, `m2-gog.md`, `m2-importers.md`, `m2-store-sync.md`, `m2-store-installs.md`, `m2-cancel-install.md`, `m2-store-tools.md`, `m1-launch-options.md`, `m1-compat-tool.md` |
 | `pitagames-metadata` | Steam `appdetails` fetch + `IPlayerService/GetOwnedGames`, rate limiting, cache policy | `docs/m1-metadata.md`, `m1-owned-games.md` |
@@ -101,7 +101,7 @@ in `Cargo.toml` at 1.89 or higher.
 
 `pitagames-cli` subcommands: `scan`, `install`, `metadata`, `proton`, `gpu`, `capability`,
 `nr`, `helixsr`, `support {verify,bundle}`, `compat`, `anticheat`, `eac`, `profile`, `logs`, `import`,
-`prefix`, `disk`, `perf`, `mods {release,ini,capture,…}`, `repair`, `history`, `launch`,
+`prefix`, `games`, `disk`, `perf`, `mods {release,ini,capture,…}`, `repair`, `history`, `launch`,
 `stores {status,updates,sync,update,tools}`, `desktop-entry`, `session`, `activate`,
 `launch-options`, `compat-tool`, `steam-account`, `epic`, `amazon`, `gog`.
 

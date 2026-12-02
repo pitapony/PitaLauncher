@@ -17,6 +17,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::profile::WrapperChain;
+use crate::storage::StorageConfig;
 
 /// The default TV overscan margin for the console shell, in percent of the screen.
 pub const DEFAULT_SAFE_AREA_PCT: f32 = 2.5;
@@ -487,6 +488,8 @@ pub struct AppConfig {
     pub ui: UiConfig,
     /// The compatibility database preference (the sync toggle).
     pub compat: CompatConfig,
+    /// Where new store games install: a default folder and per-store overrides.
+    pub storage: StorageConfig,
     /// The **default wrappers** a newly created profile starts from.
     ///
     /// This is the exact [`WrapperChain`] a profile stores (`[wrapper]` in the
@@ -638,6 +641,29 @@ impl AppConfig {
             display.monitor = None;
         }
 
+        // A blank games folder is "not set", not a path of spaces. The same
+        // applies to each per-store override.
+        if self
+            .storage
+            .games_dir
+            .as_deref()
+            .is_some_and(|dir| dir.as_os_str().is_empty())
+        {
+            self.storage.games_dir = None;
+        }
+        for overrides in [
+            &mut self.storage.stores.epic,
+            &mut self.storage.stores.amazon,
+            &mut self.storage.stores.gog,
+        ] {
+            if overrides
+                .as_deref()
+                .is_some_and(|dir| dir.as_os_str().is_empty())
+            {
+                *overrides = None;
+            }
+        }
+
         (self, warnings)
     }
 }
@@ -662,6 +688,8 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::StoreRoots;
+    use crate::store::Store;
 
     #[test]
     fn the_defaults_are_the_windowed_shell() {
@@ -726,6 +754,37 @@ mod tests {
         std::fs::write(&partial, "[ui]\nstart_mode = \"console\"\n").unwrap();
         let (loaded, _) = AppConfig::load(&partial);
         assert!(!loaded.compat.sync);
+    }
+
+    #[test]
+    fn the_storage_section_round_trips_and_a_blank_dir_is_unset() {
+        // Unset storage is today's behaviour.
+        let config = AppConfig::default();
+        assert_eq!(config.storage.games_dir, None);
+        assert_eq!(config.storage.stores.get(Store::Epic), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = AppConfig {
+            storage: StorageConfig {
+                games_dir: Some(PathBuf::from("/mnt/games")),
+                stores: StoreRoots {
+                    gog: Some(PathBuf::from("/mnt/gog")),
+                    ..StoreRoots::default()
+                },
+            },
+            ..AppConfig::default()
+        };
+        config.save(&path).unwrap();
+        let (loaded, warnings) = AppConfig::load(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(loaded, config);
+
+        // An empty dir string is "not set", not a path of spaces.
+        let blank = dir.path().join("blank.toml");
+        std::fs::write(&blank, "[storage]\ngames_dir = \"\"\n").unwrap();
+        let (loaded, _) = AppConfig::load(&blank);
+        assert_eq!(loaded.storage.games_dir, None);
     }
 
     #[test]

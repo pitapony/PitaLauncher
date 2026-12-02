@@ -70,6 +70,18 @@ pub fn games_dir() -> Option<PathBuf> {
     data_dir().map(|base| base.join("games"))
 }
 
+/// Replaces the default games root, mirroring `PITAGAMES_PREFIX_DIR`.
+///
+/// Set and non-empty, it is the root new store games install into, so the CLI
+/// and tests can point at a temp directory without a config file. See
+/// [`crate::storage::games_root`], which layers it over the configured default.
+pub const GAMES_DIR_ENV: &str = "PITAGAMES_GAMES_DIR";
+
+/// The games-root environment override, if set and non-empty.
+pub fn games_dir_env() -> Option<PathBuf> {
+    env_path(GAMES_DIR_ENV)
+}
+
 /// One filesystem-safe path component built from untrusted text.
 ///
 /// A store's app title (or a command line) becomes exactly one component of an
@@ -249,9 +261,8 @@ pub fn steam_roots() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::TEST_ENV_LOCK as ENV_LOCK;
 
     #[test]
     fn xdg_dirs_end_with_the_app_name() {

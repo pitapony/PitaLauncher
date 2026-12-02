@@ -31,7 +31,7 @@
 //! Everything here is headless: no Dioxus, no SQLite, no Steam. The GUI's store
 //! status and library sync land on top of these functions.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pitagames_core::paths;
 use pitagames_core::{Game, GameId, OwnedGame, Store};
@@ -117,16 +117,15 @@ pub fn spec_with_program(program: impl Into<String>) -> CliSpec {
     }
 }
 
-/// Where a default Epic install goes: `games/epic/<app name>` under the data dir.
+/// Where an Epic install goes under an explicit root: `<root>/epic/<app name>`.
 ///
 /// The name is sanitized because an app name comes from legendary's JSON (or a
 /// command line) and becomes one path component: no separator, no control
-/// character, and never `.`/`..`. `None` only when there is no data directory.
-pub fn install_dir(app_name: &str) -> Option<PathBuf> {
-    paths::games_dir().map(|dir| {
-        dir.join("epic")
-            .join(paths::safe_component(app_name, "epic-game"))
-    })
+/// character, and never `.`/`..`. The root is the resolved games root
+/// ([`pitagames_core::storage::games_root`]), not necessarily the data dir.
+pub fn install_dir_in(root: &Path, app_name: &str) -> PathBuf {
+    root.join("epic")
+        .join(paths::safe_component(app_name, "epic-game"))
 }
 
 /// The Epic backend.
@@ -670,25 +669,24 @@ mod tests {
         let guard = TEST_ENV_LOCK.lock().unwrap();
         // SAFETY: only the tests under this lock touch XDG_DATA_HOME.
         unsafe { std::env::set_var("XDG_DATA_HOME", "/tmp/xdg-epic") };
-        let plain = install_dir("Gizmo");
-        let hostile = install_dir("../../etc/passwd");
-        let dots = install_dir("..");
+        let root = paths::games_dir().expect("a data dir under XDG_DATA_HOME");
+        let plain = install_dir_in(&root, "Gizmo");
+        let hostile = install_dir_in(&root, "../../etc/passwd");
+        let dots = install_dir_in(&root, "..");
         unsafe { std::env::remove_var("XDG_DATA_HOME") };
         drop(guard);
 
         assert_eq!(
             plain,
-            Some(PathBuf::from("/tmp/xdg-epic/pitagames/games/epic/Gizmo"))
+            PathBuf::from("/tmp/xdg-epic/pitagames/games/epic/Gizmo")
         );
         assert_eq!(
-            hostile.as_deref(),
-            Some(Path::new(
-                "/tmp/xdg-epic/pitagames/games/epic/..-..-etc-passwd"
-            ))
+            hostile,
+            PathBuf::from("/tmp/xdg-epic/pitagames/games/epic/..-..-etc-passwd")
         );
         assert_eq!(
-            dots.as_deref(),
-            Some(Path::new("/tmp/xdg-epic/pitagames/games/epic/epic-game"))
+            dots,
+            PathBuf::from("/tmp/xdg-epic/pitagames/games/epic/epic-game")
         );
     }
 
