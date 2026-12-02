@@ -245,13 +245,17 @@ pub fn prepare(handoff: &Handoff<'_>) -> Result<Prepared, LaunchError> {
     } else if let Some(client) = handoff.client {
         // The store's client owns the runtime and the prefix (`gogdl` picks
         // its own Wine, `nile` its own Bottles/wine), so no umu variable is
-        // added here. The profile still applies: it is the launcher's promise
-        // that a preview and a launch cannot disagree.
+        // added here. The client's own environment goes first — it carries the
+        // managed store-tool `PATH`, so a fetched `gogdl`/`nile` resolves — and
+        // the profile last, so the launcher's own environment still wins a
+        // collision.
+        let mut env = client.env.clone();
+        env.extend(runtime_env);
         (
             LaunchMode::StoreClient,
             client.program.to_string_lossy().into_owned(),
             client.args.clone(),
-            runtime_env,
+            env,
             client.cwd.clone().or_else(|| game.install_dir.clone()),
             None,
         )
@@ -817,6 +821,32 @@ mod tests {
         for key in ["PROTONPATH", "WINEPREFIX", "STORE", "GAMEID"] {
             assert_eq!(env.get(key), None, "{key} is umu-only");
         }
+    }
+
+    #[test]
+    fn the_store_client_env_reaches_the_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("Gog Game");
+        fs::create_dir_all(&install).unwrap();
+        let mut game = game(Store::Gog, "1207658930", None);
+        game.install_dir = Some(install.clone());
+        let client = LaunchSpec {
+            program: PathBuf::from("gogdl"),
+            args: vec!["launch".to_string(), "1207658930".to_string()],
+            cwd: None,
+            // The managed store-tool PATH a client spec carries.
+            env: vec![("PATH".to_string(), "/managed/bin:/usr/bin".to_string())],
+        };
+        let mut request = handoff(&game, None, None, temp.path());
+        request.client = Some(&client);
+
+        let prepared = prepare(&request).unwrap();
+        assert_eq!(prepared.mode, LaunchMode::StoreClient);
+        assert_eq!(
+            prepared.env_map().get("PATH"),
+            Some(&"/managed/bin:/usr/bin"),
+            "the client's managed PATH reaches the spawned process"
+        );
     }
 
     #[test]

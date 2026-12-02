@@ -83,10 +83,14 @@ pub struct CliTool {
 
 impl CliTool {
     /// Probes a program name without running it (the cheap half).
-    pub fn probe(program: impl Into<String>) -> Self {
+    ///
+    /// `path_override` is the `PATH` value to resolve through (the store
+    /// [`CliOptions`]'s, so the managed `bin/` is included); `None` falls back
+    /// to the inherited `PATH`.
+    pub fn probe(program: impl Into<String>, path_override: Option<&str>) -> Self {
         let program = program.into();
         Self {
-            status: StoreStatus::probe(&program, None),
+            status: StoreStatus::probe(&program, path_override),
             program,
             version: None,
         }
@@ -148,7 +152,10 @@ impl StoreStatusReport {
     /// already fills `owned`/`installed`; `list` refreshes them from the two
     /// listings instead.
     pub fn epic(backend: &Epic, options: &CliOptions, list: bool) -> Self {
-        let mut report = Self::new(Store::Epic, vec![CliTool::probe(backend.program())]);
+        let mut report = Self::new(
+            Store::Epic,
+            vec![CliTool::probe(backend.program(), options.path())],
+        );
         if !report.tools[0].is_ready() {
             return report;
         }
@@ -190,7 +197,10 @@ impl StoreStatusReport {
     /// `auth --status` has no counts, so `owned`/`installed` stay `None`
     /// unless the caller asks for the listings with `list`.
     pub fn amazon(backend: &Amazon, options: &CliOptions, list: bool) -> Self {
-        let mut report = Self::new(Store::Amazon, vec![CliTool::probe(backend.program())]);
+        let mut report = Self::new(
+            Store::Amazon,
+            vec![CliTool::probe(backend.program(), options.path())],
+        );
         if !report.tools[0].is_ready() {
             return report;
         }
@@ -233,8 +243,8 @@ impl StoreStatusReport {
         let mut report = Self::new(
             Store::Gog,
             vec![
-                CliTool::probe(&backend.library_spec().program),
-                CliTool::probe(&backend.game_spec().program),
+                CliTool::probe(&backend.library_spec().program, options.path()),
+                CliTool::probe(&backend.game_spec().program, options.path()),
             ],
         );
         if !report.tools[0].is_ready() {
@@ -480,7 +490,7 @@ mod tests {
     fn a_missing_program_is_the_only_thing_a_present_less_row_reports() {
         let report = StoreStatusReport::new(
             Store::Epic,
-            vec![CliTool::probe("no-such-cli-xyz-anywhere")],
+            vec![CliTool::probe("no-such-cli-xyz-anywhere", None)],
         );
         assert!(!report.is_ready());
         assert_eq!(report.state(), RowState::CliMissing);
@@ -488,6 +498,74 @@ mod tests {
         // No CLI means no probe ran, so nothing is claimed about the session.
         assert!(!report.can_install());
         assert!(report.needs_attention());
+    }
+
+    #[test]
+    fn only_the_managed_copy_makes_the_store_ready() {
+        // The launcher's own data dir holds the tool; nothing else provides it.
+        let data = tempfile::tempdir().unwrap();
+        let bin = data.path().join("pitagames").join("tools").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = script(&bin, "legendary", "#!/bin/sh\nexit 0\n");
+
+        let guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        // SAFETY: only the tests under this lock touch the XDG variables.
+        unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };
+        // Store options carry the managed bin on PATH, as a caller builds them.
+        let options = options().with_store_tools();
+        let report = StoreStatusReport::epic(&Epic::new(), &options, false);
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        drop(guard);
+
+        assert!(report.tools[0].is_ready(), "the managed copy resolves");
+        assert_eq!(report.tools[0].path(), Some(program.as_path()));
+    }
+
+    #[test]
+    fn the_path_order_picks_the_managed_copy() {
+        use std::collections::BTreeMap;
+
+        // The managed copy lives where `bin_dir()` looks; a system copy lives
+        // elsewhere. Both answer as `legendary`.
+        let data = tempfile::tempdir().unwrap();
+        let bin = data.path().join("pitagames").join("tools").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let managed_cli = script(&bin, "legendary", "#!/bin/sh\nexit 0\n");
+
+        let system = tempfile::tempdir().unwrap();
+        let system_cli = script(system.path(), "legendary", "#!/bin/sh\nexit 0\n");
+
+        let guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        // SAFETY: only the tests under this lock touch the XDG variables.
+        unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };
+
+        // Store options are built with the managed bin prepended to the system
+        // PATH; the managed copy is first, so it is the one chosen.
+        let both = CliOptions {
+            env: BTreeMap::from([("PATH".to_string(), system.path().display().to_string())]),
+            ..options()
+        }
+        .with_store_tools();
+        let report = StoreStatusReport::epic(&Epic::new(), &both, false);
+        assert!(report.tools[0].is_ready());
+        assert_eq!(
+            report.tools[0].path(),
+            Some(managed_cli.as_path()),
+            "the managed copy wins by PATH order: {}",
+            both.env["PATH"]
+        );
+
+        // A system copy alone still reports the store ready.
+        let system_only = CliOptions {
+            env: BTreeMap::from([("PATH".to_string(), system.path().display().to_string())]),
+            ..options()
+        };
+        let report = StoreStatusReport::epic(&Epic::new(), &system_only, false);
+        assert!(report.tools[0].is_ready());
+        assert_eq!(report.tools[0].path(), Some(system_cli.as_path()));
+
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        drop(guard);
     }
 
     #[test]

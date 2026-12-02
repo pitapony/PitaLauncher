@@ -392,6 +392,9 @@ impl StoreStatus {
     }
 }
 
+/// The environment variable every store program is resolved through.
+pub const PATH: &str = "PATH";
+
 /// Per-run driver settings.
 #[derive(Debug, Clone)]
 pub struct CliOptions {
@@ -430,6 +433,68 @@ impl CliOptions {
             ..Self::default()
         }
     }
+
+    /// The `PATH` this run resolves programs through, when it overrides the
+    /// inherited one (the managed store tools are prepended by
+    /// [`with_store_tools`](Self::with_store_tools)).
+    pub fn path(&self) -> Option<&str> {
+        self.env.get(PATH).map(String::as_str)
+    }
+
+    /// Put the managed store tools' `bin/` directory at the front of this run's
+    /// `PATH` (see [`effective_path`]).
+    ///
+    /// A store probe and its backends are built with this, so a tool the
+    /// launcher fetched into its own data dir resolves exactly like a system
+    /// one, and wins over a system copy by `PATH` order. The inherited `PATH`
+    /// (or the `PATH` already in [`env`](Self::env)) is kept behind it, so a
+    /// system/AUR copy still works when no managed copy exists.
+    #[must_use]
+    pub fn with_store_tools(mut self) -> Self {
+        let inherited = self
+            .env
+            .get(PATH)
+            .cloned()
+            .unwrap_or_else(|| std::env::var(PATH).unwrap_or_default());
+        self.env
+            .insert(PATH.to_string(), effective_path(&inherited));
+        self
+    }
+}
+
+/// The effective store `PATH` for the current process: the managed tools'
+/// `bin/` directory first, then the inherited `PATH` (see [`effective_path`]).
+///
+/// This is what a store-client game launch carries, so a fetched `gogdl`/`nile`
+/// resolves when the launcher starts a game by id, not only when a backend
+/// probes or runs it.
+pub(crate) fn store_path() -> String {
+    effective_path(&std::env::var(PATH).unwrap_or_default())
+}
+
+/// The `PATH` a store run should use: the managed tools' `bin/` directory first,
+/// then `inherited`.
+///
+/// `<data>/pitagames/tools/bin` is [`crate::tools::bin_dir`], the one stable
+/// entry the install pipeline exposes a fetched tool through. Prepending it is
+/// the whole of the resolution seam: the status probe, the store backends, and
+/// the store-client game launch all resolve bare program names through the
+/// `PATH` this feeds into, so a fetched tool works everywhere a system copy
+/// does.
+///
+/// The inherited `PATH` is returned unchanged when there is no managed
+/// directory (no data dir), so a system/AUR copy stands on its own.
+fn effective_path(inherited: &str) -> String {
+    let Some(managed) = crate::tools::bin_dir() else {
+        return inherited.to_string();
+    };
+    if inherited.is_empty() {
+        return managed.to_string_lossy().into_owned();
+    }
+    let dirs = std::iter::once(managed).chain(std::env::split_paths(inherited));
+    std::env::join_paths(dirs)
+        .map(|joined| joined.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| inherited.to_string())
 }
 
 /// Errors that prevent a run from starting or from being read.
@@ -660,7 +725,7 @@ impl CliHandle {
         label: &str,
         options: &CliOptions,
     ) -> Result<Self, CliError> {
-        let program = resolve_program(program, options.env.get("PATH").map(String::as_str))?;
+        let program = resolve_program(program, options.path())?;
         let log_path = create_log_path(options, &program, label)?;
         let log_file = match &log_path {
             Some(path) => Some(fs::File::create(path).map_err(|source| CliError::Log {
@@ -1586,6 +1651,41 @@ mod tests {
         assert_eq!(strip_ansi("a\x07b\x00c"), "abc");
         assert_eq!(strip_ansi("plain text"), "plain text");
         assert_eq!(strip_ansi("tab\tstays"), "tab\tstays");
+    }
+
+    #[test]
+    fn effective_path_prepends_the_managed_bin_dir() {
+        let base = tempfile::tempdir().unwrap();
+        let guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        // SAFETY: only the tests under this lock touch the XDG variables.
+        unsafe { std::env::set_var("XDG_DATA_HOME", base.path()) };
+        let effective = effective_path("/usr/bin:/bin");
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        drop(guard);
+
+        let managed = base.path().join("pitagames").join("tools").join("bin");
+        assert_eq!(effective, format!("{}:/usr/bin:/bin", managed.display()));
+    }
+
+    #[test]
+    fn store_options_prepend_the_managed_bin_to_the_path_in_them() {
+        let base = tempfile::tempdir().unwrap();
+        let guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        // SAFETY: only the tests under this lock touch the XDG variables.
+        unsafe { std::env::set_var("XDG_DATA_HOME", base.path()) };
+        let options = CliOptions {
+            env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+            ..CliOptions::default()
+        }
+        .with_store_tools();
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        drop(guard);
+
+        let managed = base.path().join("pitagames").join("tools").join("bin");
+        assert_eq!(
+            options.env.get("PATH").unwrap(),
+            &format!("{}:/usr/bin:/bin", managed.display())
+        );
     }
 
     #[test]

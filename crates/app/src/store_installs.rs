@@ -427,7 +427,8 @@ pub fn spawn(job: InstallJob, sender: UnboundedSender<InstallEvent>, control: In
         let options = CliOptions {
             log_dir: pitagames_core::paths::logs_dir(),
             ..CliOptions::default()
-        };
+        }
+        .with_store_tools();
         let backends = Backends::new();
 
         let report_id = id.clone();

@@ -68,9 +68,11 @@ pub fn client_spec(backends: &Backends, game: &Game) -> Result<LaunchSpec, Clien
         program: PathBuf::from(&spec.program),
         args,
         cwd: game.install_dir.clone(),
-        // The client's own configuration is argv, not environment; a profile's
-        // environment is applied later, by `platform::launch::prepare`.
-        env: Vec::new(),
+        // The client's own configuration is argv, but a fetched `gogdl`/`nile`
+        // still has to resolve: carry the managed `bin/` on the run's `PATH`, so
+        // a launch-by-id works exactly like a backend run. A profile's own
+        // environment is applied on top later, by `platform::launch::prepare`.
+        env: vec![(crate::cli::PATH.to_string(), crate::cli::store_path())],
     })
 }
 
@@ -152,7 +154,33 @@ mod tests {
             vec!["launch".to_string(), "amzn1.example".to_string()]
         );
         assert!(spec.cwd.is_none());
-        assert!(spec.env.is_empty());
+        assert!(
+            spec.env_get(crate::cli::PATH).is_some(),
+            "the managed store PATH travels with the client spec"
+        );
+    }
+
+    #[test]
+    fn a_client_launch_carries_the_managed_store_tool_path() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = data.path().join("pitagames").join("tools").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        // SAFETY: only the tests under this lock touch the XDG variables.
+        unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };
+        let game = installed_game(Store::Amazon, "amzn1.example", None);
+        let spec = client_spec(&backends(), &game).unwrap();
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        drop(guard);
+
+        let path = spec
+            .env_get(crate::cli::PATH)
+            .expect("the spec carries PATH");
+        assert!(
+            path.starts_with(&bin.display().to_string()),
+            "the managed bin is first on the launch PATH: {path}"
+        );
     }
 
     #[test]
