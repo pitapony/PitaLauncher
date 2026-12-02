@@ -274,7 +274,8 @@ pub fn StoresView(props: StoresViewProps) -> Element {
     });
 
     // The install drain: a run that installed something re-probes the rows so
-    // the affected store reads `ready` without a restart.
+    // the affected store reads `ready` without a restart, keeping the user's
+    // current counts setting rather than forcing it off.
     let drain_tools = tools_channel.clone();
     let reprobe_tools = probes.clone();
     use_future(move || {
@@ -288,7 +289,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                 };
                 if reprobe_needed {
                     pending.set(true);
-                    start_probe(reprobe.sender.clone(), false);
+                    start_probe(reprobe.sender.clone(), counts());
                 }
             }
         }
@@ -382,7 +383,16 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                             start_sync(syncs.sender.clone());
                         }
                         Some(3) => {
-                            start_tools_install(tools_state, &tools, tools_notice);
+                            // Guard exactly as the button is guarded: a second
+                            // Confirm while a run is in flight must not replace
+                            // the state and spawn a second worker.
+                            let running = tools_state
+                                .read()
+                                .as_ref()
+                                .is_some_and(ToolsInstall::running);
+                            if !running {
+                                start_tools_install(tools_state, &tools, tools_notice);
+                            }
                         }
                         Some(index) if index >= 4 => {
                             if let Some(report) = reports.get(index - 4) {
@@ -419,6 +429,9 @@ pub fn StoresView(props: StoresViewProps) -> Element {
     // fetched or shown on startup. Reading it here subscribes the render.
     let install_state = tools_state.read().clone();
     let install_running = install_state.as_ref().is_some_and(ToolsInstall::running);
+    let install_failed = install_state
+        .as_ref()
+        .is_some_and(|state| state.status() == &InstallStatus::Failed);
     let install_notice = tools_notice();
 
     rsx! {
@@ -473,7 +486,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                     disabled: install_running,
                     onclick: move |_| start_tools_install(tools_state, &install_channel_click, tools_notice),
                     style: "{action_style(!install_running)}{install_ring}",
-                    {if install_running { t("stores.tools_installing") } else { t("stores.tools_install") }}
+                    {if install_running { t("stores.tools_installing") } else if install_failed { t("stores.tools_retry") } else { t("stores.tools_install") }}
                 }
                 if is_pending {
                     span {
@@ -524,7 +537,12 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                             "{line}"
                         }
                     }
-                    if !install.running() || !install.planned().is_empty() {
+                    if let Some(message) = install.error() {
+                        span {
+                            style: "font-size:var(--text-caption);color:#e0a890;overflow-wrap:anywhere;",
+                            "{message}"
+                        }
+                    } else if !install.running() || !install.planned().is_empty() {
                         span {
                             style: "font-size:var(--text-caption);color:var(--text-secondary);",
                             {install_summary(&install)}
@@ -789,10 +807,16 @@ fn start_tools_install(
 /// The display line for one tool's verdict, and whether it succeeded.
 fn verdict_line(verdict: &ToolVerdict) -> (String, bool) {
     match verdict {
-        ToolVerdict::Installed { tag, .. } => (
+        ToolVerdict::Installed { .. } => (
             t("stores.tools_installed_tool")
                 .replace("{tool}", verdict.tool())
-                .replace("{tag}", tag),
+                .replace("{tag}", verdict.tag().unwrap_or_default()),
+            true,
+        ),
+        ToolVerdict::AlreadyInstalled { .. } => (
+            t("stores.tools_already")
+                .replace("{tool}", verdict.tool())
+                .replace("{tag}", verdict.tag().unwrap_or_default()),
             true,
         ),
         ToolVerdict::Failed { .. } => (
@@ -806,8 +830,8 @@ fn verdict_line(verdict: &ToolVerdict) -> (String, bool) {
 
 /// The one-line summary under the run's verdicts.
 ///
-/// The total is the run's plan, so while a tool is still in flight the line
-/// already reads `1 of 3` rather than counting up from nothing.
+/// The total is the run's plan of every pinned tool, so while one is still in
+/// flight the line already reads `1 of 3` rather than counting up from nothing.
 fn install_summary(state: &ToolsInstall) -> String {
     let total = state.planned().len();
     if total == 0 {

@@ -37,6 +37,7 @@ use std::thread;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures_util::StreamExt as _;
 use futures_util::lock::Mutex as AsyncMutex;
+use pitagames_core::i18n::t;
 use pitagames_mods::release::Fetcher;
 use pitagames_stores::tools::{self, Registry, ToolReport};
 
@@ -54,18 +55,23 @@ pub fn next_run() -> u64 {
 /// One report from a running store-support worker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InstallEvent {
-    /// The run began; it will attempt these tools, in this order.
+    /// The run began; it will report on every pinned tool, in this order.
     Started { run: u64, tools: Vec<String> },
     /// A tool is being fetched and installed now.
     Installing { run: u64, tool: String },
     /// A tool landed, with its version, path and link.
     Installed { run: u64, report: ToolReport },
+    /// A pinned tool was already on disk, so nothing was fetched for it.
+    AlreadyInstalled { run: u64, tool: String, tag: String },
     /// A tool failed; the message is display-ready (the fetch or digest error).
     Failed {
         run: u64,
         tool: String,
         message: String,
     },
+    /// The run itself could not start (its worker thread failed); the message
+    /// is display-ready. A failure, never a silent no-op.
+    Errored { run: u64, message: String },
     /// The run is over; `failed` names the tools that did not install and
     /// `log` is the transcript, when one was written.
     Finished {
@@ -82,7 +88,9 @@ impl InstallEvent {
             Self::Started { run, .. }
             | Self::Installing { run, .. }
             | Self::Installed { run, .. }
+            | Self::AlreadyInstalled { run, .. }
             | Self::Failed { run, .. }
+            | Self::Errored { run, .. }
             | Self::Finished { run, .. } => *run,
         }
     }
@@ -93,6 +101,8 @@ impl InstallEvent {
 pub enum ToolVerdict {
     /// The tool installed; the pinned tag that landed.
     Installed { tool: String, tag: String },
+    /// The pinned tool was already on disk, so the run left it alone.
+    AlreadyInstalled { tool: String, tag: String },
     /// The tool could not be installed; the reason is display-ready.
     Failed { tool: String, message: String },
 }
@@ -101,20 +111,37 @@ impl ToolVerdict {
     /// The tool's registry name.
     pub fn tool(&self) -> &str {
         match self {
-            Self::Installed { tool, .. } | Self::Failed { tool, .. } => tool,
+            Self::Installed { tool, .. }
+            | Self::AlreadyInstalled { tool, .. }
+            | Self::Failed { tool, .. } => tool,
         }
     }
 
-    /// Whether the tool installed.
+    /// Whether the tool is present after this run — freshly installed or
+    /// already on disk.
     pub const fn installed(&self) -> bool {
+        matches!(self, Self::Installed { .. } | Self::AlreadyInstalled { .. })
+    }
+
+    /// Whether this run fetched and installed the tool (as opposed to finding
+    /// it already present).
+    pub const fn newly_installed(&self) -> bool {
         matches!(self, Self::Installed { .. })
+    }
+
+    /// The pinned tag, for a tool that is installed.
+    pub fn tag(&self) -> Option<&str> {
+        match self {
+            Self::Installed { tag, .. } | Self::AlreadyInstalled { tag, .. } => Some(tag),
+            Self::Failed { .. } => None,
+        }
     }
 
     /// The failure message, when there is one.
     pub fn message(&self) -> Option<&str> {
         match self {
             Self::Failed { message, .. } => Some(message),
-            Self::Installed { .. } => None,
+            Self::Installed { .. } | Self::AlreadyInstalled { .. } => None,
         }
     }
 }
@@ -142,6 +169,8 @@ pub struct ToolsInstall {
     verdicts: Vec<ToolVerdict>,
     status: InstallStatus,
     log: Option<PathBuf>,
+    /// A run-level failure (the worker could not start); display-ready.
+    error: Option<String>,
 }
 
 impl ToolsInstall {
@@ -154,6 +183,7 @@ impl ToolsInstall {
             verdicts: Vec::new(),
             status: InstallStatus::Running,
             log: None,
+            error: None,
         }
     }
 
@@ -167,7 +197,7 @@ impl ToolsInstall {
         self.current.as_deref()
     }
 
-    /// The tools the run planned to attempt, in order (empty before `Started`).
+    /// The tools the run planned to report on, in order (empty before `Started`).
     pub fn planned(&self) -> &[String] {
         &self.planned
     }
@@ -186,14 +216,21 @@ impl ToolsInstall {
         self.log.as_deref()
     }
 
+    /// A run-level failure that no single tool can carry (the worker could not
+    /// start). Distinct from a tool's [`ToolVerdict::Failed`].
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     /// Fold one worker report in.
     ///
-    /// Returns whether this report completed the run with **something
+    /// Returns whether this report completed the run with **something newly
     /// installed** — the caller's cue to re-probe the store rows so the ones the
     /// run fixed read `ready` without a restart. A partial success still
     /// re-probes: the tools that landed are usable even when another failed. A
-    /// report for another run is ignored, so a finished run cannot colour a
-    /// later one.
+    /// run where every tool was already present does not re-probe, because
+    /// nothing changed. A report for another run is ignored, so a finished run
+    /// cannot colour a later one.
     pub fn apply(&mut self, event: &InstallEvent) -> bool {
         if event.run() != self.run {
             return false;
@@ -216,6 +253,14 @@ impl ToolsInstall {
                 });
                 false
             }
+            InstallEvent::AlreadyInstalled { tool, tag, .. } => {
+                self.current = None;
+                self.verdicts.push(ToolVerdict::AlreadyInstalled {
+                    tool: tool.clone(),
+                    tag: tag.clone(),
+                });
+                false
+            }
             InstallEvent::Failed { tool, message, .. } => {
                 self.current = None;
                 self.verdicts.push(ToolVerdict::Failed {
@@ -224,15 +269,23 @@ impl ToolsInstall {
                 });
                 false
             }
+            InstallEvent::Errored { message, .. } => {
+                self.current = None;
+                self.error = Some(message.clone());
+                self.status = InstallStatus::Failed;
+                false
+            }
             InstallEvent::Finished { failed, log, .. } => {
                 self.current = None;
                 self.log = log.clone();
-                self.status = if failed.is_empty() {
+                // A run-level error already failed the run; `Finished` must not
+                // wash it back to success.
+                self.status = if failed.is_empty() && self.error.is_none() {
                     InstallStatus::Succeeded
                 } else {
                     InstallStatus::Failed
                 };
-                self.verdicts.iter().any(ToolVerdict::installed)
+                self.verdicts.iter().any(ToolVerdict::newly_installed)
             }
         }
     }
@@ -308,13 +361,16 @@ pub fn spawn(
         });
 
     if let Err(error) = spawned {
-        // A thread that cannot start is a failed run, not a stuck button.
+        // A thread that cannot start is a visible failed run — with the reason
+        // and the retry the screen offers — never a silent no-op success
+        // (ADR-0033: a failed fetch is shown, not hidden).
+        let message = format!("{}: {error}", t("stores.tools_worker_failed"));
+        let _ = reporter.unbounded_send(InstallEvent::Errored { run, message });
         let _ = reporter.unbounded_send(InstallEvent::Finished {
             run,
             failed: Vec::new(),
             log: None,
         });
-        eprintln!("[pitagames] store-tools worker could not start: {error}");
     }
 }
 
@@ -327,12 +383,10 @@ fn run_install(
     log_dir: Option<&Path>,
     events: &UnboundedSender<InstallEvent>,
 ) {
-    // Each candidate arrives with its pin, so there is no name lookup here.
-    let pending = tools::available(dir, registry);
-    let planned: Vec<String> = pending
-        .iter()
-        .map(|(state, _)| state.tool.clone())
-        .collect();
+    // Every pinned tool is reported on, so the verdict list reads "per tool";
+    // the ones already on disk are summarised without a fetch.
+    let states = tools::status(dir, registry);
+    let planned: Vec<String> = states.iter().map(|state| state.tool.clone()).collect();
     let _ = events.unbounded_send(InstallEvent::Started {
         run,
         tools: planned,
@@ -341,7 +395,21 @@ fn run_install(
     let mut lines: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
-    for (state, pin) in pending {
+    for state in states {
+        if state.installed {
+            lines.push(format!("already installed {} {}", state.program, state.tag));
+            let _ = events.unbounded_send(InstallEvent::AlreadyInstalled {
+                run,
+                tool: state.tool,
+                tag: state.tag,
+            });
+            continue;
+        }
+
+        // A missing state always has a pin in the registry it was built from.
+        let Some(pin) = registry.get(&state.tool) else {
+            continue;
+        };
         let _ = events.unbounded_send(InstallEvent::Installing {
             run,
             tool: state.tool.clone(),
@@ -503,6 +571,61 @@ mod tests {
         assert_eq!(state.status(), &InstallStatus::Succeeded);
         assert!(state.verdicts().is_empty());
         assert!(state.log().is_none());
+    }
+
+    #[test]
+    fn an_already_installed_tool_still_gets_a_verdict() {
+        let mut state = ToolsInstall::new(RUN);
+        state.apply(&InstallEvent::Started {
+            run: RUN,
+            tools: vec!["legendary".into()],
+        });
+        state.apply(&InstallEvent::AlreadyInstalled {
+            run: RUN,
+            tool: "legendary".into(),
+            tag: "0.21.1".into(),
+        });
+
+        let reprobe = state.apply(&InstallEvent::Finished {
+            run: RUN,
+            failed: Vec::new(),
+            log: None,
+        });
+
+        assert_eq!(state.status(), &InstallStatus::Succeeded);
+        assert!(state.verdicts()[0].installed(), "it is present");
+        assert!(
+            !state.verdicts()[0].newly_installed(),
+            "but this run fetched nothing"
+        );
+        assert_eq!(state.verdicts()[0].tag(), Some("0.21.1"));
+        assert!(!reprobe, "nothing changed, so no re-probe");
+    }
+
+    #[test]
+    fn a_worker_that_cannot_start_is_a_visible_failure() {
+        let mut state = ToolsInstall::new(RUN);
+        state.apply(&InstallEvent::Errored {
+            run: RUN,
+            message: "the worker could not start: resource unavailable".into(),
+        });
+        let reprobe = state.apply(&InstallEvent::Finished {
+            run: RUN,
+            failed: Vec::new(),
+            log: None,
+        });
+
+        assert_eq!(
+            state.status(),
+            &InstallStatus::Failed,
+            "a start failure is a failure, not a no-op success"
+        );
+        assert_eq!(
+            state.error(),
+            Some("the worker could not start: resource unavailable")
+        );
+        assert!(!state.running());
+        assert!(!reprobe);
     }
 
     #[test]
@@ -677,6 +800,59 @@ mod tests {
         let text = std::fs::read_to_string(log).unwrap();
         assert!(text.contains("installing legendary-bin 0.21.1"), "{text}");
         assert!(text.contains("installed nile-bin v1.2.0"), "{text}");
+    }
+
+    /// Write the pinned version's binary for `tool` under `dir`, executable.
+    fn install_script(dir: &Path, tool: &str, tag: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let versioned = dir.join(tool).join(tag);
+        std::fs::create_dir_all(&versioned).unwrap();
+        let path = versioned.join(format!("{tool}-bin"));
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+    }
+
+    #[test]
+    fn the_worker_reports_a_line_for_every_pinned_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let legendary = b"#!/bin/sh\necho legendary\n".to_vec();
+        let nile = b"#!/bin/sh\necho nile\n".to_vec();
+        let legendary_pin = pin_for("legendary", "0.21.1", &legendary);
+        let nile_pin = pin_for("nile", "v1.2.0", &nile);
+
+        // The pinned legendary is already on disk, so only nile is fetched.
+        install_script(dir.path(), "legendary", "0.21.1");
+
+        // A fetcher with no entry for legendary's release: if the run consulted
+        // it for an already-present tool, this test would fail.
+        let fetcher = fetcher_for(&nile_pin, nile.clone());
+
+        let registry = Registry {
+            tools: vec![legendary_pin.clone(), nile_pin.clone()],
+        };
+        let run = next_run();
+        let (events, mut receiver) = unbounded();
+        spawn(
+            run,
+            dir.path().to_path_buf(),
+            registry,
+            Box::new(fetcher),
+            None,
+            events,
+        );
+        let state = drive(run, &mut receiver);
+
+        assert_eq!(state.status(), &InstallStatus::Succeeded);
+        assert_eq!(state.verdicts().len(), 2, "a verdict per pinned tool");
+        assert_eq!(state.verdicts()[0].tool(), "legendary");
+        assert!(
+            !state.verdicts()[0].newly_installed(),
+            "legendary was already present and left alone"
+        );
+        assert!(state.verdicts()[1].newly_installed(), "nile was fetched");
     }
 
     #[test]
