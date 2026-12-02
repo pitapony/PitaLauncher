@@ -5400,8 +5400,8 @@ fn epic(args: &[String]) -> Result<()> {
 
 fn epic_status(backend: &Epic, parsed: &StoreArgs) -> Result<()> {
     expect_positionals(parsed, 1)?;
-    let status = backend.status(None);
     let options = store_options(parsed, false);
+    let status = backend.status(options.path());
 
     let mut version = None;
     let mut account = None;
@@ -5728,8 +5728,8 @@ fn amazon(args: &[String]) -> Result<()> {
 
 fn amazon_status(backend: &Amazon, parsed: &StoreArgs) -> Result<()> {
     expect_positionals(parsed, 1)?;
-    let status = backend.status(None);
     let options = store_options(parsed, false);
+    let status = backend.status(options.path());
 
     let mut version = None;
     let mut account = None;
@@ -6053,9 +6053,9 @@ fn gog_backend(parsed: &StoreArgs) -> Gog {
 
 fn gog_status(backend: &Gog, parsed: &StoreArgs) -> Result<()> {
     expect_positionals(parsed, 1)?;
-    let library = backend.library_status(None);
-    let game = backend.game_status(None);
     let options = store_options(parsed, false);
+    let library = backend.library_status(options.path());
+    let game = backend.game_status(options.path());
 
     let mut version = None;
     let mut account = None;
@@ -10978,6 +10978,18 @@ mod tests {
         );
         assert_eq!(prepared.spec.args[launch_at + 2], "1207658930");
 
+        // The store client carries the managed store-tool PATH, and the
+        // diagnostic renders it in front of the command.
+        assert!(
+            prepared.env_map().contains_key("PATH"),
+            "the client launch carries the managed PATH"
+        );
+        assert!(
+            prepared.render().contains("PATH="),
+            "the launch diagnostic shows the managed PATH: {}",
+            prepared.render()
+        );
+
         // The whole command renders without starting anything.
         launch(&args(true)).unwrap();
     }
@@ -12022,6 +12034,37 @@ mod tests {
             program,
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn a_store_status_probe_resolves_the_managed_tool() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = tempfile::tempdir().unwrap();
+        let bin = data.path().join("pitagames").join("tools").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("legendary");
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&program, permissions).unwrap();
+
+        // The per-store `status` probes through the same PATH its run builds.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = ENV_LOCK.lock().unwrap();
+        // SAFETY: serialized by `ENV_LOCK`; no other cli test mutates the env.
+        unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };
+        let parsed = parse_store_args(&["status".to_string()], StoreCli::Epic).unwrap();
+        let options = store_options(&parsed, false);
+        let status = Epic::new().status(options.path());
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        drop(guard);
+
+        assert!(
+            status.is_ready(),
+            "the managed copy resolves for `epic status`"
+        );
+        assert_eq!(status.path(), Some(program.as_path()));
     }
 
     #[test]

@@ -152,8 +152,10 @@ impl StoreStatusReport {
     /// already fills `owned`/`installed`; `list` refreshes them from the two
     /// listings instead.
     pub fn epic(backend: &Epic, options: &CliOptions, list: bool) -> Self {
-        let path = options.env.get("PATH").map(String::as_str);
-        let mut report = Self::new(Store::Epic, vec![CliTool::probe(backend.program(), path)]);
+        let mut report = Self::new(
+            Store::Epic,
+            vec![CliTool::probe(backend.program(), options.path())],
+        );
         if !report.tools[0].is_ready() {
             return report;
         }
@@ -195,8 +197,10 @@ impl StoreStatusReport {
     /// `auth --status` has no counts, so `owned`/`installed` stay `None`
     /// unless the caller asks for the listings with `list`.
     pub fn amazon(backend: &Amazon, options: &CliOptions, list: bool) -> Self {
-        let path = options.env.get("PATH").map(String::as_str);
-        let mut report = Self::new(Store::Amazon, vec![CliTool::probe(backend.program(), path)]);
+        let mut report = Self::new(
+            Store::Amazon,
+            vec![CliTool::probe(backend.program(), options.path())],
+        );
         if !report.tools[0].is_ready() {
             return report;
         }
@@ -236,12 +240,11 @@ impl StoreStatusReport {
     /// GOG's row: two tools, `lgogdownloader` for the library and `gogdl` for
     /// games. `gogdl` has no installed listing, so `installed` stays `None`.
     pub fn gog(backend: &Gog, options: &CliOptions, list: bool) -> Self {
-        let path = options.env.get("PATH").map(String::as_str);
         let mut report = Self::new(
             Store::Gog,
             vec![
-                CliTool::probe(&backend.library_spec().program, path),
-                CliTool::probe(&backend.game_spec().program, path),
+                CliTool::probe(&backend.library_spec().program, options.path()),
+                CliTool::probe(&backend.game_spec().program, options.path()),
             ],
         );
         if !report.tools[0].is_ready() {
@@ -522,31 +525,47 @@ mod tests {
     fn the_path_order_picks_the_managed_copy() {
         use std::collections::BTreeMap;
 
-        let managed = tempfile::tempdir().unwrap();
+        // The managed copy lives where `bin_dir()` looks; a system copy lives
+        // elsewhere. Both answer as `legendary`.
+        let data = tempfile::tempdir().unwrap();
+        let bin = data.path().join("pitagames").join("tools").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let managed_cli = script(&bin, "legendary", "#!/bin/sh\nexit 0\n");
+
         let system = tempfile::tempdir().unwrap();
-        let managed_cli = script(managed.path(), "legendary", "#!/bin/sh\nexit 0\n");
         let system_cli = script(system.path(), "legendary", "#!/bin/sh\nexit 0\n");
 
-        let with_path = |value: String| CliOptions {
-            env: BTreeMap::from([("PATH".to_string(), value)]),
-            ..options()
-        };
+        let guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        // SAFETY: only the tests under this lock touch the XDG variables.
+        unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };
 
-        // Both exist: the managed copy is first, so it is the one chosen.
-        let both = with_path(format!(
-            "{}:{}",
-            managed.path().display(),
-            system.path().display()
-        ));
+        // Store options are built with the managed bin prepended to the system
+        // PATH; the managed copy is first, so it is the one chosen.
+        let both = CliOptions {
+            env: BTreeMap::from([("PATH".to_string(), system.path().display().to_string())]),
+            ..options()
+        }
+        .with_store_tools();
         let report = StoreStatusReport::epic(&Epic::new(), &both, false);
         assert!(report.tools[0].is_ready());
-        assert_eq!(report.tools[0].path(), Some(managed_cli.as_path()));
+        assert_eq!(
+            report.tools[0].path(),
+            Some(managed_cli.as_path()),
+            "the managed copy wins by PATH order: {}",
+            both.env["PATH"]
+        );
 
         // A system copy alone still reports the store ready.
-        let system_only = with_path(system.path().display().to_string());
+        let system_only = CliOptions {
+            env: BTreeMap::from([("PATH".to_string(), system.path().display().to_string())]),
+            ..options()
+        };
         let report = StoreStatusReport::epic(&Epic::new(), &system_only, false);
         assert!(report.tools[0].is_ready());
         assert_eq!(report.tools[0].path(), Some(system_cli.as_path()));
+
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        drop(guard);
     }
 
     #[test]

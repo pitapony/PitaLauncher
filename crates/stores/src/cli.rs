@@ -392,6 +392,9 @@ impl StoreStatus {
     }
 }
 
+/// The environment variable every store program is resolved through.
+pub const PATH: &str = "PATH";
+
 /// Per-run driver settings.
 #[derive(Debug, Clone)]
 pub struct CliOptions {
@@ -431,6 +434,13 @@ impl CliOptions {
         }
     }
 
+    /// The `PATH` this run resolves programs through, when it overrides the
+    /// inherited one (the managed store tools are prepended by
+    /// [`with_store_tools`](Self::with_store_tools)).
+    pub fn path(&self) -> Option<&str> {
+        self.env.get(PATH).map(String::as_str)
+    }
+
     /// Put the managed store tools' `bin/` directory at the front of this run's
     /// `PATH` (see [`effective_path`]).
     ///
@@ -443,13 +453,23 @@ impl CliOptions {
     pub fn with_store_tools(mut self) -> Self {
         let inherited = self
             .env
-            .get("PATH")
+            .get(PATH)
             .cloned()
-            .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+            .unwrap_or_else(|| std::env::var(PATH).unwrap_or_default());
         self.env
-            .insert("PATH".to_string(), effective_path(&inherited));
+            .insert(PATH.to_string(), effective_path(&inherited));
         self
     }
+}
+
+/// The effective store `PATH` for the current process: the managed tools'
+/// `bin/` directory first, then the inherited `PATH` (see [`effective_path`]).
+///
+/// This is what a store-client game launch carries, so a fetched `gogdl`/`nile`
+/// resolves when the launcher starts a game by id, not only when a backend
+/// probes or runs it.
+pub(crate) fn store_path() -> String {
+    effective_path(&std::env::var(PATH).unwrap_or_default())
 }
 
 /// The `PATH` a store run should use: the managed tools' `bin/` directory first,
@@ -457,13 +477,14 @@ impl CliOptions {
 ///
 /// `<data>/pitagames/tools/bin` is [`crate::tools::bin_dir`], the one stable
 /// entry the install pipeline exposes a fetched tool through. Prepending it is
-/// the whole of the resolution seam: [`crate::status`]'s probe and the store
-/// backends both resolve bare program names through the `PATH` this feeds into
-/// [`CliOptions`], so no second resolution path exists.
+/// the whole of the resolution seam: the status probe, the store backends, and
+/// the store-client game launch all resolve bare program names through the
+/// `PATH` this feeds into, so a fetched tool works everywhere a system copy
+/// does.
 ///
 /// The inherited `PATH` is returned unchanged when there is no managed
 /// directory (no data dir), so a system/AUR copy stands on its own.
-pub fn effective_path(inherited: &str) -> String {
+fn effective_path(inherited: &str) -> String {
     let Some(managed) = crate::tools::bin_dir() else {
         return inherited.to_string();
     };
@@ -704,7 +725,7 @@ impl CliHandle {
         label: &str,
         options: &CliOptions,
     ) -> Result<Self, CliError> {
-        let program = resolve_program(program, options.env.get("PATH").map(String::as_str))?;
+        let program = resolve_program(program, options.path())?;
         let log_path = create_log_path(options, &program, label)?;
         let log_file = match &log_path {
             Some(path) => Some(fs::File::create(path).map_err(|source| CliError::Log {
