@@ -11,13 +11,10 @@
 //! this screen types an account password or holds a token — the CLI does that,
 //! and this is only the PTY in front of it.
 
-use std::rc::Rc;
 use std::thread;
 
 use dioxus::prelude::*;
-use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use futures_util::StreamExt as _;
-use futures_util::lock::Mutex as AsyncMutex;
+use futures_channel::mpsc::UnboundedSender;
 use pitagames_core::Store;
 use pitagames_core::i18n::t;
 use pitagames_net::HttpFetcher;
@@ -28,6 +25,7 @@ use pitagames_stores::tools as store_tools;
 
 use crate::View;
 use crate::auth;
+use crate::channel::Channel;
 use crate::copy::CopyButton;
 use crate::focus::{self, ActionChannel};
 use crate::library::Library;
@@ -43,42 +41,6 @@ type ProbeReply = (bool, Vec<StoreStatusReport>);
 
 /// A finished library sync: what each store's CLI reported.
 type SyncReply = Vec<(Store, StoreLibrary)>;
-
-/// The render-side end of a worker channel.
-///
-/// Cloning shares one receiver. `use_hook` needs a `Clone` value and an
-/// `UnboundedReceiver` is not one, so the receiver sits behind an async mutex,
-/// exactly like the activation channel.
-struct Channel<T> {
-    sender: UnboundedSender<T>,
-    receiver: Rc<AsyncMutex<Option<UnboundedReceiver<T>>>>,
-}
-
-impl<T> Clone for Channel<T> {
-    fn clone(&self) -> Self {
-        Self {
-            sender: self.sender.clone(),
-            receiver: Rc::clone(&self.receiver),
-        }
-    }
-}
-
-impl<T> Channel<T> {
-    fn new() -> Self {
-        let (sender, receiver) = unbounded();
-        Self {
-            sender,
-            receiver: Rc::new(AsyncMutex::new(Some(receiver))),
-        }
-    }
-
-    /// Wait for the next result; `None` once the channel closes.
-    async fn next(&self) -> Option<T> {
-        let mut slot = self.receiver.lock().await;
-        let receiver = slot.as_mut()?;
-        receiver.next().await
-    }
-}
 
 /// The CLI options the status probe and the library sync use: transcripts under
 /// the data dir, ordinary timeouts, and the managed store tools on `PATH`.
@@ -185,7 +147,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
         let drain = drain_probes.clone();
         let starter = drain_probes.clone();
         async move {
-            start_probe(starter.sender.clone(), false);
+            start_probe(starter.sender(), false);
             while let Some((list, reports)) = drain.next().await {
                 rows.set(Some(reports));
                 counts.set(list);
@@ -260,7 +222,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
 
                 if stored_session {
                     pending.set(true);
-                    start_probe(reprobe.sender.clone(), false);
+                    start_probe(reprobe.sender(), false);
                 }
                 if finished {
                     // Drops the input handle, which stops the run's typing
@@ -289,7 +251,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                 };
                 if reprobe_needed {
                     pending.set(true);
-                    start_probe(reprobe.sender.clone(), counts());
+                    start_probe(reprobe.sender(), counts());
                 }
             }
         }
@@ -369,18 +331,18 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                     Action::Confirm => match screen_focus.index() {
                         Some(0) => {
                             pending.set(true);
-                            start_probe(probes.sender.clone(), counts());
+                            start_probe(probes.sender(), counts());
                         }
                         Some(1) => {
                             let next = !counts();
                             pending.set(true);
-                            start_probe(probes.sender.clone(), next);
+                            start_probe(probes.sender(), next);
                         }
                         Some(2) => {
                             syncing.set(true);
                             sync_message.set(String::new());
                             sync_problems.set(Vec::new());
-                            start_sync(syncs.sender.clone());
+                            start_sync(syncs.sender());
                         }
                         Some(3) => {
                             // Guard exactly as the button is guarded: a second
@@ -456,7 +418,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                     disabled: is_pending,
                     onclick: move |_| {
                         pending.set(true);
-                        start_probe(refresh_probes.sender.clone(), show_counts);
+                        start_probe(refresh_probes.sender(), show_counts);
                     },
                     style: "{action_style(!is_pending)}{refresh_ring}",
                     {t("action.refresh")}
@@ -466,7 +428,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                     onclick: move |_| {
                         let next = !show_counts;
                         pending.set(true);
-                        start_probe(counts_probes.sender.clone(), next);
+                        start_probe(counts_probes.sender(), next);
                     },
                     style: "{action_style(!is_pending)}{counts_ring}",
                     {if show_counts { t("stores.hide_counts") } else { t("stores.show_counts") }}
@@ -477,7 +439,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                         syncing.set(true);
                         sync_message.set(String::new());
                         sync_problems.set(Vec::new());
-                        start_sync(sync_starter.sender.clone());
+                        start_sync(sync_starter.sender());
                     },
                     style: "{action_style(!is_syncing)}{sync_ring}",
                     {t("stores.sync")}
@@ -794,14 +756,14 @@ fn start_tools_install(
     tools_notice.set(String::new());
     let run = tools_install::next_run();
     tools_state.set(Some(ToolsInstall::new(run)));
-    tools_install::spawn(
+    tools_install::spawn(tools_install::InstallRequest {
         run,
         dir,
         registry,
-        Box::new(HttpFetcher::new()),
-        pitagames_core::paths::logs_dir(),
-        channel.sender(),
-    );
+        fetcher: Box::new(HttpFetcher::new()),
+        log_dir: pitagames_core::paths::logs_dir(),
+        events: channel.sender(),
+    });
 }
 
 /// The display line for one tool's verdict, and whether it succeeded.

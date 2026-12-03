@@ -23,16 +23,17 @@
 //! user closed cannot colour the one they opened afterwards.
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 
-use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use futures_util::StreamExt as _;
-use futures_util::lock::Mutex as AsyncMutex;
+use futures_channel::mpsc::UnboundedSender;
+
+use crate::channel::{Channel, RunEvent};
+
+pub use crate::channel::next_run;
 
 /// How often the writer thread checks for typed input; also how long it can take
 /// to notice that the window closed the terminal.
@@ -41,17 +42,6 @@ const INPUT_POLL: Duration = Duration::from_millis(100);
 /// How many lines the terminal keeps. A run prints a handful, but a process that
 /// decides to chatter must not grow the window without bound.
 const MAX_LINES: usize = 500;
-
-/// Which run the next [`spawn`] starts.
-///
-/// A run's id rides on every event, so a report from a terminal the user closed
-/// cannot be folded into the one they opened afterwards.
-static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
-
-/// The id [`spawn`] will hand to the next run.
-pub fn next_run() -> u64 {
-    NEXT_RUN.fetch_add(1, Ordering::SeqCst)
-}
 
 /// One step of a run, as the driver classifies it.
 ///
@@ -97,14 +87,15 @@ pub enum TerminalEvent {
     },
 }
 
-impl TerminalEvent {
-    /// The run this report belongs to.
-    pub const fn run(&self) -> u64 {
+impl RunEvent for TerminalEvent {
+    fn run(&self) -> u64 {
         match self {
             Self::Line { run, .. } | Self::Prompt { run, .. } | Self::Finished { run, .. } => *run,
         }
     }
+}
 
+impl TerminalEvent {
     /// Whether this is the run's last report.
     pub const fn is_finished(&self) -> bool {
         matches!(self, Self::Finished { .. })
@@ -385,46 +376,14 @@ pub fn spawn(
 
 /// The window's end of the terminal event channel.
 ///
-/// The same shape as [`crate::store_installs::InstallChannel`]: one drain future
-/// owns the receiver, behind an async mutex because `use_hook` needs a `Clone`.
-#[derive(Clone)]
-pub struct TerminalChannel {
-    sender: UnboundedSender<TerminalEvent>,
-    receiver: Rc<AsyncMutex<Option<UnboundedReceiver<TerminalEvent>>>>,
-}
-
-impl TerminalChannel {
-    pub fn new() -> Self {
-        let (sender, receiver) = unbounded();
-        Self {
-            sender,
-            receiver: Rc::new(AsyncMutex::new(Some(receiver))),
-        }
-    }
-
-    /// A sender for the terminal's starter.
-    pub fn sender(&self) -> UnboundedSender<TerminalEvent> {
-        self.sender.clone()
-    }
-
-    /// Wait for the next report; `None` once the channel closes.
-    pub async fn next(&self) -> Option<TerminalEvent> {
-        let mut slot = self.receiver.lock().await;
-        let receiver = slot.as_mut()?;
-        receiver.next().await
-    }
-}
-
-impl Default for TerminalChannel {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// It is the shared [`Channel`]: one drain future owns the receiver, behind an
+/// async mutex because `use_hook` needs a `Clone`.
+pub type TerminalChannel = Channel<TerminalEvent>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_channel::mpsc::TryRecvError;
+    use futures_channel::mpsc::{TryRecvError, UnboundedReceiver, unbounded};
     use std::collections::VecDeque;
     use std::sync::Condvar;
     use std::sync::Mutex;

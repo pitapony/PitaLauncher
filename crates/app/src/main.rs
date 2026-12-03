@@ -44,6 +44,7 @@ mod activation;
 mod anticheat;
 mod art;
 mod auth;
+mod channel;
 mod context;
 mod controls;
 mod copy;

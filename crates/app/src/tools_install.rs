@@ -30,27 +30,16 @@
 //! [ADR-0033]: docs/adr/0033-store-tools-fetched-on-demand.md
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
-use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use futures_util::StreamExt as _;
-use futures_util::lock::Mutex as AsyncMutex;
+use futures_channel::mpsc::UnboundedSender;
 use pitagames_core::i18n::t;
 use pitagames_mods::release::Fetcher;
 use pitagames_stores::tools::{self, Registry, ToolReport};
 
-/// Which run the next [`spawn`] starts.
-///
-/// A run's id rides on every event, so a report from a run the user finished
-/// before starting another cannot colour the one they are watching now.
-static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+use crate::channel::{Channel, RunEvent};
 
-/// The id [`spawn`] will hand to the next run.
-pub fn next_run() -> u64 {
-    NEXT_RUN.fetch_add(1, Ordering::SeqCst)
-}
+pub use crate::channel::next_run;
 
 /// One report from a running store-support worker.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,9 +70,8 @@ pub enum InstallEvent {
     },
 }
 
-impl InstallEvent {
-    /// The run this report belongs to.
-    pub const fn run(&self) -> u64 {
+impl RunEvent for InstallEvent {
+    fn run(&self) -> u64 {
         match self {
             Self::Started { run, .. }
             | Self::Installing { run, .. }
@@ -293,42 +281,25 @@ impl ToolsInstall {
 
 /// The window's end of the store-support event channel.
 ///
-/// The same shape as [`crate::store_installs::InstallChannel`] and
-/// [`crate::terminal::TerminalChannel`]: one drain future owns the receiver,
-/// behind an async mutex because `use_hook` needs a `Clone` value and an
+/// It is the shared [`Channel`]: one drain future owns the receiver, behind an
+/// async mutex because `use_hook` needs a `Clone` value and an
 /// `UnboundedReceiver` is not one.
-#[derive(Clone)]
-pub struct InstallChannel {
-    sender: UnboundedSender<InstallEvent>,
-    receiver: Rc<AsyncMutex<Option<UnboundedReceiver<InstallEvent>>>>,
-}
+pub type InstallChannel = Channel<InstallEvent>;
 
-impl InstallChannel {
-    pub fn new() -> Self {
-        let (sender, receiver) = unbounded();
-        Self {
-            sender,
-            receiver: Rc::new(AsyncMutex::new(Some(receiver))),
-        }
-    }
-
-    /// A sender for the starter; [`spawn`] takes one per run.
-    pub fn sender(&self) -> UnboundedSender<InstallEvent> {
-        self.sender.clone()
-    }
-
-    /// Wait for the next worker report; `None` once the channel closes.
-    pub async fn next(&self) -> Option<InstallEvent> {
-        let mut slot = self.receiver.lock().await;
-        let receiver = slot.as_mut()?;
-        receiver.next().await
-    }
-}
-
-impl Default for InstallChannel {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Everything one store-support install run needs.
+pub struct InstallRequest {
+    /// The run id the worker tags its events with.
+    pub run: u64,
+    /// Where the pinned tools are fetched and installed.
+    pub dir: PathBuf,
+    /// The pins to attempt, in order.
+    pub registry: Registry,
+    /// The HTTP client that fetches each release; tests inject a fixture.
+    pub fetcher: Box<dyn Fetcher + Send + Sync>,
+    /// Where the run's transcript is written; `None` writes none.
+    pub log_dir: Option<PathBuf>,
+    /// The channel the worker reports through.
+    pub events: UnboundedSender<InstallEvent>,
 }
 
 /// Fetch, verify and install every pinned tool that is not on disk yet.
@@ -338,14 +309,15 @@ impl Default for InstallChannel {
 /// progress event and then a verdict, and the run always ends with a `Finished`
 /// event so the screen cannot stick on `installing…`. The fetcher is the
 /// production HTTP client in the app; tests inject a fixture.
-pub fn spawn(
-    run: u64,
-    dir: PathBuf,
-    registry: Registry,
-    fetcher: Box<dyn Fetcher + Send + Sync>,
-    log_dir: Option<PathBuf>,
-    events: UnboundedSender<InstallEvent>,
-) {
+pub fn spawn(request: InstallRequest) {
+    let InstallRequest {
+        run,
+        dir,
+        registry,
+        fetcher,
+        log_dir,
+        events,
+    } = request;
     let reporter = events.clone();
     let spawned = thread::Builder::new()
         .name("pitagames-store-tools".to_string())
@@ -462,7 +434,7 @@ fn write_transcript(dir: &Path, run: u64, lines: &[String]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_channel::mpsc::{TryRecvError, UnboundedReceiver};
+    use futures_channel::mpsc::{TryRecvError, UnboundedReceiver, unbounded};
     use pitagames_mods::release::{MapFetcher, ReleaseSource, sha256_hex};
     use std::time::{Duration, Instant};
 
@@ -778,14 +750,14 @@ mod tests {
         };
         let run = next_run();
         let (events, mut receiver) = unbounded();
-        spawn(
+        spawn(InstallRequest {
             run,
-            dir.path().to_path_buf(),
+            dir: dir.path().to_path_buf(),
             registry,
-            Box::new(fetcher),
-            Some(logs.path().to_path_buf()),
+            fetcher: Box::new(fetcher),
+            log_dir: Some(logs.path().to_path_buf()),
             events,
-        );
+        });
         let state = drive(run, &mut receiver);
 
         assert_eq!(state.status(), &InstallStatus::Succeeded);
@@ -835,14 +807,14 @@ mod tests {
         };
         let run = next_run();
         let (events, mut receiver) = unbounded();
-        spawn(
+        spawn(InstallRequest {
             run,
-            dir.path().to_path_buf(),
+            dir: dir.path().to_path_buf(),
             registry,
-            Box::new(fetcher),
-            None,
+            fetcher: Box::new(fetcher),
+            log_dir: None,
             events,
-        );
+        });
         let state = drive(run, &mut receiver);
 
         assert_eq!(state.status(), &InstallStatus::Succeeded);
@@ -868,14 +840,14 @@ mod tests {
         };
         let run = next_run();
         let (events, mut receiver) = unbounded();
-        spawn(
+        spawn(InstallRequest {
             run,
-            dir.path().to_path_buf(),
+            dir: dir.path().to_path_buf(),
             registry,
-            Box::new(fetcher),
-            None,
+            fetcher: Box::new(fetcher),
+            log_dir: None,
             events,
-        );
+        });
         let state = drive(run, &mut receiver);
 
         assert_eq!(state.status(), &InstallStatus::Failed);
