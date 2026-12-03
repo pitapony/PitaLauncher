@@ -109,13 +109,17 @@ pub struct Registry {
 
 impl Registry {
     /// Parse a registry document.
+    ///
+    /// Wraps [`registry::parse_validated`], not the non-validating `parse`, so a
+    /// direct parse still checks every digest at this boundary (ADR-0024) — the
+    /// same wrapper HelixSR and the DLSSNR backends use.
     pub fn parse(text: &str) -> Result<Self, RegistryError> {
-        registry::parse(text)
+        registry::parse_validated(text)
     }
 
-    /// Read a registry from a file.
+    /// Read a registry from a file, validating every digest as it loads.
     pub fn load(path: &Path) -> Result<Self, RegistryError> {
-        registry::load(path)
+        registry::load_validated(path)
     }
 
     /// The shipped registry.
@@ -130,7 +134,8 @@ impl Registry {
     ///
     /// A user pin with the same `name` replaces the shipped one (so a user can
     /// move a build to a newer release without waiting for a PitaGames update);
-    /// a new name is added. A missing user file is not an error.
+    /// a new name is added. A missing user file is not an error. The merged
+    /// result is validated, like [`Self::parse`].
     pub fn effective(user_path: Option<&Path>) -> Result<Self, RegistryError> {
         registry::effective(SHIPPED, user_path)
     }

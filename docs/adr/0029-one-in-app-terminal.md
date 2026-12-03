@@ -24,6 +24,9 @@ caller of it:
   drive. `TerminalEvent::{Line,Prompt,Finished}` is run-id tagged;
   `Terminal::apply` ignores another run's report and returns whether the run
   completed **successfully** (the caller's cue to act on a win).
+  *(Update, ticket #74: `TerminalChannel` and `next_run` now live in
+  `app::channel`, the one shared worker-event primitive every background worker
+  uses; `app::terminal` re-exports both. The decision is unchanged.)*
 - **`TerminalDriver`** is the seam: `next_step -> Result<Option<TerminalStep>, _>`,
   `answer`, `cancel`, `finish -> Result<TerminalOutcome, _>`. A store CLI, an
   installer, or a fixture implements it.

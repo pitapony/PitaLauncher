@@ -132,11 +132,16 @@ impl Registry {
     /// Digests are normalised to lowercase as they load, so the stored value is
     /// canonical (a pin's `sha256` is documented as lowercase hex). Validation
     /// is [`validate`](Self::validate)'s job, so a malformed digest still parses.
+    ///
+    /// Kept deliberately, unlike Proton/HelixSR/DLSSNR: this registry exposes its
+    /// site-specific `validate_pin` rule (the empty-required-field check) through
+    /// a separate public [`validate`](Self::validate), and the production entry
+    /// point [`effective`](Self::effective) still validates at the boundary.
     pub fn parse(text: &str) -> Result<Self, RegistryError> {
         registry::parse(text)
     }
 
-    /// Read a registry from a file.
+    /// Read a registry from a file (non-validating, like [`parse`](Self::parse)).
     pub fn load(path: &Path) -> Result<Self, RegistryError> {
         registry::load(path)
     }

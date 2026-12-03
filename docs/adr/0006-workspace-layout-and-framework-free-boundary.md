@@ -16,6 +16,9 @@ a machine with no display — this host, and CI.
 
 - **One workspace, twelve crates:** `core`, `db`, `stores`, `platform`, `mods`,
   `metadata`, `art`, `secrets`, `input`, `app`, `shim`, `cli`.
+  *(Update, 2026-12-02: the dev/test-only `testkit` crate was added — shared test
+  fixtures, wired in as a `[dev-dependencies]` entry and never in a shipped
+  binary. The twelve shipped crates are unchanged.)*
 - **Only `crates/app` may use Dioxus/RSX.** `core`, `db`, `stores`, `art`,
   `platform`, `mods`, `metadata`, `input`, `shim` and `cli` stay framework-free —
   zero Dioxus types, no JS navigation, no DOM focus, no `localStorage`. The same
