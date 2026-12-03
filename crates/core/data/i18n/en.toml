@@ -285,12 +285,13 @@
 "detail.relocate_placeholder" = "Path to the game's folder"
 "detail.relocate_use" = "Use this folder"
 "detail.relocate_osk_title" = "Install folder"
+"detail.relocate_needs_install" = "Install this game before locating its folder."
+"detail.relocate_steam_owned" = "Steam manages its own library folders."
 "detail.relocate_empty" = "Enter the folder the game now lives in."
 "detail.relocate_missing" = "No folder found at {path}"
 "detail.relocate_not_dir" = "Not a folder: {path}"
 "detail.relocate_ok" = "Now using {path}"
 "detail.relocate_same" = "Already using {path}"
-"detail.relocate_unavailable" = "Locating a folder needs the library to be loaded."
 "detail.relocate_no_db" = "Could not save the new install folder: the database is unavailable."
 
 # -- The library filter ----------------------------------------------------

@@ -1,92 +1,69 @@
-//! Per-game relocate: point one game at the folder it now lives in.
+//! The detail page's relocate view state, its user-facing copy, and the model
+//! it drives.
 //!
-//! When a user moves a game's folder, they re-point that one game at its new
-//! location from its detail page. Nothing is downloaded again and no full
-//! library re-sync runs: only the game's recorded `install_dir` changes, and
-//! launch and verify already prefer a recorded directory over one re-derived
-//! from the store listing.
-//!
-//! This module is the pure seam — the folder validation and the row update —
-//! exactly as [`crate::storage_section`] is for the Games storage setting. The
-//! Dioxus page ([`crate::detail`]) only renders the field and the button, and
-//! the on-screen keyboard supplies the typing; nothing here touches Dioxus, so
-//! the whole model is unit-tested without a webview.
+//! The folder validation and the row update live in [`pitagames_core::relocate`]
+//! — framework-free and shared, so the store planner's tests drive the very same
+//! code. This module adds the two things that are *view* concerns: the copy the
+//! page prints for a refusal ([`error_message`]) and the state the page holds,
+//! the path being typed plus the last verdict, bundled as [`RelocateForm`] so
+//! the screen owns one signal, not three.
 
-use std::path::PathBuf;
-
-use pitagames_core::Game;
 use pitagames_core::i18n::t;
 
-/// Why a typed folder cannot become a game's install directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RelocateError {
-    /// Nothing was typed (or only spaces).
-    Empty,
-    /// Nothing exists at the path.
-    Missing(PathBuf),
-    /// The path exists but is not a directory (a file).
-    NotADirectory(PathBuf),
-}
+pub use pitagames_core::relocate::{RelocateError, offers_relocate, relocate};
 
-impl RelocateError {
-    /// The message the page prints, with the path named where there is one.
-    pub fn message(&self) -> String {
-        match self {
-            Self::Empty => t("detail.relocate_empty").to_string(),
-            Self::Missing(path) => {
-                t("detail.relocate_missing").replace("{path}", &path.display().to_string())
-            }
-            Self::NotADirectory(path) => {
-                t("detail.relocate_not_dir").replace("{path}", &path.display().to_string())
-            }
+/// The message the page prints for a refused relocate, naming the path when the
+/// refusal carries one.
+///
+/// The model is deliberately copy-free so it can be shared; the user-facing
+/// wording is rendered here, where the catalog lives.
+pub fn error_message(error: &RelocateError) -> String {
+    match error {
+        RelocateError::NotInstalled => t("detail.relocate_needs_install").to_string(),
+        RelocateError::SteamManaged => t("detail.relocate_steam_owned").to_string(),
+        RelocateError::Empty => t("detail.relocate_empty").to_string(),
+        RelocateError::Missing(path) => {
+            t("detail.relocate_missing").replace("{path}", &path.display().to_string())
+        }
+        RelocateError::NotADirectory(path) => {
+            t("detail.relocate_not_dir").replace("{path}", &path.display().to_string())
         }
     }
 }
 
-/// A folder that became a game's install directory.
+/// The relocate field's state: the path in the text box, the last verdict under
+/// it, and whether that verdict is a refusal (red) rather than a success.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Relocated {
-    /// The folder the game now points at.
-    pub path: PathBuf,
-    /// Whether this actually changed the row. `false` means the game already
-    /// pointed at this folder, so the caller can skip a redundant write.
-    pub changed: bool,
+pub struct RelocateForm {
+    /// The path in the text field, seeded from the row's recorded folder.
+    pub draft: String,
+    /// The last verdict, shown under the field; empty before the first action.
+    pub message: String,
+    /// Whether [`message`](Self::message) is a refusal.
+    pub error: bool,
 }
 
-/// Validate `text` as a game's install directory and point `game` at it.
-///
-/// Only an **existing directory** is accepted: a path that is missing or is a
-/// file is refused, naming it, because pointing a game at a folder that is not
-/// there would only make its launch fail with a worse message. A refusal leaves
-/// `game` untouched.
-///
-/// A recorded executable that lived inside the old directory moves with it, so
-/// a moved-and-re-pointed game launches again instead of failing on the stale
-/// path the store's own listing recorded.
-pub fn relocate(game: &mut Game, text: &str) -> Result<Relocated, RelocateError> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(RelocateError::Empty);
-    }
-    let path = PathBuf::from(trimmed);
-    match std::fs::metadata(&path) {
-        Err(_) => return Err(RelocateError::Missing(path)),
-        Ok(metadata) if !metadata.is_dir() => return Err(RelocateError::NotADirectory(path)),
-        Ok(_) => {}
+impl RelocateForm {
+    /// A fresh form seeded with the row's recorded folder.
+    pub fn new(draft: String) -> Self {
+        Self {
+            draft,
+            message: String::new(),
+            error: false,
+        }
     }
 
-    // Read the old directory before it is overwritten: an executable under it
-    // moves to the same place under the new one.
-    if let (Some(old), Some(exe)) = (game.install_dir.as_deref(), game.exe.as_deref())
-        && let Ok(rest) = exe.strip_prefix(old)
-        && !rest.as_os_str().is_empty()
-    {
-        game.exe = Some(path.join(rest));
+    /// Record that the folder was applied.
+    pub fn applied(&mut self, message: String) {
+        self.message = message;
+        self.error = false;
     }
 
-    let changed = game.install_dir.as_deref() != Some(path.as_path());
-    game.install_dir = Some(path.clone());
-    Ok(Relocated { path, changed })
+    /// Record a refusal, with the reason.
+    pub fn refused(&mut self, message: String) {
+        self.message = message;
+        self.error = true;
+    }
 }
 
 #[cfg(test)]
@@ -94,118 +71,31 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    use pitagames_core::{GameId, Store};
+    #[test]
+    fn a_refusal_that_names_a_path_says_so() {
+        let missing = RelocateError::Missing(Path::new("/mnt/nope").to_path_buf());
+        assert!(error_message(&missing).contains("/mnt/nope"));
 
-    fn game() -> Game {
-        let mut game = Game::new(GameId::new(Store::Epic, "Gizmo"), "Gizmo");
-        game.installed = true;
-        game
+        let file = RelocateError::NotADirectory(Path::new("/mnt/a-file").to_path_buf());
+        assert!(error_message(&file).contains("/mnt/a-file"));
+
+        assert!(!error_message(&RelocateError::NotInstalled).is_empty());
+        assert!(!error_message(&RelocateError::SteamManaged).is_empty());
+        assert!(!error_message(&RelocateError::Empty).is_empty());
     }
 
     #[test]
-    fn relocating_points_the_game_at_an_existing_folder() {
-        let old = tempfile::tempdir().unwrap();
-        let moved = tempfile::tempdir().unwrap();
-        let mut game = game();
-        game.install_dir = Some(old.path().join("Gizmo"));
+    fn a_refusal_marks_the_message_as_an_error() {
+        let mut form = RelocateForm::new("/games/Old".to_string());
+        assert_eq!(form.draft, "/games/Old");
+        assert!(!form.error);
 
-        let relocated = relocate(&mut game, &moved.path().display().to_string()).unwrap();
+        form.refused("No folder found at /mnt/nope".to_string());
+        assert!(form.error);
+        assert!(form.message.contains("/mnt/nope"));
 
-        assert!(relocated.changed, "a new folder is a change");
-        assert_eq!(relocated.path, moved.path().to_path_buf());
-        assert_eq!(game.install_dir.as_deref(), Some(moved.path()));
-    }
-
-    #[test]
-    fn relocating_into_the_same_folder_is_not_a_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut game = game();
-        game.install_dir = Some(dir.path().to_path_buf());
-
-        let relocated = relocate(&mut game, &dir.path().display().to_string()).unwrap();
-
-        assert!(
-            !relocated.changed,
-            "pointing at the same folder writes nothing"
-        );
-        assert_eq!(game.install_dir.as_deref(), Some(dir.path()));
-    }
-
-    #[test]
-    fn a_missing_folder_is_refused_and_names_the_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("not-here");
-        let mut game = game();
-        game.install_dir = Some(dir.path().join("Gizmo"));
-
-        let error = relocate(&mut game, &missing.display().to_string()).unwrap_err();
-
-        assert_eq!(error, RelocateError::Missing(missing.clone()));
-        assert!(
-            error.message().contains(&missing.display().to_string()),
-            "{}",
-            error.message()
-        );
-        // A refusal leaves the recorded directory in effect.
-        let previous = dir.path().join("Gizmo");
-        assert_eq!(game.install_dir.as_deref(), Some(previous.as_path()));
-    }
-
-    #[test]
-    fn a_file_is_refused_as_not_a_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("a-file");
-        std::fs::write(&file, b"x").unwrap();
-        let mut game = game();
-
-        let error = relocate(&mut game, &file.display().to_string()).unwrap_err();
-
-        assert_eq!(error, RelocateError::NotADirectory(file.clone()));
-        assert!(
-            error.message().contains(&file.display().to_string()),
-            "{}",
-            error.message()
-        );
-        assert_eq!(game.install_dir, None, "the row is untouched");
-    }
-
-    #[test]
-    fn a_blank_folder_is_refused() {
-        let mut game = game();
-        game.install_dir = Some(PathBuf::from("/games/Gizmo"));
-
-        for blank in ["", "   ", "\t"] {
-            let error = relocate(&mut game, blank).unwrap_err();
-            assert_eq!(error, RelocateError::Empty, "{blank:?}");
-        }
-        assert_eq!(game.install_dir.as_deref(), Some(Path::new("/games/Gizmo")));
-    }
-
-    #[test]
-    fn a_recorded_executable_inside_the_old_folder_moves_with_the_game() {
-        let old = tempfile::tempdir().unwrap();
-        let moved = tempfile::tempdir().unwrap();
-        let mut game = game();
-        game.install_dir = Some(old.path().to_path_buf());
-        game.exe = Some(old.path().join("Binaries/Win64/Gizmo.exe"));
-
-        relocate(&mut game, &moved.path().display().to_string()).unwrap();
-
-        let expected = moved.path().join("Binaries/Win64/Gizmo.exe");
-        assert_eq!(game.exe.as_deref(), Some(expected.as_path()));
-    }
-
-    #[test]
-    fn an_executable_outside_the_old_folder_is_left_alone() {
-        let old = tempfile::tempdir().unwrap();
-        let moved = tempfile::tempdir().unwrap();
-        let outside = old.path().parent().unwrap().join("elsewhere/game.exe");
-        let mut game = game();
-        game.install_dir = Some(old.path().to_path_buf());
-        game.exe = Some(outside.clone());
-
-        relocate(&mut game, &moved.path().display().to_string()).unwrap();
-
-        assert_eq!(game.exe.as_deref(), Some(outside.as_path()));
+        form.applied("Now using /mnt/Gizmo".to_string());
+        assert!(!form.error);
+        assert!(form.message.contains("/mnt/Gizmo"));
     }
 }

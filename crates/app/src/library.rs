@@ -565,20 +565,42 @@ impl Library {
         true
     }
 
+    /// The row for `id` as the grid currently holds it.
+    ///
+    /// The detail page's action drain reads this fresh on every action instead
+    /// of capturing the row when it started: an install or a relocate updates
+    /// the row in place, and a `Confirm` must act on what the page now shows.
+    pub fn entry(&self, id: &GameId) -> Option<&GameEntry> {
+        self.games.iter().find(|entry| &entry.game.id == id)
+    }
+
     /// Point one game at the folder it now lives in, in memory.
     ///
     /// The caller has already run the pure model
-    /// ([`crate::relocate::relocate`]), which refuses a path that is not an
-    /// existing folder; this only swaps the row so the grid and the open detail
-    /// page re-render without a scan. Nothing is queued and no store re-sync
-    /// runs: a moved folder is not a new download. Returns whether the row was
-    /// found.
+    /// ([`pitagames_core::relocate::relocate`]), which refuses a path that is
+    /// not an existing folder; this only swaps the row so the grid and the open
+    /// detail page re-render without a scan. Nothing is queued and no store
+    /// re-sync runs: a moved folder is not a new download. Returns whether the
+    /// row was found.
     pub fn apply_relocate(&mut self, game: Game) -> bool {
         let Some(entry) = self.games.iter_mut().find(|entry| entry.game.id == game.id) else {
             return false;
         };
         entry.game = game;
         true
+    }
+
+    /// Persist a relocate, then swap the row — in that order.
+    ///
+    /// The order is the whole point: the in-memory row is what the grid and the
+    /// open detail page show, and SQLite is the source of truth across restarts.
+    /// A write that failed (or an absent database) must leave the in-memory row
+    /// exactly as it was, so the two never diverge. `write` is the already-run
+    /// persistence result, so this stays synchronous and testable.
+    pub fn commit_relocate<E>(&mut self, game: Game, write: Result<(), E>) -> Result<(), E> {
+        write?;
+        self.apply_relocate(game);
+        Ok(())
     }
 
     /// Copy cached store metadata onto the rows, matched by store and id.
@@ -1577,22 +1599,33 @@ mod tests {
         assert!(!library.apply_install(&GameId::new(Store::Gog, "1"), Path::new("/games")));
     }
 
-    #[test]
-    fn applying_a_relocate_repoints_only_that_row() {
+    fn library_with_two_epic_rows() -> (Library, GameId, GameId) {
         let mut library = Library::default();
         library.apply_store_rows(&[
             store_row(Store::Epic, "Gizmo", "Gizmo", false),
             store_row(Store::Epic, "Sugar", "Sugar", false),
         ]);
         let gizmo = GameId::new(Store::Epic, "Gizmo");
+        let sugar = GameId::new(Store::Epic, "Sugar");
         assert!(library.apply_install(&gizmo, Path::new("/games/epic/Gizmo")));
+        (library, gizmo, sugar)
+    }
 
-        let mut moved = library.games[0].game.clone();
-        moved.install_dir = Some(PathBuf::from("/mnt/big/Gizmo"));
+    fn moved_gizmo(library: &Library, id: &GameId, dir: &str) -> Game {
+        let mut moved = library.entry(id).unwrap().game.clone();
+        moved.install_dir = Some(PathBuf::from(dir));
+        moved
+    }
+
+    #[test]
+    fn applying_a_relocate_repoints_only_that_row() {
+        let (mut library, gizmo, _sugar) = library_with_two_epic_rows();
+        let moved = moved_gizmo(&library, &gizmo, "/mnt/big/Gizmo");
+
         assert!(library.apply_relocate(moved));
 
         assert_eq!(
-            library.games[0].game.install_dir.as_deref(),
+            library.entry(&gizmo).unwrap().game.install_dir.as_deref(),
             Some(Path::new("/mnt/big/Gizmo"))
         );
         assert!(
@@ -1602,5 +1635,51 @@ mod tests {
         // A row that is not in the grid is not added.
         assert!(!library.apply_relocate(Game::new(GameId::new(Store::Gog, "1"), "Ghost")));
         assert_eq!(library.games.len(), 2);
+    }
+
+    #[test]
+    fn a_failed_relocate_write_leaves_the_in_memory_row_untouched() {
+        // The page shows the in-memory row; SQLite is the truth across restarts.
+        // A write that failed must not leave the two diverged.
+        let (mut library, gizmo, _sugar) = library_with_two_epic_rows();
+        let moved = moved_gizmo(&library, &gizmo, "/mnt/big/Gizmo");
+
+        let write = Err::<(), String>("no database".to_string());
+        assert!(library.commit_relocate(moved, write).is_err());
+
+        assert_eq!(
+            library.entry(&gizmo).unwrap().game.install_dir.as_deref(),
+            Some(Path::new("/games/epic/Gizmo")),
+            "a failed write must leave the grid and the open page as they were"
+        );
+    }
+
+    #[test]
+    fn an_absent_database_leaves_the_in_memory_row_untouched() {
+        // `relocate_game` turns a missing database into this exact refusal, so
+        // the absent-DB case flows through the same "only on success" swap.
+        let (mut library, gizmo, _sugar) = library_with_two_epic_rows();
+        let moved = moved_gizmo(&library, &gizmo, "/mnt/big/Gizmo");
+
+        let write = Err::<(), String>(t("detail.relocate_no_db").to_string());
+        assert!(library.commit_relocate(moved, write).is_err());
+
+        assert_eq!(
+            library.entry(&gizmo).unwrap().game.install_dir.as_deref(),
+            Some(Path::new("/games/epic/Gizmo"))
+        );
+    }
+
+    #[test]
+    fn a_successful_relocate_write_swaps_the_row() {
+        let (mut library, gizmo, _sugar) = library_with_two_epic_rows();
+        let moved = moved_gizmo(&library, &gizmo, "/mnt/big/Gizmo");
+
+        assert!(library.commit_relocate(moved, Ok::<(), String>(())).is_ok());
+
+        assert_eq!(
+            library.entry(&gizmo).unwrap().game.install_dir.as_deref(),
+            Some(Path::new("/mnt/big/Gizmo"))
+        );
     }
 }
