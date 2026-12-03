@@ -12,7 +12,7 @@ use futures_channel::mpsc::UnboundedSender;
 
 use pitagames_core::i18n::t;
 use pitagames_core::ui::{AppConfig, Shell};
-use pitagames_core::{AntiCheat, GameId, Profile, ProtonRef};
+use pitagames_core::{AntiCheat, Game, GameId, Profile, ProtonRef};
 use pitagames_db::{Db, HistoryRepository, StoredLaunch, StoredProfile};
 use pitagames_platform::proton::{DiscoveryReport, ProtonInstall};
 use pitagames_stores::compat_tool::CompatTool;
@@ -25,9 +25,10 @@ use crate::eac::EacView;
 use crate::focus::{self, ActionChannel};
 use crate::format;
 use crate::game_page::{self, Badge, BadgeKind, BadgeTone, Primary};
-use crate::library::GameEntry;
+use crate::library::{GameEntry, Library};
 use crate::persist;
 use crate::play::{Play, PlayEvent};
+use crate::relocate::{self, RelocateForm};
 use crate::runtime::{self, DiagnosticsDraft, WrapperDraft};
 use crate::shell;
 use crate::wrappers::WrapperEditor;
@@ -64,6 +65,18 @@ pub struct DetailProps {
     pub shell: Signal<Shell>,
     /// Library folders a Steam install's tracker polls.
     pub libraries: Vec<PathBuf>,
+    /// The whole library, so a relocate can update this game's row in memory
+    /// without a re-scan (the grid and this page then re-render).
+    pub library: Signal<Option<Library>>,
+}
+
+/// Which text the on-screen keyboard is editing on this page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OskField {
+    /// A new launch profile's name.
+    ProfileName,
+    /// The game's install folder (the per-game relocate).
+    InstallDir,
 }
 
 /// The detail screen for one game.
@@ -72,6 +85,9 @@ pub fn Detail(props: DetailProps) -> Element {
     let entry = props.entry;
     let db = props.db.0;
     let actions = props.actions;
+    // The library handle, so a relocate swaps this game's row in memory (the
+    // grid and this page re-render) instead of forcing a re-scan.
+    let library = props.library;
     // The session handle reaches every concern handle (ADR-0027): this page
     // reads the play slot, the install queue, the Downloads board and the
     // history revision through the one seam instead of eight props fields.
@@ -90,11 +106,26 @@ pub fn Detail(props: DetailProps) -> Element {
     let mut selected = use_signal(|| None::<String>);
     let mut new_name = use_signal(String::new);
     let mut error = use_signal(String::new);
+    // Per-game relocate: the field's draft, its last verdict and whether that
+    // verdict is a refusal, bundled in one signal (seeded from the recorded
+    // install directory).
+    let mut relocate_form = use_signal(|| {
+        RelocateForm::new(
+            entry
+                .game
+                .install_dir
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+        )
+    });
     // The on-screen keyboard: opened by the pad's Search button while this page
     // shows, seeded from the name field, and submitted through the same
-    // `create_profile` the pointer's Save button calls.
+    // `create_profile` the pointer's Save button calls. The relocate field opens
+    // it too, so which text is being typed is tracked here.
     let mut osk_open = use_signal(|| false);
     let mut osk = use_signal(pitagames_input::OnScreenKeyboard::new);
+    let mut osk_field = use_signal(|| OskField::ProfileName);
 
     // Runtime panel: the profile's Proton choice and wrapper chain, the routing
     // state and the last action's message.
@@ -334,6 +365,17 @@ pub fn Detail(props: DetailProps) -> Element {
     let play_blocked = entry.play_blocked();
     let playing = play_signal.read().label(&game_id);
     let is_steam = entry.is_steam();
+    // The relocate field's live values, read here so the RSX holds no guard.
+    let relocate_state = relocate_form.read().clone();
+    let relocate_draft = relocate_state.draft.clone();
+    let relocate_note = relocate_state.message.clone();
+    let relocate_failed = relocate_state.error;
+    // The on-screen keyboard's title depends on which field opened it.
+    let osk_visible = osk_open();
+    let osk_title = match osk_field() {
+        OskField::ProfileName => t("detail.new_profile_placeholder").to_string(),
+        OskField::InstallDir => t("detail.relocate_osk_title").to_string(),
+    };
 
     // The history card's rows: one line per session, newest first, with the
     // transcript path so a failure can be read without leaving the page.
@@ -408,6 +450,12 @@ pub fn Detail(props: DetailProps) -> Element {
     let forced_tool = compat_status.as_ref().map(|tool| tool.name.clone());
     let badges = game_page::badges(&entry, anticheat_view.kind, forced_tool.as_deref());
     let primary = game_page::primary_action(&entry);
+    // The relocate cell comes from the one shared rule the action drain also
+    // uses, so the ring and the keypad's `Confirm` can never disagree.
+    let relocate_at = relocate_cell(&entry.game, primary, playing.is_some());
+    let relocate_offered = relocate_at.is_some();
+    let relocate_ring =
+        focus::ring_style(relocate_at.is_some_and(|cell| screen_focus.index() == Some(cell)));
     let install_ready = (*install_events.read()).is_some();
     // The hero button and the hero badge read one source
     // (`GameEntry::install_status`), so they can never disagree.
@@ -490,6 +538,9 @@ pub fn Detail(props: DetailProps) -> Element {
     // moved into other closures below.
     let osk_db = db.clone();
     let osk_game = game_id.clone();
+    let relocate_entry = entry.clone();
+    let relocate_db = db.clone();
+    let osk_entry = entry.clone();
     // The console hero's own button captures: the desktop branch below already
     // owns `play_entry`/`play_db`, so the hero needs its own copies.
     let hero_play_entry = entry.clone();
@@ -506,12 +557,10 @@ pub fn Detail(props: DetailProps) -> Element {
     // always offers: Back, then Play or Install when the game can be started.
     // The runtime panels keep their pointer controls; a controller can reach
     // Back and the primary action without a pointer.
-    let action_entry = play_entry.clone();
     let action_db = play_db.clone();
     let action_game = game_id.clone();
     use_future(move || {
         let channel = actions.clone();
-        let entry = action_entry.clone();
         let db = action_db.clone();
         let game = action_game.clone();
         let libraries = action_libraries.clone();
@@ -520,20 +569,34 @@ pub fn Detail(props: DetailProps) -> Element {
                 if session.read().view() != View::Detail {
                     continue;
                 }
+                // Read the row fresh: an install or a per-game relocate updates
+                // it in place, and a Confirm must act on what the page now shows
+                // (a relocate moves where launch and install point).
+                let Some(entry) = library
+                    .read()
+                    .as_ref()
+                    .and_then(|library| library.entry(&game).cloned())
+                else {
+                    continue;
+                };
                 // While the on-screen keyboard is open it owns the keys: a
                 // direction walks its key grid, `Back` cancels the edit, and
-                // `Done` creates the profile the name field would have made.
+                // `Done` submits whichever field opened it (a profile name, or
+                // the install folder).
                 if osk_open() {
                     let press = osk.write().handle(action);
                     match press {
                         pitagames_input::OskPress::Submit => {
-                            let name = osk.read().text().to_string();
+                            let text = osk.read().text().to_string();
                             osk_open.set(false);
-                            new_name.set(String::new());
-                            spawn(create_profile(
+                            submit_osk(
+                                text,
+                                osk_field(),
+                                entry.clone(),
                                 db.clone(),
+                                library,
+                                relocate_form,
                                 game.clone(),
-                                name,
                                 new_name,
                                 rows,
                                 selected,
@@ -541,7 +604,7 @@ pub fn Detail(props: DetailProps) -> Element {
                                 wrapper_draft,
                                 diagnostics_draft,
                                 error,
-                            ));
+                            );
                         }
                         pitagames_input::OskPress::Cancel => osk_open.set(false),
                         pitagames_input::OskPress::Idle | pitagames_input::OskPress::Edited => {}
@@ -555,9 +618,11 @@ pub fn Detail(props: DetailProps) -> Element {
                     session.write().open_graphics(game.clone());
                     continue;
                 }
-                // The pad's Search button is the page's text entry; the only
-                // field here is the new profile's name.
+                // The pad's Search button is the page's text entry, and it opens
+                // the new-profile field; the relocate cell below opens the same
+                // keyboard seeded with the install folder.
                 if action == Action::Search {
+                    osk_field.set(OskField::ProfileName);
                     osk.set(pitagames_input::OnScreenKeyboard::with_text(
                         new_name.read().clone(),
                     ));
@@ -566,9 +631,14 @@ pub fn Detail(props: DetailProps) -> Element {
                 }
                 let playing = play_signal.read().label(&game).is_some();
                 // The page offers one primary action under Back: Play when the
-                // game is wired, Install when its files are missing or waiting.
-                let has_primary = matches!(primary, Primary::Play | Primary::Install);
-                let count = if has_primary && !playing { 2 } else { 1 };
+                // game is wired, Install when its files are missing or waiting;
+                // both come from the fresh row.
+                let primary = game_page::primary_action(&entry);
+                let primary_shown = matches!(primary, Primary::Play | Primary::Install) && !playing;
+                // The same cell rule the component renders: `None` unless the
+                // row is an installed, non-Steam game.
+                let relocate_at = relocate_cell(&entry.game, primary, playing);
+                let count = 1 + usize::from(primary_shown) + usize::from(relocate_at.is_some());
                 match action {
                     Action::Back => {
                         let to = session.read().back();
@@ -577,36 +647,45 @@ pub fn Detail(props: DetailProps) -> Element {
                     action if action.is_navigation() => {
                         screen_focus.move_focus(action, count, 1);
                     }
-                    Action::Confirm => match screen_focus.index() {
-                        Some(0) => {
+                    Action::Confirm => {
+                        let focused = screen_focus.index();
+                        if focused == Some(0) {
                             let to = session.read().back();
                             session.write().set_view(to);
-                        }
-                        Some(1) if !playing => match primary {
-                            Primary::Play => {
-                                start_play(
+                        } else if primary_shown && focused == Some(1) {
+                            match primary {
+                                Primary::Play => {
+                                    start_play(
+                                        error,
+                                        play_signal,
+                                        play_events,
+                                        entry.clone(),
+                                        db.clone(),
+                                    );
+                                }
+                                Primary::Install => crate::launch_start::start_install(
+                                    &entry.game,
+                                    action_installs,
+                                    action_install_events,
+                                    action_events,
+                                    action_board,
+                                    &libraries,
                                     error,
-                                    play_signal,
-                                    play_events,
-                                    entry.clone(),
+                                    session,
                                     db.clone(),
-                                );
+                                ),
+                                Primary::Open => {}
                             }
-                            Primary::Install => crate::launch_start::start_install(
-                                &entry.game,
-                                action_installs,
-                                action_install_events,
-                                action_events,
-                                action_board,
-                                &libraries,
-                                error,
-                                session,
-                                db.clone(),
-                            ),
-                            Primary::Open => {}
-                        },
-                        _ => {}
-                    },
+                        } else if relocate_at.is_some() && focused == relocate_at {
+                            // Open the keyboard on the install folder; `Done`
+                            // runs the same relocate the pointer's button does.
+                            osk_field.set(OskField::InstallDir);
+                            osk.set(pitagames_input::OnScreenKeyboard::with_text(
+                                relocate_form.read().draft.clone(),
+                            ));
+                            osk_open.set(true);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -868,6 +947,57 @@ pub fn Detail(props: DetailProps) -> Element {
                 {info_card(t("detail.anticheat"), anticheat_label)}
                 if eac_show {
                     {info_card(t("detail.eac_linux_v2"), eac_label.clone())}
+                }
+            }
+
+            // Per-game relocate: point this one game at the folder it now lives
+            // in. Offered only for an installed, non-Steam row (`offers_relocate`)
+            // — a not-installed row has no files to move and Steam's library
+            // folders are Steam's own (ADR-0008). The field, the button and the
+            // pad's cell all funnel through the one model (`relocate::relocate`).
+            if relocate_offered {
+                div {
+                    style: "display:flex;flex-direction:column;gap:10px;padding-top:6px;",
+                    h3 {
+                        style: "margin:0;font-size:var(--text-body);font-weight:600;color:#ffffff;",
+                        {t("detail.relocate")}
+                    }
+                    p {
+                        style: "margin:0;font-size:var(--text-caption);color:var(--text-muted);",
+                        {t("detail.relocate_hint")}
+                    }
+                    div {
+                        style: "display:flex;gap:8px;flex-wrap:wrap;",
+                        input {
+                            value: "{relocate_draft}",
+                            placeholder: t("detail.relocate_placeholder"),
+                            oninput: move |event| relocate_form.write().draft = event.value(),
+                            onfocus: move |_| session.write().set_text_focused(true),
+                            onblur: move |_| session.write().set_text_focused(false),
+                            style: "flex:1;min-width:240px;padding:8px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text);outline:none;font-size:var(--text-body);",
+                        }
+                        button {
+                            onclick: move |_| relocate_game(
+                                relocate_draft.clone(),
+                                relocate_entry.clone(),
+                                library,
+                                relocate_db.clone(),
+                                relocate_form,
+                            ),
+                            style: "padding:8px 16px;border-radius:8px;border:1px solid #3a3a4c;background:#2e3a56;color:#ffffff;font-size:var(--text-body);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{relocate_ring}",
+                            {t("detail.relocate_use")}
+                        }
+                    }
+                    if !relocate_note.is_empty() {
+                        div {
+                            style: if relocate_failed {
+                                "padding:8px 12px;border-radius:8px;background:#3a1e1e;color:var(--danger);font-size:var(--text-caption);overflow-wrap:anywhere;"
+                            } else {
+                                "padding:8px 12px;border-radius:8px;background:#1e2430;color:#9ab0d8;font-size:var(--text-caption);overflow-wrap:anywhere;"
+                            },
+                            "{relocate_note}"
+                        }
+                    }
                 }
             }
 
@@ -1530,18 +1660,23 @@ pub fn Detail(props: DetailProps) -> Element {
                 }
         }
 
-        // The on-screen keyboard types a profile name; `Done` submits it the
-        // same way the pointer's Save button does.
-        if osk_open() {
+        // The on-screen keyboard serves both text fields on this page: a new
+        // profile's name and the install folder. `Done` submits whichever field
+        // opened it, exactly as the pointer's button does.
+        if osk_visible {
             crate::osk::OskSheet {
-                title: t("detail.new_profile_placeholder").to_string(),
+                title: osk_title,
                 keyboard: osk,
                 on_done: move |text| {
                     osk_open.set(false);
-                    spawn(create_profile(
-                        osk_db.clone(),
-                        osk_game.clone(),
+                    submit_osk(
                         text,
+                        osk_field(),
+                        osk_entry.clone(),
+                        osk_db.clone(),
+                        library,
+                        relocate_form,
+                        osk_game.clone(),
                         new_name,
                         rows,
                         selected,
@@ -1549,7 +1684,7 @@ pub fn Detail(props: DetailProps) -> Element {
                         wrapper_draft,
                         diagnostics_draft,
                         error,
-                    ));
+                    );
                 },
                 on_cancel: move |_| osk_open.set(false),
             }
@@ -1631,6 +1766,126 @@ async fn load_profiles(
         }
         Err(message) => error.set(message),
     }
+}
+
+/// The focus cell the relocate action occupies, when the row offers it.
+///
+/// Reading order: Back (0), the primary action when it is shown (1), then
+/// relocate. `None` when the row does not offer a relocate
+/// ([`relocate::offers_relocate`]: installed and non-Steam), so the renderer and
+/// the action drain both ask this one function and can never disagree about the
+/// cell.
+fn relocate_cell(game: &Game, primary: Primary, playing: bool) -> Option<usize> {
+    relocate::offers_relocate(game)
+        .then(|| 1 + usize::from(matches!(primary, Primary::Play | Primary::Install) && !playing))
+}
+
+/// Submit whatever text the on-screen keyboard collected for `field`.
+///
+/// The action drain's `Done` and the sheet's own `Done` both call this, so a
+/// keypad submission cannot diverge from a click: a profile name creates a
+/// profile, an install folder runs the per-game relocate.
+#[allow(clippy::too_many_arguments)]
+fn submit_osk(
+    text: String,
+    field: OskField,
+    entry: GameEntry,
+    db: Option<Db>,
+    library: Signal<Option<Library>>,
+    form: Signal<RelocateForm>,
+    game: GameId,
+    mut new_name: Signal<String>,
+    rows: Signal<Vec<StoredProfile>>,
+    selected: Signal<Option<String>>,
+    proton_choice: Signal<ProtonRef>,
+    wrapper_draft: Signal<WrapperDraft>,
+    diagnostics_draft: Signal<DiagnosticsDraft>,
+    error: Signal<String>,
+) {
+    match field {
+        OskField::ProfileName => {
+            new_name.set(String::new());
+            spawn(create_profile(
+                db,
+                game,
+                text,
+                new_name,
+                rows,
+                selected,
+                proton_choice,
+                wrapper_draft,
+                diagnostics_draft,
+                error,
+            ));
+        }
+        OskField::InstallDir => relocate_game(text, entry, library, db, form),
+    }
+}
+
+/// Re-point one installed game at the folder it now lives in.
+///
+/// The pointer's field, the button and the on-screen keyboard's `Done` all call
+/// this, so a controller cannot relocate a game differently from a mouse. Only
+/// an installed, non-Steam row is accepted
+/// ([`relocate::offers_relocate`]). The pure model
+/// ([`relocate::relocate`]) validates the folder and refuses one that is not an
+/// existing directory, naming it.
+///
+/// SQLite is written **before** the in-memory row is swapped: a failed or absent
+/// write leaves the grid and the open page exactly as they were, so the two
+/// never diverge. No install is queued and no library re-sync runs.
+fn relocate_game(
+    text: String,
+    entry: GameEntry,
+    mut library: Signal<Option<Library>>,
+    db: Option<Db>,
+    mut form: Signal<RelocateForm>,
+) {
+    if !relocate::offers_relocate(&entry.game) {
+        // Defensive: the page only shows the action for an offered row, so this
+        // is the same rule restated for whichever way the caller got here.
+        let refusal = if entry.game.id.store == pitagames_core::Store::Steam {
+            relocate::RelocateError::SteamManaged
+        } else {
+            relocate::RelocateError::NotInstalled
+        };
+        form.write().refused(relocate::error_message(&refusal));
+        return;
+    }
+    let mut game = entry.game.clone();
+    let relocated = match relocate::relocate(&mut game, &text) {
+        Ok(relocated) => relocated,
+        Err(error) => {
+            form.write().refused(relocate::error_message(&error));
+            return;
+        }
+    };
+    let path = relocated.path.display().to_string();
+
+    if !relocated.changed {
+        form.write()
+            .applied(t("detail.relocate_same").replace("{path}", &path));
+        return;
+    }
+
+    // Persist that one row first, then swap the in-memory row — never the other
+    // way round: a failed or absent write must leave the two in step.
+    spawn(async move {
+        let write = match db {
+            Some(db) => persist::relocate_game(&db, &game).await,
+            None => Err(t("detail.relocate_no_db").to_string()),
+        };
+        let outcome = match library.write().as_mut() {
+            Some(library) => library.commit_relocate(game, write),
+            None => write,
+        };
+        match outcome {
+            Ok(()) => form
+                .write()
+                .applied(t("detail.relocate_ok").replace("{path}", &path)),
+            Err(error) => form.write().refused(error),
+        }
+    });
 }
 
 /// Create (or overwrite) one profile from a name.
@@ -1885,6 +2140,7 @@ fn action_style(enabled: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pitagames_core::Store;
 
     #[test]
     fn the_back_label_names_the_screen_the_page_returns_to() {
@@ -1894,5 +2150,24 @@ mod tests {
         // shell's start screen, so that is the safe default.
         assert_eq!(back_label(View::Downloads), "← Library");
         assert_eq!(back_label(View::Detail), "← Library");
+    }
+
+    #[test]
+    fn relocate_is_offered_only_for_an_installed_non_steam_row() {
+        let mut epic = Game::new(GameId::new(Store::Epic, "Gizmo"), "Gizmo");
+        epic.installed = true;
+        // Back is cell 0, the primary action cell 1 when shown, relocate cell 2.
+        assert_eq!(relocate_cell(&epic, Primary::Install, false), Some(2));
+        // With no primary action shown, relocate moves up to cell 1.
+        assert_eq!(relocate_cell(&epic, Primary::Open, false), Some(1));
+
+        // A not-installed row has no files to move.
+        let owned = Game::new(GameId::new(Store::Epic, "Gizmo"), "Gizmo");
+        assert_eq!(relocate_cell(&owned, Primary::Install, false), None);
+
+        // Steam owns its library folders.
+        let mut steam = Game::new(GameId::new(Store::Steam, "620"), "Portal 2");
+        steam.installed = true;
+        assert_eq!(relocate_cell(&steam, Primary::Play, false), None);
     }
 }

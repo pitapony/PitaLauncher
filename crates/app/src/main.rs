@@ -80,6 +80,7 @@ mod perf;
 mod persist;
 mod play;
 mod pumps;
+mod relocate;
 mod runtime;
 mod safe_mode;
 mod session;
@@ -1524,6 +1525,7 @@ fn App() -> Element {
                             proton: proton_report.clone(),
                             shell: shell_state.shell,
                             libraries: detail_libraries.clone(),
+                            library: library_state,
                         }
                     }
                 }

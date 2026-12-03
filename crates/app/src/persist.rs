@@ -168,6 +168,21 @@ pub async fn record_install(db: &Db, game: &Game) -> Result<(), String> {
     })
 }
 
+/// Point one game at its new install directory.
+///
+/// A single-row upsert: `install_dir` changes and nothing else. No install is
+/// queued and no store re-sync runs — a moved folder is not a new download. The
+/// row's recorded directory is what launch and verify read, so the next launch
+/// uses the new path.
+pub async fn relocate_game(db: &Db, game: &Game) -> Result<(), String> {
+    db.upsert_game(game).await.map_err(|error| {
+        format!(
+            "could not update the install folder of {}: {error}",
+            game.id.store_id
+        )
+    })
+}
+
 /// Append one finished session to the launch history.
 ///
 /// The row is written whether the game ran or never started: a failed launch is

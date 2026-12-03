@@ -894,6 +894,32 @@ mod tests {
     }
 
     #[test]
+    fn a_relocated_install_dir_is_what_an_update_and_a_verify_use() {
+        // The user moved the game's folder: drive the real per-game relocate
+        // model, then check the recorded directory it leaves behind is what an
+        // update and a verify both use (neither falls back to the store's own
+        // directory).
+        let old = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        let target = moved.path().join("Moved Gizmo");
+        fs::create_dir_all(&target).unwrap();
+
+        let mut game = Game::new(game(Store::Epic, "Gizmo"), "Gizmo");
+        game.installed = true;
+        game.install_dir = Some(old.path().join("Gizmo"));
+        let relocated =
+            pitagames_core::relocate::relocate(&mut game, &target.display().to_string()).unwrap();
+        assert!(relocated.changed);
+
+        let update = update_plan(&game).unwrap();
+        assert_eq!(update.target, target);
+
+        let verify = verify_plan(&game).unwrap();
+        assert_eq!(verify.target, target);
+        assert!(!verify.kind.installs(), "a verify never re-downloads");
+    }
+
+    #[test]
     fn a_run_refuses_an_unwritable_destination_before_the_cli() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");

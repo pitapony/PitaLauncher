@@ -21,6 +21,7 @@ pub mod perf;
 pub mod profile;
 pub mod profile_file;
 pub mod release;
+pub mod relocate;
 pub mod session;
 pub mod storage;
 pub mod store;

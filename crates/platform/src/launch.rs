@@ -734,6 +734,27 @@ mod tests {
     }
 
     #[test]
+    fn a_relocated_install_dir_is_the_launch_working_directory() {
+        // The user moved the game's folder: drive the real per-game relocate
+        // model, then launch runs with the recorded directory it leaves behind
+        // as the working directory.
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("Old");
+        let moved = temp.path().join("Moved");
+        fs::create_dir_all(&moved).unwrap();
+        let exe = write_exe(&moved, "Gizmo.exe", "");
+        let mut game = game(Store::Epic, "Gizmo", Some(exe));
+        game.install_dir = Some(old);
+        let relocated =
+            pitagames_core::relocate::relocate(&mut game, &moved.display().to_string()).unwrap();
+        assert!(relocated.changed);
+
+        let prepared = prepare(&handoff(&game, None, Some(&proton()), temp.path())).unwrap();
+
+        assert_eq!(prepared.spec.cwd.as_deref(), Some(moved.as_path()));
+    }
+
+    #[test]
     fn a_windows_game_without_proton_is_refused() {
         let temp = tempfile::tempdir().unwrap();
         let exe = write_exe(temp.path(), "Gizmo.exe", "");
