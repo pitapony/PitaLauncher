@@ -64,10 +64,6 @@ impl Pinned for HelixsrPin {
         &self.sha256
     }
 
-    fn set_sha256(&mut self, sha256: Digest) {
-        self.sha256 = sha256;
-    }
-
     fn to_pinned_release(&self) -> PinnedRelease {
         PinnedRelease {
             source: self.source,
@@ -177,6 +173,11 @@ mod tests {
     use pitagames_testkit::zip_bytes;
     use std::fs;
 
+    /// A validated digest built from a fixture string.
+    fn as_digest(text: &str) -> Digest {
+        text.parse().unwrap()
+    }
+
     #[test]
     fn the_shipped_registry_pins_helixsr() {
         let registry = HelixsrRegistry::shipped();
@@ -218,7 +219,7 @@ sha256 = "not-a-digest"
         let replacement = HelixsrRegistry {
             pins: vec![HelixsrPin {
                 tag: "v3.5.0".to_string(),
-                sha256: "a".repeat(64).parse().unwrap(),
+                sha256: as_digest(&"a".repeat(64)),
                 ..shipped.pin().unwrap().clone()
             }],
         };
@@ -275,7 +276,7 @@ sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             project: "lonewolf0622/HelixSR".to_string(),
             tag: "v9.9.9".to_string(),
             asset: "HelixSR-9.9.9.zip".to_string(),
-            sha256: digest.parse().unwrap(),
+            sha256: as_digest(&digest),
         };
         let url = "https://dl.test/HelixSR-9.9.9.zip";
         let body = serde_json::json!({
@@ -312,7 +313,7 @@ sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     #[test]
     fn a_pin_that_does_not_match_is_refused_before_anything_lands() {
         let (mut pin, fetcher) = fixture();
-        pin.sha256 = "0".repeat(64).parse().unwrap();
+        pin.sha256 = as_digest(&"0".repeat(64));
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("pkg");
 

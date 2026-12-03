@@ -59,10 +59,11 @@ exactly.
 
 **The pins are shipped data, not code.** Rotating a tool or a version is an edit to
 `store-tools.toml`, not a program change. The file documents the same layout the code
-implements. `Registry::validate` is the only "verification" the registry does — it
-checks every pin is named, sourced and carries a real 64-hex SHA-256 — and a test
-asserts the shipped file parses, validates, pins exactly the three tools, and holds
-one 64-hex digest per pin.
+implements. A pin's digest is a validated type (`mods::release::Digest`), so a malformed one
+is refused as the registry parses; `Registry::validate` is the only other
+"verification" the registry does, checking every pin is named and sourced — and a
+test asserts the shipped file parses, validates, pins exactly the three tools, and
+holds one 64-hex digest per pin.
 
 **A user can move a tool ahead of us.** `Registry::effective(Some(pins.toml))` merges
 the shipped registry and a user file by `tool` name: a matching pin **replaces** the

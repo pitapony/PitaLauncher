@@ -435,8 +435,13 @@ fn write_transcript(dir: &Path, run: u64, lines: &[String]) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use futures_channel::mpsc::{TryRecvError, UnboundedReceiver, unbounded};
-    use pitagames_mods::release::{MapFetcher, ReleaseSource, sha256_hex};
+    use pitagames_mods::release::{Digest, MapFetcher, ReleaseSource, sha256_hex};
     use std::time::{Duration, Instant};
+
+    /// A validated digest built from a fixture string.
+    fn as_digest(text: &str) -> Digest {
+        text.parse().unwrap()
+    }
 
     const RUN: u64 = 7;
 
@@ -682,7 +687,7 @@ mod tests {
             project: format!("example/{tool}"),
             tag: tag.to_string(),
             asset: format!("{tool}_linux_x86_64"),
-            sha256: sha256_hex(bytes).parse().unwrap(),
+            sha256: as_digest(&sha256_hex(bytes)),
         }
     }
 
@@ -832,7 +837,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"#!/bin/sh\n".to_vec();
         let mut pin = pin_for("nile", "v1.2.0", &bytes);
-        pin.sha256 = "0".repeat(64).parse().unwrap();
+        pin.sha256 = as_digest(&"0".repeat(64));
         let fetcher = fetcher_for(&pin, bytes);
 
         let registry = Registry {

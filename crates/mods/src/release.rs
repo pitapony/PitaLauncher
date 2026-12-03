@@ -234,12 +234,6 @@ impl Digest {
     }
 }
 
-impl AsRef<str> for Digest {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
 impl std::fmt::Display for Digest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.0)
@@ -903,6 +897,11 @@ mod tests {
     use pitagames_testkit::zip_bytes;
     use std::io::Write;
 
+    /// A validated digest built from a fixture string.
+    fn as_digest(text: &str) -> Digest {
+        text.parse().unwrap()
+    }
+
     fn tar_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         for (name, data) in files {
@@ -1097,7 +1096,7 @@ sha256 = \"not-a-digest\"
             project: "mauri870/DLSSNR-RDNA3".to_string(),
             tag: "v0.0.9".to_string(),
             asset: "DLSSNR-AMD.zip".to_string(),
-            sha256: sha256.parse().unwrap(),
+            sha256: as_digest(sha256),
         }
     }
 
@@ -1240,7 +1239,7 @@ sha256 = \"not-a-digest\"
             project: "mochizuki0323/DLSSNR-AMD".to_string(),
             tag: "v0.0.9".to_string(),
             asset: "DLSSNR-AMD.tar.zst".to_string(),
-            sha256: digest.parse().unwrap(),
+            sha256: as_digest(&digest),
         };
         let dir = tempfile::tempdir().unwrap();
         let report = pinned
@@ -1296,7 +1295,7 @@ sha256 = \"not-a-digest\"
             project: "GloriousEggroll/proton-ge-custom".to_string(),
             tag: "GE-Proton11-14".to_string(),
             asset: "GE-Proton11-14-x86_64.tar.gz".to_string(),
-            sha256: digest.parse().unwrap(),
+            sha256: as_digest(&digest),
         };
 
         let dir = tempfile::tempdir().unwrap();

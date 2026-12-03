@@ -322,8 +322,13 @@ mod tests {
     use super::*;
 
     use crate::manifest::tree_hash;
-    use crate::release::{MapFetcher, ReleaseError, ReleaseSource, sha256_hex};
+    use crate::release::{Digest, MapFetcher, ReleaseError, ReleaseSource, sha256_hex};
     use pitagames_testkit::zip_bytes;
+
+    /// A validated digest built from a fixture string.
+    fn as_digest(text: &str) -> Digest {
+        text.parse().unwrap()
+    }
 
     /// Stand-in bytes for the OptiScaler DLL; the deploy never inspects them.
     const DUMMY_DLL: &[u8] = b"not really a PE, but the bytes are what matter";
@@ -368,7 +373,7 @@ FGType=fsr3
             project: "optiscaler/OptiScaler".to_string(),
             tag: "v0.9.0-test".to_string(),
             asset: "OptiScaler.zip".to_string(),
-            sha256: digest.parse().unwrap(),
+            sha256: as_digest(&digest),
         };
         (pin, fetcher)
     }
@@ -571,7 +576,7 @@ FGType=fsr3
         let staging = tempfile::tempdir().unwrap();
         let root = game(dir.path());
         let (mut pin, fetcher) = fixture();
-        pin.sha256 = "0".repeat(64).parse().unwrap();
+        pin.sha256 = as_digest(&"0".repeat(64));
         let before = tree_hash(&root).unwrap();
 
         let error = deploy(&root, &pin, &fetcher, staging.path(), &[]).unwrap_err();

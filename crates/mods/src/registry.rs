@@ -44,9 +44,6 @@ pub trait Pinned: Clone {
     /// The pinned SHA-256.
     fn sha256(&self) -> &Digest;
 
-    /// Replace the digest; a [`Digest`] is already validated and lowercase.
-    fn set_sha256(&mut self, sha256: Digest);
-
     /// The [`PinnedRelease`] this pin resolves to.
     fn to_pinned_release(&self) -> PinnedRelease;
 }
@@ -56,7 +53,7 @@ pub trait Pinned: Clone {
 /// Implementors keep their own serde shape (the field that holds the pins, and
 /// any pin-type-specific fields) and hand the shared behaviour this small
 /// surface: how to read the pins, the label for diagnostics, and an optional
-/// per-pin check beyond the shared digest validation.
+/// per-pin check of its own required fields.
 pub trait PinRegistry {
     /// The pin type this registry holds.
     type Pin: Pinned;
@@ -64,16 +61,17 @@ pub trait PinRegistry {
     /// The pins, in file order.
     fn pins(&self) -> &[Self::Pin];
 
-    /// The pins, mutably, for digest normalisation.
+    /// The pins, mutably; [`merge`] writes through this.
     fn pins_mut(&mut self) -> &mut Vec<Self::Pin>;
 
     /// The label used in diagnostics (`store-tool pin`, `Proton pin`, ...).
     const LABEL: &'static str;
 
-    /// Any site-specific check beyond the shared 64-hex digest validation.
+    /// Any site-specific check of a pin's required fields.
     ///
     /// The default accepts every pin; a registry with required text fields of
-    /// its own overrides this. It runs before the shared digest check.
+    /// its own overrides this. A pin's digest is not checked here: it is a
+    /// [`Digest`], validated as the document deserialises (see [`parse`]).
     fn validate_pin(&self, _pin: &Self::Pin) -> Result<(), RegistryError> {
         Ok(())
     }
@@ -82,9 +80,13 @@ pub trait PinRegistry {
 /// Parse a registry document.
 ///
 /// A pin's digest is a [`Digest`], so deserialisation validates it and
-/// lower-cases it in one step: a malformed digest is refused here, as a named
-/// TOML error, rather than carried through for [`validate`] to catch. The
-/// site-specific rules remain [`validate`]'s job.
+/// lower-cases it in one step. A malformed digest is therefore refused here, as
+/// a label-carrying [`RegistryError::Toml`] (`the <label> registry could not be
+/// read: …`), rather than later as [`RegistryError::InvalidPin`]. The deliberate
+/// trade: the error no longer names the offending pin's key, so a user-override
+/// typo reads as a document-level TOML error instead of "the `x` pin is
+/// invalid" — but a digest can no longer exist unvalidated anywhere in the
+/// type system. [`validate`] keeps only the site-specific rules.
 pub fn parse<R>(text: &str) -> Result<R, RegistryError>
 where
     R: PinRegistry + DeserializeOwned,
@@ -254,10 +256,6 @@ mod tests {
 
         fn sha256(&self) -> &Digest {
             &self.sha256
-        }
-
-        fn set_sha256(&mut self, sha256: Digest) {
-            self.sha256 = sha256;
         }
 
         fn to_pinned_release(&self) -> PinnedRelease {

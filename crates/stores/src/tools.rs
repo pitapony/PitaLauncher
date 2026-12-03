@@ -94,10 +94,6 @@ impl Pinned for ToolPin {
         &self.sha256
     }
 
-    fn set_sha256(&mut self, sha256: Digest) {
-        self.sha256 = sha256;
-    }
-
     fn to_pinned_release(&self) -> PinnedRelease {
         PinnedRelease {
             source: self.source,
@@ -198,8 +194,7 @@ impl PinRegistry for Registry {
         &mut self.tools
     }
 
-    /// A store-tool pin must also name its tool, program, project, tag and
-    /// asset; the shared check only covers the digest.
+    /// A store-tool pin must name its tool, program, project, tag and asset.
     fn validate_pin(&self, pin: &ToolPin) -> Result<(), RegistryError> {
         let missing = [
             ("tool", pin.tool.as_str()),
@@ -495,6 +490,11 @@ fn link_tool(dir: &Path, pin: &ToolPin) -> Result<PathBuf, ToolInstallError> {
 mod tests {
     use super::*;
 
+    /// A validated digest built from a fixture string.
+    fn as_digest(text: &str) -> Digest {
+        text.parse().unwrap()
+    }
+
     /// A pin for `tool` whose program and tag are distinctive, so a status
     /// assertion can tell which pin a path came from.
     fn pin(tool: &str) -> ToolPin {
@@ -505,7 +505,7 @@ mod tests {
             project: format!("example/{tool}"),
             tag: "v9.9.9".to_string(),
             asset: format!("{tool}_linux_x86_64"),
-            sha256: "a".repeat(64).parse().unwrap(),
+            sha256: as_digest(&"a".repeat(64)),
         }
     }
 
@@ -667,7 +667,7 @@ sha256 = "not-a-digest"
         let shipped = Registry::shipped();
         let replacement = Registry {
             tools: vec![ToolPin {
-                sha256: "b".repeat(64).parse().unwrap(),
+                sha256: as_digest(&"b".repeat(64)),
                 tag: "0.99.0".to_string(),
                 ..shipped.get("legendary").unwrap().clone()
             }],
@@ -844,7 +844,7 @@ sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             project: format!("example/{tool}"),
             tag: tag.to_string(),
             asset: format!("{tool}_linux_x86_64"),
-            sha256: sha256_hex(bytes).parse().unwrap(),
+            sha256: as_digest(&sha256_hex(bytes)),
         }
     }
 
@@ -927,7 +927,7 @@ sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"#!/bin/sh\n".to_vec();
         let mut pin = pin_for("legendary", "0.21.1", &bytes);
-        pin.sha256 = "0".repeat(64).parse().unwrap();
+        pin.sha256 = as_digest(&"0".repeat(64));
         let fetcher = fetcher_for(&pin, bytes);
 
         let error = install(&pin, dir.path(), &fetcher).unwrap_err();

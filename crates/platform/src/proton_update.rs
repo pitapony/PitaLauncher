@@ -78,10 +78,6 @@ impl Pinned for ProtonPin {
         &self.sha256
     }
 
-    fn set_sha256(&mut self, sha256: Digest) {
-        self.sha256 = sha256;
-    }
-
     fn to_pinned_release(&self) -> PinnedRelease {
         PinnedRelease {
             source: self.source,
@@ -301,6 +297,11 @@ mod tests {
     use std::fs;
     use std::io::Write;
 
+    /// A validated digest built from a fixture string.
+    fn as_digest(text: &str) -> Digest {
+        text.parse().unwrap()
+    }
+
     fn script_proton(dir: &Path, name: &str) {
         let build = dir.join(name);
         fs::create_dir_all(&build).unwrap();
@@ -336,7 +337,7 @@ mod tests {
             project: "GloriousEggroll/proton-ge-custom".to_string(),
             tag: name.to_string(),
             asset: format!("{name}.tar.gz"),
-            sha256: sha256_hex(archive).parse().unwrap(),
+            sha256: as_digest(&sha256_hex(archive)),
         }
     }
 
@@ -376,7 +377,7 @@ mod tests {
         let replacement = Registry {
             builds: vec![ProtonPin {
                 name: name.clone(),
-                sha256: "a".repeat(64).parse().unwrap(),
+                sha256: as_digest(&"a".repeat(64)),
                 ..shipped.builds[0].clone()
             }],
         };
@@ -436,7 +437,7 @@ mod tests {
         let name = "GE-Proton11-14-x86_64";
         let archive = ge_like_archive(name);
         let mut pin = pin_for(name, &archive);
-        pin.sha256 = "0".repeat(64).parse().unwrap();
+        pin.sha256 = as_digest(&"0".repeat(64));
         let fetcher = fetcher_for(&pin, archive);
 
         let error = apply(&pin, dir.path(), &fetcher).unwrap_err();
