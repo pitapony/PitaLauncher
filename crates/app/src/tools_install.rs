@@ -682,7 +682,7 @@ mod tests {
             project: format!("example/{tool}"),
             tag: tag.to_string(),
             asset: format!("{tool}_linux_x86_64"),
-            sha256: sha256_hex(bytes),
+            sha256: sha256_hex(bytes).parse().unwrap(),
         }
     }
 
@@ -832,7 +832,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"#!/bin/sh\n".to_vec();
         let mut pin = pin_for("nile", "v1.2.0", &bytes);
-        pin.sha256 = "0".repeat(64);
+        pin.sha256 = "0".repeat(64).parse().unwrap();
         let fetcher = fetcher_for(&pin, bytes);
 
         let registry = Registry {

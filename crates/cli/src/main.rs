@@ -12254,7 +12254,7 @@ mod tests {
             project: format!("example/{tool}"),
             tag: tag.to_string(),
             asset: format!("{tool}_linux_x86_64"),
-            sha256: pitagames_mods::release::sha256_hex(bytes),
+            sha256: pitagames_mods::release::sha256_hex(bytes).parse().unwrap(),
         }
     }
 
@@ -12323,7 +12323,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"#!/bin/sh\n".to_vec();
         let mut pin = tool_pin("legendary", "0.21.1", &bytes);
-        pin.sha256 = "0".repeat(64);
+        pin.sha256 = "0".repeat(64).parse().unwrap();
         let fetcher = tool_fetcher(&pin, bytes);
 
         let registry = tools::Registry {

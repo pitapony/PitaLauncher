@@ -245,7 +245,7 @@ mod tests {
             tag: "v9.9.9".to_string(),
             version: Version::parse("9.9.9").unwrap(),
             asset: asset.to_string(),
-            sha256: digest,
+            sha256: digest.parse().unwrap(),
         };
 
         let exe = dir.join("Game/Game.exe");

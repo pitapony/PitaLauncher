@@ -40,6 +40,7 @@ network, no game and no webview.
 | `release::ReleaseSource` | `GitLab` / `GitHub`: the release API URL and its JSON shape |
 | `release::Release` / `ReleaseAsset` | a tag and its downloadable assets, host-agnostic |
 | `release::PinnedRelease` | `{ source, project, tag, asset, sha256 }` — the pin |
+| `release::Digest` | a validated SHA-256 digest (64 lowercase hex), serde-transparent |
 | `release::Fetched` | the bytes and the digest they actually had |
 | `release::ArchiveKind` | `Zip` / `TarZstd` / `TarGz` / `Tar`, detected by magic bytes |
 | `release::sha256_hex` / `unpack_bytes` / `unpack_bytes_with` | the digest, and the safe unpack (+ an explicit `LinkPolicy`) |
@@ -47,9 +48,14 @@ network, no game and no webview.
 | `release::FetchedRelease` | asset, verified SHA-256, kind, extracted file list, dest |
 | `release::ReleaseError` | every failure, named |
 
-**The pin is authoritative.** `PinnedRelease::fetch` resolves the release, finds
-the named asset, downloads it and hashes it; a byte stream whose SHA-256 is not
-the shipped pin is refused. When the host *also* published a digest and it
+**The pin is authoritative.** A pin's digest is a `release::Digest` — a value
+validated to 64 lowercase hex at the boundary (a `TryFrom`/`FromStr`, or serde
+deserialisation, which shares the wire shape so `sha256 = "…"` round-trips
+unchanged) — so no code path can hold a digest that is not one. The shared
+registry's `Pinned::sha256()` and `set_sha256()`, and every pin struct
+(`ToolPin`, `ProtonPin`, `HelixsrPin`, `BackendPin`), use it. `PinnedRelease::fetch`
+resolves the release, finds the named asset, downloads it and hashes it; a byte
+stream whose SHA-256 is not the shipped pin is refused. When the host *also* published a digest and it
 disagrees with the bytes, that is refused too, because a host that contradicts
 its own published digest is not something to install from. The two hosts differ
 only in their JSON — GitHub's `browser_download_url` + `digest`, GitLab's

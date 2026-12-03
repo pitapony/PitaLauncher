@@ -12,9 +12,10 @@
 //!
 //! A caller implements two traits — [`Pinned`] for one pin and [`PinRegistry`]
 //! for the document that holds them — and gets [`parse`], [`load`], [`effective`],
-//! [`merge`], [`get`], [`validate`] and friends for free. Each pin's digest is
-//! normalised to lowercase once, at the boundary, and every digest is checked as
-//! a 64-character hex string in exactly one place.
+//! [`merge`], [`get`], [`validate`] and friends for free. A pin's digest is a
+//! [`Digest`], so it is validated and normalised to lowercase once, at the
+//! boundary (deserialisation): a malformed digest cannot exist in the type
+//! system, and [`validate`] is left to check only the site-specific rules.
 //!
 //! ```text
 //!  Registry (shipped + user) ──► [Pinned { key, source, project, tag, asset, sha256 }]
@@ -28,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 
-use crate::release::PinnedRelease;
+use crate::release::{Digest, PinnedRelease};
 
 /// One entry in a [`PinRegistry`]: a release pinned to an asset and a SHA-256.
 ///
@@ -40,11 +41,11 @@ pub trait Pinned: Clone {
     /// The stable identity used for lookup, merge and diagnostics.
     fn key(&self) -> &str;
 
-    /// The pinned SHA-256 (lowercase hex once normalised at the boundary).
-    fn sha256(&self) -> &str;
+    /// The pinned SHA-256.
+    fn sha256(&self) -> &Digest;
 
-    /// Replace the digest, so it can be normalised to lowercase as it loads.
-    fn set_sha256(&mut self, sha256: String);
+    /// Replace the digest; a [`Digest`] is already validated and lowercase.
+    fn set_sha256(&mut self, sha256: Digest);
 
     /// The [`PinnedRelease`] this pin resolves to.
     fn to_pinned_release(&self) -> PinnedRelease;
@@ -78,25 +79,20 @@ pub trait PinRegistry {
     }
 }
 
-/// Parse a registry document, normalising every digest to lowercase.
+/// Parse a registry document.
 ///
-/// Like `toml` deserialisation, this does not *validate*: a document that parses
-/// is returned even with a malformed digest, so a caller can surface the same
-/// document through [`validate`] (or [`parse_validated`]). Every digest is
-/// lowered here, once, so the stored value is canonical.
+/// A pin's digest is a [`Digest`], so deserialisation validates it and
+/// lower-cases it in one step: a malformed digest is refused here, as a named
+/// TOML error, rather than carried through for [`validate`] to catch. The
+/// site-specific rules remain [`validate`]'s job.
 pub fn parse<R>(text: &str) -> Result<R, RegistryError>
 where
     R: PinRegistry + DeserializeOwned,
 {
-    let mut registry: R = toml::from_str(text).map_err(|source| RegistryError::Toml {
+    toml::from_str(text).map_err(|source| RegistryError::Toml {
         label: R::LABEL,
         source,
-    })?;
-    for pin in registry.pins_mut() {
-        let lower = pin.sha256().to_ascii_lowercase();
-        pin.set_sha256(lower);
-    }
-    Ok(registry)
+    })
 }
 
 /// Parse, then [`validate`].
@@ -187,10 +183,12 @@ where
     registry.pins().is_empty()
 }
 
-/// Check every pin: its site-specific rules, then a real 64-hex SHA-256.
+/// Check every pin's site-specific rules.
 ///
-/// This is the only digest check in the codebase: the shipped data is validated,
-/// not a downloaded artifact (the fetch itself is verified against the pin in
+/// The digest itself is not re-checked: a pin's `sha256` is a [`Digest`], so it
+/// was validated as it deserialised (see [`parse`]) and cannot be malformed by
+/// the time a pin exists. This validates the shipped data, not a downloaded
+/// artifact (the fetch itself is verified against the pin in
 /// [`PinnedRelease::fetch`](crate::release::PinnedRelease::fetch)).
 pub fn validate<R>(registry: &R) -> Result<(), RegistryError>
 where
@@ -198,13 +196,6 @@ where
 {
     for pin in registry.pins() {
         registry.validate_pin(pin)?;
-        let digest = pin.sha256();
-        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(RegistryError::InvalidPin {
-                key: pin.key().to_string(),
-                detail: format!("`sha256` is not a 64-hex digest: {digest}"),
-            });
-        }
     }
     Ok(())
 }
@@ -232,7 +223,10 @@ pub enum RegistryError {
         source: toml::de::Error,
     },
 
-    /// A pin was missing a field or carried a malformed digest.
+    /// A pin was missing a required field.
+    ///
+    /// A malformed digest is not this: a pin's `sha256` is a [`Digest`], so it is
+    /// refused — as [`Toml`](Self::Toml) — while the document deserialises.
     #[error("the `{key}` pin is invalid: {detail}")]
     InvalidPin {
         /// The pin's [`Pinned::key`].
@@ -250,7 +244,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
     struct TestPin {
         id: String,
-        sha256: String,
+        sha256: Digest,
     }
 
     impl Pinned for TestPin {
@@ -258,11 +252,11 @@ mod tests {
             &self.id
         }
 
-        fn sha256(&self) -> &str {
+        fn sha256(&self) -> &Digest {
             &self.sha256
         }
 
-        fn set_sha256(&mut self, sha256: String) {
+        fn set_sha256(&mut self, sha256: Digest) {
             self.sha256 = sha256;
         }
 
@@ -303,23 +297,21 @@ mod tests {
     #[test]
     fn parse_normalises_the_digest_to_lowercase() {
         let registry: TestRegistry = parse(&text("a", &"AB".repeat(32))).unwrap();
-        assert_eq!(registry.pins[0].sha256, "ab".repeat(32));
+        assert_eq!(registry.pins[0].sha256.as_str(), "ab".repeat(32));
     }
 
     #[test]
-    fn parse_does_not_validate_a_digest() {
-        // It parses (the caller can surface the document), but validate refuses.
-        let registry: TestRegistry = parse(&text("a", "not-a-digest")).unwrap();
-        assert!(matches!(
-            validate(&registry),
-            Err(RegistryError::InvalidPin { ref key, .. }) if key == "a"
-        ));
+    fn parse_refuses_a_malformed_digest() {
+        // The `Digest` type validates as the document deserialises, so a
+        // malformed digest never makes it into a pin.
+        let error = parse::<TestRegistry>(&text("a", "not-a-digest")).unwrap_err();
+        assert!(matches!(error, RegistryError::Toml { label, .. } if label == "test pin"));
     }
 
     #[test]
     fn parse_validated_refuses_a_bad_digest() {
         let error = parse_validated::<TestRegistry>(&text("a", "nope")).unwrap_err();
-        assert!(matches!(error, RegistryError::InvalidPin { .. }), "{error}");
+        assert!(matches!(error, RegistryError::Toml { .. }), "{error}");
     }
 
     #[test]
@@ -346,8 +338,8 @@ mod tests {
 
         let merged = merge(base, other);
         assert_eq!(merged.pins.len(), 2, "a replaces, b is added");
-        assert_eq!(get(&merged, "a").unwrap().sha256, "2".repeat(64));
-        assert_eq!(get(&merged, "b").unwrap().sha256, "3".repeat(64));
+        assert_eq!(get(&merged, "a").unwrap().sha256.as_str(), "2".repeat(64));
+        assert_eq!(get(&merged, "b").unwrap().sha256.as_str(), "3".repeat(64));
     }
 
     #[test]
@@ -365,7 +357,7 @@ mod tests {
         .unwrap();
 
         let registry: TestRegistry = effective(&text("a", &"1".repeat(64)), Some(&path)).unwrap();
-        assert_eq!(get(&registry, "a").unwrap().sha256, "9".repeat(64));
+        assert_eq!(get(&registry, "a").unwrap().sha256.as_str(), "9".repeat(64));
         assert!(get(&registry, "c").is_some(), "a new pin is added");
     }
 
@@ -385,13 +377,13 @@ mod tests {
 
         let error =
             effective::<TestRegistry>(&text("a", &"1".repeat(64)), Some(&path)).unwrap_err();
-        assert!(matches!(error, RegistryError::InvalidPin { .. }), "{error}");
+        assert!(matches!(error, RegistryError::Toml { .. }), "{error}");
     }
 
     #[test]
     fn effective_refuses_a_malformed_shipped_digest() {
         let error = effective::<TestRegistry>(&text("a", "nope"), None).unwrap_err();
-        assert!(matches!(error, RegistryError::InvalidPin { .. }), "{error}");
+        assert!(matches!(error, RegistryError::Toml { .. }), "{error}");
     }
 
     #[test]
@@ -411,7 +403,7 @@ mod tests {
         fs::write(&path, text("a", "nope")).unwrap();
         assert!(matches!(
             load_validated::<TestRegistry>(&path),
-            Err(RegistryError::InvalidPin { .. })
+            Err(RegistryError::Toml { .. })
         ));
     }
 
@@ -420,7 +412,7 @@ mod tests {
         let registry: TestRegistry = parse(&text("a", &"a".repeat(64))).unwrap();
         let release = registry.pins[0].to_pinned_release();
         assert_eq!(release.project, "a");
-        assert_eq!(release.sha256, "a".repeat(64));
+        assert_eq!(release.sha256.as_str(), "a".repeat(64));
     }
 
     #[test]

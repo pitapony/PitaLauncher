@@ -368,7 +368,7 @@ FGType=fsr3
             project: "optiscaler/OptiScaler".to_string(),
             tag: "v0.9.0-test".to_string(),
             asset: "OptiScaler.zip".to_string(),
-            sha256: digest,
+            sha256: digest.parse().unwrap(),
         };
         (pin, fetcher)
     }
@@ -571,7 +571,7 @@ FGType=fsr3
         let staging = tempfile::tempdir().unwrap();
         let root = game(dir.path());
         let (mut pin, fetcher) = fixture();
-        pin.sha256 = "0".repeat(64);
+        pin.sha256 = "0".repeat(64).parse().unwrap();
         let before = tree_hash(&root).unwrap();
 
         let error = deploy(&root, &pin, &fetcher, staging.path(), &[]).unwrap_err();

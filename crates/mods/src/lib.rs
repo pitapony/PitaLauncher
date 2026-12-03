@@ -52,9 +52,9 @@ pub use manifest::{
 };
 pub use registry::{PinRegistry, Pinned, RegistryError};
 pub use release::{
-    ArchiveKind, FetchError, Fetched, FetchedRelease, Fetcher, LinkPolicy, MapFetcher,
-    PinnedRelease, Release, ReleaseAsset, ReleaseError, ReleaseSource, Unpacked, sha256_hex,
-    unpack_bytes, unpack_bytes_with,
+    ArchiveKind, Digest, DigestError, FetchError, Fetched, FetchedRelease, Fetcher, LinkPolicy,
+    MapFetcher, PinnedRelease, Release, ReleaseAsset, ReleaseError, ReleaseSource, Unpacked,
+    sha256_hex, unpack_bytes, unpack_bytes_with,
 };
 pub use tierb::{
     Deployment, DllName, TierBError, choose_dll, deploy, override_env, resolve_exe_dir, uninstall,
