@@ -70,6 +70,7 @@ mod icon;
 mod launch_start;
 mod library;
 mod log_view;
+mod mod_install;
 mod navigation;
 mod nr_install;
 mod nr_install_view;

@@ -34,5 +34,5 @@ tokio = { workspace = true, features = ["time"] }
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true
+pitagames-testkit.workspace = true
 tokio.workspace = true
-zip.workspace = true

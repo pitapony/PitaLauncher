@@ -196,7 +196,7 @@ pub enum RegistryError {
 mod tests {
     use super::*;
     use pitagames_mods::release::{MapFetcher, sha256_hex};
-    use std::io::Write as _;
+    use pitagames_testkit::zip_bytes;
 
     #[test]
     fn the_shipped_registry_pins_helixsr() {
@@ -282,22 +282,6 @@ sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         assert_eq!(release.tag, pin.tag);
         assert_eq!(release.asset, pin.asset);
         assert_eq!(release.sha256, pin.sha256);
-    }
-
-    /// A zip holding the two files an upstream HelixSR package ships.
-    fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            for (name, data) in files {
-                writer
-                    .start_file(*name, zip::write::SimpleFileOptions::default())
-                    .unwrap();
-                writer.write_all(data).unwrap();
-            }
-            writer.finish().unwrap();
-        }
-        cursor.into_inner()
     }
 
     /// A fixture archive plus the pin and fetcher that resolve it offline.

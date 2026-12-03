@@ -15,6 +15,7 @@ members = [
     "crates/shim",
     "crates/cli",
     "crates/app",
+    "crates/testkit",
 ]
 
 [workspace.package]
@@ -37,6 +38,8 @@ pitagames-net = { path = "crates/net" }
 pitagames-repair = { path = "crates/repair" }
 pitagames-secrets = { path = "crates/secrets" }
 pitagames-input = { path = "crates/input" }
+# Dev-only: shared test fixtures (never in a shipped binary).
+pitagames-testkit = { path = "crates/testkit" }
 
 anyhow = "1.0"
 async-trait = "0.1"
