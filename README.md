@@ -242,6 +242,7 @@ issue templates in [`.github/ISSUE_TEMPLATE`](.github/ISSUE_TEMPLATE).
 - [`docs/m2-store-status.md`](docs/m2-store-status.md) — the store status row and the unified update list.
 - [`docs/m2-store-sync.md`](docs/m2-store-sync.md) — the library sync that writes the CLI stores' rows.
 - [`docs/m2-store-installs.md`](docs/m2-store-installs.md) — the GUI install flow that drives the install queue.
+- [`docs/m2-storage-locations.md`](docs/m2-storage-locations.md) — where store games install (the `[storage]` games root), extra library roots and per-game relocate.
 - [`docs/m2-launch.md`](docs/m2-launch.md) — the umu/Proton and store-client launch hand-off.
 - [`docs/m2-runtime-editor.md`](docs/m2-runtime-editor.md) — the per-game runtime editor for non-Steam rows.
 - [`docs/m2-auth-terminal.md`](docs/m2-auth-terminal.md) — the in-app store sign-in terminal.

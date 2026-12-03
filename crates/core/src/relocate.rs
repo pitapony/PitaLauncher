@@ -10,7 +10,8 @@
 //! it is deliberately framework-free so the detail page and the store planner's
 //! tests can both drive the same code. Only an **installed, non-Steam** row has
 //! a folder to locate: a not-installed row has no files to move, and Steam's
-//! library folders are Steam's own (ADR-0008).
+//! library folders are Steam's own (plan §4; Steam's only writes are the guarded
+//! config edits, ADR-0018).
 
 use std::path::PathBuf;
 
@@ -46,7 +47,8 @@ pub struct Relocated {
 /// The one gate the detail page (to offer the action) and the action itself (to
 /// accept it) share, so a controller and a click cannot disagree about when a
 /// game's folder can be located. A not-installed row has no files to move, and
-/// Steam's library folders are Steam's own (ADR-0008).
+/// Steam's library folders are Steam's own (plan §4; the only Steam writes are
+/// guarded config edits, ADR-0018).
 #[must_use]
 pub fn offers_relocate(game: &Game) -> bool {
     game.installed && game.id.store != Store::Steam

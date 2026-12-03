@@ -17,8 +17,9 @@
 //! webview.
 //!
 //! Steam is deliberately absent: its library folders are Steam's own, read and
-//! never written (ADR-0008), so only the default and the three CLI stores
-//! (Epic, Amazon, GOG) have a destination here.
+//! never written (plan §4; Steam's only writes are the guarded config edits,
+//! ADR-0018), so only the default and the three CLI stores (Epic, Amazon, GOG)
+//! have a destination here.
 
 use std::path::{Path, PathBuf};
 
@@ -118,7 +119,7 @@ impl StorageTarget {
             Self::Store(Store::Gog) => t("settings.storage.gog"),
             // No `StorageTarget` for these is ever built (`StorageTarget::ALL`
             // lists the three CLI stores); Steam's library folders are Steam's
-            // own (ADR-0008) and `Local` games have no store destination.
+            // own (plan §4) and `Local` games have no store destination.
             Self::Store(Store::Steam | Store::Local) => {
                 unreachable!("only the three CLI stores have a games destination")
             }
