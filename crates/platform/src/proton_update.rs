@@ -28,16 +28,18 @@
 //! **Store CLIs are the package manager's job.** This module manages Proton
 //! builds only; it never updates `legendary`/`nile`/`lgogdownloader`/`gogdl`.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use pitagames_core::paths;
+use pitagames_mods::registry::{self, PinRegistry, Pinned};
 use pitagames_mods::release::{
     FetchedRelease, Fetcher, LinkPolicy, PinnedRelease, ReleaseError, ReleaseSource,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::proton::ProtonKind;
+
+pub use pitagames_mods::registry::RegistryError;
 
 /// The shipped pin registry, embedded at build time.
 ///
@@ -67,9 +69,20 @@ pub struct ProtonPin {
     pub sha256: String,
 }
 
-impl ProtonPin {
-    /// The [`PinnedRelease`] this pin resolves to.
-    pub fn pinned(&self) -> PinnedRelease {
+impl Pinned for ProtonPin {
+    fn key(&self) -> &str {
+        &self.name
+    }
+
+    fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    fn set_sha256(&mut self, sha256: String) {
+        self.sha256 = sha256;
+    }
+
+    fn to_pinned_release(&self) -> PinnedRelease {
         PinnedRelease {
             source: self.source,
             project: self.project.clone(),
@@ -77,6 +90,13 @@ impl ProtonPin {
             asset: self.asset.clone(),
             sha256: self.sha256.clone(),
         }
+    }
+}
+
+impl ProtonPin {
+    /// The [`PinnedRelease`] this pin resolves to.
+    pub fn pinned(&self) -> PinnedRelease {
+        self.to_pinned_release()
     }
 }
 
@@ -90,16 +110,12 @@ pub struct Registry {
 impl Registry {
     /// Parse a registry document.
     pub fn parse(text: &str) -> Result<Self, RegistryError> {
-        Ok(toml::from_str(text)?)
+        registry::parse(text)
     }
 
     /// Read a registry from a file.
     pub fn load(path: &Path) -> Result<Self, RegistryError> {
-        let text = fs::read_to_string(path).map_err(|source| RegistryError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::parse(&text)
+        registry::load(path)
     }
 
     /// The shipped registry.
@@ -116,38 +132,35 @@ impl Registry {
     /// move a build to a newer release without waiting for a PitaGames update);
     /// a new name is added. A missing user file is not an error.
     pub fn effective(user_path: Option<&Path>) -> Result<Self, RegistryError> {
-        let mut registry = Self::shipped();
-        if let Some(path) = user_path
-            && path.is_file()
-        {
-            registry = registry.merge(Self::load(path)?);
-        }
-        Ok(registry)
+        registry::effective(SHIPPED, user_path)
     }
 
     /// Fold `other` in, `other`'s pin winning on a name collision.
     #[must_use]
-    pub fn merge(mut self, other: Self) -> Self {
-        for pin in other.builds {
-            match self
-                .builds
-                .iter_mut()
-                .find(|existing| existing.name == pin.name)
-            {
-                Some(existing) => *existing = pin,
-                None => self.builds.push(pin),
-            }
-        }
-        self
+    pub fn merge(self, other: Self) -> Self {
+        registry::merge(self, other)
     }
 
     /// The pin with this name, if any.
     pub fn get(&self, name: &str) -> Option<&ProtonPin> {
-        self.builds.iter().find(|pin| pin.name == name)
+        registry::get(self, name)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.builds.is_empty()
+        registry::is_empty(self)
+    }
+}
+
+impl PinRegistry for Registry {
+    type Pin = ProtonPin;
+    const LABEL: &'static str = "Proton pin";
+
+    fn pins(&self) -> &[ProtonPin] {
+        &self.builds
+    }
+
+    fn pins_mut(&mut self) -> &mut Vec<ProtonPin> {
+        &mut self.builds
     }
 }
 
@@ -276,27 +289,11 @@ pub fn apply(
     })
 }
 
-/// Why a registry could not be read.
-#[derive(Debug, thiserror::Error)]
-pub enum RegistryError {
-    #[error("cannot read {path}: {source}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("the Proton pin registry could not be read: {source}")]
-    Toml {
-        #[from]
-        source: toml::de::Error,
-    },
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pitagames_mods::release::{MapFetcher, sha256_hex};
+    use std::fs;
     use std::io::Write;
 
     fn script_proton(dir: &Path, name: &str) {
