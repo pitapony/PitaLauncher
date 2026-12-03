@@ -80,7 +80,13 @@ like a valid empty answer unless the caller checks for it.
 3. A cached **installed** row the listing never mentions is kept. That covers
    GOG (no install listing at all) and the importers: Heroic/Lutris/Bottles know
    about trees the store CLI cannot report.
-4. Everything that remains is sorted again, so the result is deterministic.
+4. A **user-set** install directory (`Game::install_dir_user_set`, from a
+   per-game relocate) wins over the store's own while the folder still exists on
+   disk — the store never learns the files moved, so its reported path is the
+   stale one. A store's own update still applies to a row the user never
+   re-pointed, and once the user's folder is gone the store's path takes over
+   again. This is the one filesystem check in `merge` (ticket **#81**).
+5. Everything that remains is sorted again, so the result is deterministic.
 
 `merge` only ever looks at one store's cached rows — a Steam scan and an Epic
 sync share the `games` table without either touching the other's rows.
@@ -97,7 +103,9 @@ sync share the `games` table without either touching the other's rows.
   `upsert_games` and the new method, so the `ON CONFLICT` behavior cannot drift
   between them. `playtime_secs`/`last_played` stay out of the update set: a store
   listing never knows them, so a resync must not wipe the playtime the store
-  reported earlier.
+  reported earlier. `install_dir` and `install_dir_user_set` *are* in the update
+  set, so the merge's decision (keep the user's folder, or take the store's) is
+  exactly what the cache then holds.
 
 A row whose `GameId.store` is not the store being replaced is refused
 (`Error::Data`, `column = "games.store"`) **before** anything is written, so a

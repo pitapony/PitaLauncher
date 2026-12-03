@@ -36,6 +36,7 @@ pub mod capture;
 pub mod conflict;
 pub mod ini;
 pub mod manifest;
+pub mod registry;
 pub mod release;
 pub mod tierb;
 
@@ -49,6 +50,7 @@ pub use manifest::{
     BACKUP_DIR, MANIFEST_NAME, MANIFEST_VERSION, ModEntry, ModError, ModIssue, ModManifest,
     ModSource, RecordedFile, RestoreReport, VerifyReport, file_hash, safe_relative, tree_hash,
 };
+pub use registry::{PinRegistry, Pinned, RegistryError};
 pub use release::{
     ArchiveKind, FetchError, Fetched, FetchedRelease, Fetcher, LinkPolicy, MapFetcher,
     PinnedRelease, Release, ReleaseAsset, ReleaseError, ReleaseSource, Unpacked, sha256_hex,

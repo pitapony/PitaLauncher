@@ -11721,23 +11721,13 @@ mod tests {
     #[test]
     fn mods_release_fetches_and_unpacks_a_fixture() {
         use sha2::{Digest as _, Sha256};
-        use std::io::Write as _;
 
         let temp = tempfile::tempdir().unwrap();
         let fixture = temp.path().join("fixture");
         fs::create_dir_all(&fixture).unwrap();
 
         // A tiny zip with one file, and its SHA-256 pin.
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            writer
-                .start_file("mod/tool.dll", zip::write::SimpleFileOptions::default())
-                .unwrap();
-            writer.write_all(b"the tool").unwrap();
-            writer.finish().unwrap();
-        }
-        let archive = cursor.into_inner();
+        let archive = pitagames_testkit::zip_bytes(&[("mod/tool.dll", b"the tool")]);
         let digest = format!("{:x}", Sha256::digest(&archive));
 
         fs::write(fixture.join("DLSSNR.zip"), &archive).unwrap();
@@ -11881,36 +11871,20 @@ mod tests {
     #[test]
     fn mods_tierb_deploys_and_uninstalls_over_a_fixture() {
         use sha2::{Digest as _, Sha256};
-        use std::io::Write as _;
 
         let temp = tempfile::tempdir().unwrap();
         let fixture = temp.path().join("fixture");
         fs::create_dir_all(&fixture).unwrap();
 
         // A fixture OptiScaler release: the DLL, the ini, and a support file.
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            for (name, data) in [
-                ("OptiScaler.dll", b"the dll bytes".as_slice()),
-                (
-                    "OptiScaler.ini",
-                    b"; upstream\n[Upscalers]\nDx12Upscaler=fsr4\n\n[FrameGen]\nEnabled=false\n"
-                        .as_slice(),
-                ),
-                (
-                    "OptiScaler/Licenses/OptiScaler.txt",
-                    b"the license".as_slice(),
-                ),
-            ] {
-                writer
-                    .start_file(name, zip::write::SimpleFileOptions::default())
-                    .unwrap();
-                writer.write_all(data).unwrap();
-            }
-            writer.finish().unwrap();
-        }
-        let archive = cursor.into_inner();
+        let archive = pitagames_testkit::zip_bytes(&[
+            ("OptiScaler.dll", b"the dll bytes"),
+            (
+                "OptiScaler.ini",
+                b"; upstream\n[Upscalers]\nDx12Upscaler=fsr4\n\n[FrameGen]\nEnabled=false\n",
+            ),
+            ("OptiScaler/Licenses/OptiScaler.txt", b"the license"),
+        ]);
         let digest = format!("{:x}", Sha256::digest(&archive));
         fs::write(fixture.join("OptiScaler.zip"), &archive).unwrap();
         fs::write(
@@ -14147,26 +14121,12 @@ GPU0:
     #[test]
     fn helixsr_prints_and_fetches_a_pinned_fixture() {
         use sha2::{Digest as _, Sha256};
-        use std::io::Write as _;
 
         let temp = tempfile::tempdir().unwrap();
 
         // A HelixSR-shaped zip: the scaler plus upstream's setup script.
-        let archive = {
-            let mut cursor = std::io::Cursor::new(Vec::new());
-            {
-                let mut writer = zip::ZipWriter::new(&mut cursor);
-                writer
-                    .start_file(
-                        "HelixSR-Scaler/helixsr.dll",
-                        zip::write::SimpleFileOptions::default(),
-                    )
-                    .unwrap();
-                writer.write_all(b"the scaler").unwrap();
-                writer.finish().unwrap();
-            }
-            cursor.into_inner()
-        };
+        let archive =
+            pitagames_testkit::zip_bytes(&[("HelixSR-Scaler/helixsr.dll", b"the scaler")]);
         let digest = format!("{:x}", Sha256::digest(&archive));
 
         let fixture = temp.path().join("fixture");

@@ -28,12 +28,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::rc::Rc;
 use std::thread;
 
-use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use futures_util::StreamExt as _;
-use futures_util::lock::Mutex as AsyncMutex;
+use futures_channel::mpsc::UnboundedSender;
 use pitagames_core::GameId;
 use pitagames_db::StoredJob;
 use pitagames_stores::cli::CliOptions;
@@ -42,6 +39,8 @@ use pitagames_stores::queue::{
     InstallJob, InstallQueue, Interrupted, JobKind, JobProgress, JobState, QueueError, StartOutcome,
 };
 use pitagames_stores::sync::Backends;
+
+use crate::channel::Channel;
 
 /// How a worker's run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,42 +70,8 @@ pub enum InstallEvent {
 ///
 /// One channel belongs to the app: the grid holds the sender to queue work and
 /// the Downloads board reads the queue, while a single drain future owns the
-/// receiver. `use_hook` needs a `Clone` value and an `UnboundedReceiver` is not
-/// one, so the receiver sits behind an async mutex — the same shape as the
-/// activation requests.
-#[derive(Clone)]
-pub struct InstallChannel {
-    sender: UnboundedSender<InstallEvent>,
-    receiver: Rc<AsyncMutex<Option<UnboundedReceiver<InstallEvent>>>>,
-}
-
-impl InstallChannel {
-    pub fn new() -> Self {
-        let (sender, receiver) = unbounded();
-        Self {
-            sender,
-            receiver: Rc::new(AsyncMutex::new(Some(receiver))),
-        }
-    }
-
-    /// A sender for the queue buttons; [`spawn`] takes one per worker.
-    pub fn sender(&self) -> UnboundedSender<InstallEvent> {
-        self.sender.clone()
-    }
-
-    /// Wait for the next worker report; `None` once the channel closes.
-    pub async fn next(&self) -> Option<InstallEvent> {
-        let mut slot = self.receiver.lock().await;
-        let receiver = slot.as_mut()?;
-        receiver.next().await
-    }
-}
-
-impl Default for InstallChannel {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// receiver. It is the shared [`Channel`], so the shape is defined once.
+pub type InstallChannel = Channel<InstallEvent>;
 
 /// The install queue plus what the Downloads board needs to render it.
 #[derive(Debug, Default, Clone)]

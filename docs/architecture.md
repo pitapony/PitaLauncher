@@ -34,7 +34,7 @@ Consequences a change must respect:
 Because the boundary is clean, the twelve pure crates build and test on the
 macOS development host; only `crates/app` needs the Arch container.
 
-## The twelve-crate workspace
+## The workspace crates
 
 | Crate | Package | Responsibility |
 |---|---|---|
@@ -50,6 +50,7 @@ macOS development host; only `crates/app` needs the Arch container.
 | `crates/shim` | `pitagames-shim` | `pitagames-shim` — reads `profiles/steam-<appid>.json`, flattens wrappers through `core::launch`, applies the env and forwards the exit code. |
 | `crates/cli` | `pitagames-cli` | The headless developer/read-only diagnostic CLI over every crate above. |
 | `crates/app` | `pitagames` | The Dioxus 0.7 desktop GUI — the only crate with RSX. |
+| `crates/testkit` | `pitagames-testkit` | **Dev/test-only** shared test fixtures (a pinned-release zip in memory); a `[dev-dependencies]` entry, never in a shipped binary. |
 
 `fixtures/` holds the VDF/ACF and store-CLI fixture shapes; `compat/` is the
 shipped compat DB; `packaging/` the PKGBUILD and the generated `.desktop`/

@@ -89,7 +89,7 @@ in `Cargo.toml` at 1.89 or higher.
 | `pitagames-stores` | Steam VDF/ACF scan + writers, and the M2 backends (Epic/Amazon/GOG) on one shared PTY CLI driver; importers (their own locations + the configured extra library roots); install queue + installer; the pinned store-tools registry + on-demand install (`tools`) | `docs/m2-cli-backend.md`, `m2-epic.md`, `m2-amazon.md`, `m2-gog.md`, `m2-importers.md`, `m2-storage-locations.md`, `m2-store-sync.md`, `m2-store-installs.md`, `m2-cancel-install.md`, `m2-store-tools.md`, `m1-launch-options.md`, `m1-compat-tool.md` |
 | `pitagames-metadata` | Steam `appdetails` fetch + `IPlayerService/GetOwnedGames`, rate limiting, cache policy | `docs/m1-metadata.md`, `m1-owned-games.md` |
 | `pitagames-platform` | Host detection + compilation: Proton, GPU, compat DB, capability matrix, `envc`, prefixes/disk, launch hand-off, NR, HelixSR (pin/install/uninstall), EAC, power, logs, verify/support | `docs/m1-proton.md`, `m3-gpu.md`, `m3-capability.md`, `m3-tiera.md`, `m1-compat-db.md`, `dlssnr.md`, `m3.5-nr-*.md`, `m3.5-helixsr.md`, `m3.5-helixsr-uninstall.md`, `eac-v2.md`, `m1-anticheat.md`, `m2-launch.md`, `m2-prefixes.md`, `v1.1-power.md`, `m1-diagnostics.md` |
-| `pitagames-mods` | Mod primitives: manifest + backup/restore (file-based `install` and the record-after ledger), release fetch + SHA-256 verify, INI patch, launch-option capture, Tier B deploy, conflict scan | `docs/mods-manifest.md`, `mods-primitives.md`, `m3-tierb.md`, `m3-injection-slot.md` |
+| `pitagames-mods` | Mod primitives: the shared pinned-release pin registry (`registry`) now used by every pinned surface, manifest + backup/restore (file-based `install` and the record-after ledger), release fetch + SHA-256 verify, INI patch, launch-option capture, Tier B deploy, conflict scan | `docs/mods-manifest.md`, `mods-primitives.md`, `m3-tierb.md`, `m3-injection-slot.md` |
 | `pitagames-net` | The production network client behind `mods::release::Fetcher`: a blocking rustls HTTP fetch (User-Agent, redirects, timeout, response-size cap) mapping every failure to a `FetchError` | `docs/v1-fetcher.md` |
 | `pitagames-repair` | Repair installation and the local settings export | `docs/m4-repair.md` |
 | `pitagames-secrets` | The Steam Web API key chain (env → keyring → `0600` file) | `docs/m1-owned-games.md` |
@@ -97,7 +97,8 @@ in `Cargo.toml` at 1.89 or higher.
 | `pitagames-art` | Art download → cover-crop → 2× WebP cache → token-guarded loopback server | `docs/m1-art.md` |
 | `pitagames-shim` | The Steam launch-options shim: reads `profiles/steam-<appid>.json`, flattens wrappers, `--explain` | `docs/m1-profile.md` |
 | `pitagames-cli` | The headless diagnostic/ops CLI (`pitagames-cli …`) | see below |
-| `pitagames-app` | The Dioxus GUI — **the only crate allowed to touch Dioxus/RSX** | `docs/console-mode.md`, `m2.5-home.md`, `m2.5-overlay.md`, `m2.5-safe-mode.md`, `m3-graphics.md`, `m3-settings.md`, `m2.5-console-library.md`, `v1-splash.md` |
+| `pitagames-app` | The Dioxus GUI — **the only crate allowed to touch Dioxus/RSX**; owns the one shared worker-event channel (`channel`: `Channel`/`RunEvent`/`next_run`, where the terminal's channel and run counter now live) and the one shared mod-install driver (`mod_install`) | `docs/console-mode.md`, `m2.5-home.md`, `m2.5-overlay.md`, `m2.5-safe-mode.md`, `m3-graphics.md`, `m3-settings.md`, `m2.5-console-library.md`, `v1-splash.md` |
+| `pitagames-testkit` | **Dev/test-only** shared test fixtures (e.g. `zip_bytes`, a pinned release zip in memory); a `[dev-dependencies]` entry only, never in a shipped binary | — |
 
 `pitagames-cli` subcommands: `scan`, `install`, `metadata`, `proton`, `gpu`, `capability`,
 `nr`, `helixsr`, `support {verify,bundle}`, `compat`, `anticheat`, `eac`, `profile`, `logs`, `import`,
@@ -201,6 +202,14 @@ Implemented and container-verified, all merged to `main`:
   consumers; the HelixSR orchestrator (pin, install, the record-derived ledger,
   uninstall, and the Graphics panel); the startup splash; the 4K/HiDPI pass; and the
   **Pita Launcher** display name, icon and accent.
+- **Integration refactors batch (`#58`, `#70`, `#74`, `#81`)** — the dev-only
+  **`pitagames-testkit`** crate (one shared `zip_bytes` release-zip fixture); the
+  pinned-release registry extracted to **`mods::registry`** and now read by every
+  pinned surface (store tools, Proton/GE updates, HelixSR and the DLSSNR backends),
+  with digests validated once at the boundary; the app's one worker-event primitive
+  **`app::channel`** (`Channel`, `RunEvent`, `next_run` — the terminal's channel and
+  run counter now live here) and one shared mod-install driver **`app::mod_install`**;
+  and a store sync that keeps a user-set install directory across a relocate.
 
 **Not hardware-validated** (ADR-0004): the M0 closer (`docs/M0-test.md` — one real Steam
 game with `DXVK_HUD=fps`), the graphics-validation paths, the NR flow, and the HelixSR

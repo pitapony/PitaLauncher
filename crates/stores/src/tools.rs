@@ -50,9 +50,12 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use pitagames_core::paths;
+use pitagames_mods::registry::{self, PinRegistry, Pinned};
 use pitagames_mods::release::{Fetcher, PinnedRelease, ReleaseError, ReleaseSource};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+
+pub use pitagames_mods::registry::RegistryError;
 
 /// The shipped pin registry, embedded at build time.
 ///
@@ -82,12 +85,20 @@ pub struct ToolPin {
     pub sha256: String,
 }
 
-impl ToolPin {
-    /// The [`PinnedRelease`] this pin resolves to.
-    ///
-    /// This is the bridge the install pipeline fetches through; it is a plain
-    /// data conversion and does not touch the network or the disk.
-    pub fn pinned(&self) -> PinnedRelease {
+impl Pinned for ToolPin {
+    fn key(&self) -> &str {
+        &self.tool
+    }
+
+    fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    fn set_sha256(&mut self, sha256: String) {
+        self.sha256 = sha256;
+    }
+
+    fn to_pinned_release(&self) -> PinnedRelease {
         PinnedRelease {
             source: self.source,
             project: self.project.clone(),
@@ -95,6 +106,16 @@ impl ToolPin {
             asset: self.asset.clone(),
             sha256: self.sha256.clone(),
         }
+    }
+}
+
+impl ToolPin {
+    /// The [`PinnedRelease`] this pin resolves to.
+    ///
+    /// This is the bridge the install pipeline fetches through; it is a plain
+    /// data conversion and does not touch the network or the disk.
+    pub fn pinned(&self) -> PinnedRelease {
+        self.to_pinned_release()
     }
 }
 
@@ -109,22 +130,20 @@ impl Registry {
     /// Parse a registry document.
     ///
     /// Digests are normalised to lowercase as they load, so the stored value is
-    /// canonical (a pin's `sha256` is documented as lowercase hex).
+    /// canonical (a pin's `sha256` is documented as lowercase hex). Validation
+    /// is [`validate`](Self::validate)'s job, so a malformed digest still parses.
+    ///
+    /// Kept deliberately, unlike Proton/HelixSR/DLSSNR: this registry exposes its
+    /// site-specific `validate_pin` rule (the empty-required-field check) through
+    /// a separate public [`validate`](Self::validate), and the production entry
+    /// point [`effective`](Self::effective) still validates at the boundary.
     pub fn parse(text: &str) -> Result<Self, RegistryError> {
-        let mut registry: Self = toml::from_str(text)?;
-        for pin in &mut registry.tools {
-            pin.sha256 = pin.sha256.to_ascii_lowercase();
-        }
-        Ok(registry)
+        registry::parse(text)
     }
 
-    /// Read a registry from a file.
+    /// Read a registry from a file (non-validating, like [`parse`](Self::parse)).
     pub fn load(path: &Path) -> Result<Self, RegistryError> {
-        let text = fs::read_to_string(path).map_err(|source| RegistryError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::parse(&text)
+        registry::load(path)
     }
 
     /// The shipped registry.
@@ -141,39 +160,22 @@ impl Registry {
     /// move a tool to a newer release without waiting for a PitaGames update); a
     /// new `tool` is added. A missing user file is not an error.
     pub fn effective(user_path: Option<&Path>) -> Result<Self, RegistryError> {
-        let mut registry = Self::shipped();
-        if let Some(path) = user_path
-            && path.is_file()
-        {
-            registry = registry.merge(Self::load(path)?);
-        }
-        registry.validate()?;
-        Ok(registry)
+        registry::effective(SHIPPED, user_path)
     }
 
     /// Fold `other` in, `other`'s pin winning on a `tool` collision.
     #[must_use]
-    pub fn merge(mut self, other: Self) -> Self {
-        for pin in other.tools {
-            match self
-                .tools
-                .iter_mut()
-                .find(|existing| existing.tool == pin.tool)
-            {
-                Some(existing) => *existing = pin,
-                None => self.tools.push(pin),
-            }
-        }
-        self
+    pub fn merge(self, other: Self) -> Self {
+        registry::merge(self, other)
     }
 
     /// The pin with this `tool` name, if any.
     pub fn get(&self, tool: &str) -> Option<&ToolPin> {
-        self.tools.iter().find(|pin| pin.tool == tool)
+        registry::get(self, tool)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        registry::is_empty(self)
     }
 
     /// Check every pin is well-formed: named, sourced, and carrying a real
@@ -182,29 +184,40 @@ impl Registry {
     /// This is the only "verification" this slice does — it validates the shipped
     /// data, not a downloaded artifact.
     pub fn validate(&self) -> Result<(), RegistryError> {
-        for pin in &self.tools {
-            let missing = [
-                ("tool", pin.tool.as_str()),
-                ("program", pin.program.as_str()),
-                ("project", pin.project.as_str()),
-                ("tag", pin.tag.as_str()),
-                ("asset", pin.asset.as_str()),
-            ]
-            .into_iter()
-            .find(|(_, value)| value.trim().is_empty())
-            .map(|(field, _)| field);
-            if let Some(field) = missing {
-                return Err(RegistryError::InvalidPin {
-                    tool: pin.tool.clone(),
-                    detail: format!("`{field}` is empty"),
-                });
-            }
-            if pin.sha256.len() != 64 || !pin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err(RegistryError::InvalidPin {
-                    tool: pin.tool.clone(),
-                    detail: format!("`sha256` is not a 64-hex digest: {}", pin.sha256),
-                });
-            }
+        registry::validate(self)
+    }
+}
+
+impl PinRegistry for Registry {
+    type Pin = ToolPin;
+    const LABEL: &'static str = "store-tool pin";
+
+    fn pins(&self) -> &[ToolPin] {
+        &self.tools
+    }
+
+    fn pins_mut(&mut self) -> &mut Vec<ToolPin> {
+        &mut self.tools
+    }
+
+    /// A store-tool pin must also name its tool, program, project, tag and
+    /// asset; the shared check only covers the digest.
+    fn validate_pin(&self, pin: &ToolPin) -> Result<(), RegistryError> {
+        let missing = [
+            ("tool", pin.tool.as_str()),
+            ("program", pin.program.as_str()),
+            ("project", pin.project.as_str()),
+            ("tag", pin.tag.as_str()),
+            ("asset", pin.asset.as_str()),
+        ]
+        .into_iter()
+        .find(|(_, value)| value.trim().is_empty())
+        .map(|(field, _)| field);
+        if let Some(field) = missing {
+            return Err(RegistryError::InvalidPin {
+                key: pin.tool.clone(),
+                detail: format!("`{field}` is empty"),
+            });
         }
         Ok(())
     }
@@ -478,26 +491,6 @@ fn link_tool(dir: &Path, pin: &ToolPin) -> Result<PathBuf, ToolInstallError> {
         source,
     })?;
     Ok(link)
-}
-
-/// Why a registry could not be read or is not valid.
-#[derive(Debug, thiserror::Error)]
-pub enum RegistryError {
-    #[error("cannot read {path}: {source}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("the store-tool pin registry could not be read: {source}")]
-    Toml {
-        #[from]
-        source: toml::de::Error,
-    },
-
-    #[error("the pin for `{tool}` is invalid: {detail}")]
-    InvalidPin { tool: String, detail: String },
 }
 
 #[cfg(test)]

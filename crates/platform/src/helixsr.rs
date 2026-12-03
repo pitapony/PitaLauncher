@@ -19,13 +19,15 @@
 //!   pin by project.
 //! - the shipped default and user-override paths, beside the DLSSNR ones.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
+use pitagames_mods::registry::{self, PinRegistry, Pinned};
 use pitagames_mods::release::{
     FetchedRelease, Fetcher, PinnedRelease, ReleaseError, ReleaseSource,
 };
 use serde::{Deserialize, Serialize};
+
+pub use pitagames_mods::registry::RegistryError;
 
 /// The shipped pin file, embedded at build time.
 ///
@@ -53,9 +55,20 @@ pub struct HelixsrPin {
     pub sha256: String,
 }
 
-impl HelixsrPin {
-    /// The [`PinnedRelease`] this pin resolves to.
-    pub fn pinned(&self) -> PinnedRelease {
+impl Pinned for HelixsrPin {
+    fn key(&self) -> &str {
+        &self.project
+    }
+
+    fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    fn set_sha256(&mut self, sha256: String) {
+        self.sha256 = sha256;
+    }
+
+    fn to_pinned_release(&self) -> PinnedRelease {
         PinnedRelease {
             source: self.source,
             project: self.project.clone(),
@@ -63,6 +76,13 @@ impl HelixsrPin {
             asset: self.asset.clone(),
             sha256: self.sha256.clone(),
         }
+    }
+}
+
+impl HelixsrPin {
+    /// The [`PinnedRelease`] this pin resolves to.
+    pub fn pinned(&self) -> PinnedRelease {
+        self.to_pinned_release()
     }
 
     /// Fetch, SHA-256-verify and unpack this pin into `dest`.
@@ -90,18 +110,12 @@ pub struct HelixsrRegistry {
 impl HelixsrRegistry {
     /// Parse a registry document.
     pub fn parse(text: &str) -> Result<Self, RegistryError> {
-        let registry: Self = toml::from_str(text)?;
-        registry.validate()?;
-        Ok(registry)
+        registry::parse_validated(text)
     }
 
     /// Read a registry from a file.
     pub fn load(path: &Path) -> Result<Self, RegistryError> {
-        let text = fs::read_to_string(path).map_err(|source| RegistryError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::parse(&text)
+        registry::load_validated(path)
     }
 
     /// The shipped registry.
@@ -118,52 +132,36 @@ impl HelixsrRegistry {
     /// a newer release without waiting for a PitaGames update); a new project is
     /// added. A missing user file is not an error.
     pub fn effective(user_path: Option<&Path>) -> Result<Self, RegistryError> {
-        let mut registry = Self::shipped();
-        if let Some(path) = user_path
-            && path.is_file()
-        {
-            registry = registry.merge(Self::load(path)?);
-        }
-        Ok(registry)
+        registry::effective(SHIPPED, user_path)
     }
 
     /// Fold `other` in, `other`'s pin winning on a project collision.
     #[must_use]
-    pub fn merge(mut self, other: Self) -> Self {
-        for pin in other.pins {
-            match self
-                .pins
-                .iter_mut()
-                .find(|existing| existing.project == pin.project)
-            {
-                Some(existing) => *existing = pin,
-                None => self.pins.push(pin),
-            }
-        }
-        self
+    pub fn merge(self, other: Self) -> Self {
+        registry::merge(self, other)
     }
 
     /// The pin for this project, if any.
     pub fn get(&self, project: &str) -> Option<&HelixsrPin> {
-        self.pins.iter().find(|pin| pin.project == project)
+        registry::get(self, project)
     }
 
     /// The HelixSR pin: HelixSR is one project, so this is the first pin.
     pub fn pin(&self) -> Option<&HelixsrPin> {
         self.pins.first()
     }
+}
 
-    /// Refuse a document with a bad digest.
-    fn validate(&self) -> Result<(), RegistryError> {
-        for pin in &self.pins {
-            if pin.sha256.len() != 64 || !pin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err(RegistryError::InvalidPin {
-                    project: pin.project.clone(),
-                    detail: format!("`{}` is not a 64-hex SHA-256", pin.sha256),
-                });
-            }
-        }
-        Ok(())
+impl PinRegistry for HelixsrRegistry {
+    type Pin = HelixsrPin;
+    const LABEL: &'static str = "HelixSR pin";
+
+    fn pins(&self) -> &[HelixsrPin] {
+        &self.pins
+    }
+
+    fn pins_mut(&mut self) -> &mut Vec<HelixsrPin> {
+        &mut self.pins
     }
 }
 
@@ -172,31 +170,12 @@ pub fn default_user_path() -> Option<PathBuf> {
     pitagames_core::paths::config_dir().map(|dir| dir.join("helixsr").join("pins.toml"))
 }
 
-/// Why a registry could not be read.
-#[derive(Debug, thiserror::Error)]
-pub enum RegistryError {
-    #[error("cannot read {path}: {source}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("the HelixSR pin registry could not be read: {source}")]
-    Toml {
-        #[from]
-        source: toml::de::Error,
-    },
-
-    #[error("the `{project}` pin is invalid: {detail}")]
-    InvalidPin { project: String, detail: String },
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pitagames_mods::release::{MapFetcher, sha256_hex};
-    use std::io::Write as _;
+    use pitagames_testkit::zip_bytes;
+    use std::fs;
 
     #[test]
     fn the_shipped_registry_pins_helixsr() {
@@ -282,22 +261,6 @@ sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         assert_eq!(release.tag, pin.tag);
         assert_eq!(release.asset, pin.asset);
         assert_eq!(release.sha256, pin.sha256);
-    }
-
-    /// A zip holding the two files an upstream HelixSR package ships.
-    fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            for (name, data) in files {
-                writer
-                    .start_file(*name, zip::write::SimpleFileOptions::default())
-                    .unwrap();
-                writer.write_all(data).unwrap();
-            }
-            writer.finish().unwrap();
-        }
-        cursor.into_inner()
     }
 
     /// A fixture archive plus the pin and fetcher that resolve it offline.
