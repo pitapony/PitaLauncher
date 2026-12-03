@@ -65,6 +65,10 @@ pub fn offers_relocate(game: &Game) -> bool {
 /// A recorded executable that lived inside the old directory moves with it, so
 /// a moved-and-re-pointed game launches again instead of failing on the stale
 /// path the store's own listing recorded.
+///
+/// The row is marked [`Game::install_dir_user_set`], so a later store sync keeps
+/// this folder while it still exists on disk instead of reverting it to the
+/// store's own path (`stores::sync::merge`, ticket #81).
 pub fn relocate(game: &mut Game, text: &str) -> Result<Relocated, RelocateError> {
     if !game.installed {
         return Err(RelocateError::NotInstalled);
@@ -95,6 +99,9 @@ pub fn relocate(game: &mut Game, text: &str) -> Result<Relocated, RelocateError>
 
     let changed = game.install_dir.as_deref() != Some(path.as_path());
     game.install_dir = Some(path.clone());
+    // The user picked this folder by hand: record it so a store sync keeps it
+    // while it is still on disk rather than reverting to the store's own path.
+    game.install_dir_user_set = true;
     Ok(Relocated { path, changed })
 }
 
@@ -167,6 +174,33 @@ mod tests {
         assert!(relocated.changed, "a new folder is a change");
         assert_eq!(relocated.path, moved.path().to_path_buf());
         assert_eq!(game.install_dir.as_deref(), Some(moved.path()));
+    }
+
+    #[test]
+    fn relocating_marks_the_directory_as_user_set() {
+        let moved = tempfile::tempdir().unwrap();
+        let mut game = game();
+        game.install_dir = Some(PathBuf::from("/games/Gizmo"));
+
+        relocate(&mut game, &moved.path().display().to_string()).unwrap();
+
+        assert!(
+            game.install_dir_user_set,
+            "a folder the user picked must survive a later store sync"
+        );
+    }
+
+    #[test]
+    fn a_refused_relocate_leaves_the_user_set_mark_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("not-here");
+        let mut game = game();
+        game.install_dir = Some(PathBuf::from("/games/Gizmo"));
+
+        let error = relocate(&mut game, &missing.display().to_string()).unwrap_err();
+
+        assert_eq!(error, RelocateError::Missing(missing));
+        assert!(!game.install_dir_user_set, "a refusal marks nothing");
     }
 
     #[test]

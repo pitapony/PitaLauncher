@@ -239,7 +239,7 @@ code.
 | Item | Role |
 |---|---|
 | `relocate::offers_relocate(game)` | the one gate: installed **and** not a Steam row |
-| `relocate::relocate(game, text)` | validate the typed folder and point the row at it |
+| `relocate::relocate(game, text)` | validate the typed folder and point the row at it, marking it [`install_dir_user_set`](../crates/core/src/store.rs) |
 | `relocate::Relocated` | `{ path, changed }` — `changed: false` when it already pointed there |
 | `relocate::RelocateError` | `NotInstalled`, `SteamManaged`, `Empty`, `Missing(path)`, `NotADirectory(path)` |
 
@@ -277,13 +277,14 @@ Steam's library folders are Steam's own:
 
 ## Known limits
 
-- **A store sync can rewrite a store-listed `install_dir`** (tracked as **#81**).
-  `stores::sync` folds each store's own listing into SQLite through
-  `Db::replace_store_games`, whose upsert sets `install_dir = excluded.install_dir`
-  — so a later sync that reports the store's own directory can overwrite a folder
-  the user relocated by hand. Until #81 lands, a relocated game may need a second
-  re-point after a store sync. (The relocate itself is safe: the write is
-  persist-first and scoped to the one installed, non-Steam row.)
+- **A store sync no longer rewrites a relocated (user-set) directory** (fixed in
+  **#81**). `relocate` marks the row (`Game::install_dir_user_set`), and
+  `stores::sync::merge` keeps that folder while it still exists on disk — so a
+  later `stores sync` (Stores screen or `pitagames-cli stores sync`) cannot
+  revert a relocate. A store's own update still applies to a row the user never
+  re-pointed, and if the user's folder is gone the store's path takes over
+  again. (The relocate itself is safe: the write is persist-first and scoped to
+  the one installed, non-Steam row.)
 - **Not hardware- or TV-validated** (ADR-0004). No real `legendary`/`nile`/
   `gogdl` has installed into a configured root; the destination, discovery and
   relocate paths are proven with temp directories and fixture trees. The Settings
@@ -329,11 +330,17 @@ cargo fmt --all -- --check
   a destination that cannot be created is refused with the path in the message;
   extra roots are added once and removed by index; per-store roots round-trip (and
   Steam has none).
-- `core::relocate` (10 tests): only an installed non-Steam row is offered; a
+- `core::relocate` (12 tests): only an installed non-Steam row is offered; a
   not-installed row and a Steam row are refused and left untouched; a new folder
-  is applied; the same folder is a no-op; a missing folder and a file are refused,
+  is applied and marks the row `install_dir_user_set`, while a refusal marks
+  nothing; the same folder is a no-op; a missing folder and a file are refused,
   naming the path; a blank is refused; a recorded executable under the old folder
   moves with the game, and one outside it is left alone.
+- `stores::sync` (#81): a user-set install directory survives a sync that still
+  reports the store's own path (and one that drops the install listing); a
+  store-reported directory still updates a row the user never re-pointed; a
+  user-set directory that is gone yields to the store's; a failed install listing
+  keeps the folder and its mark.
 - `stores::installer` (`a_plan_uses_the_configured_games_root`,
   `the_environment_override_points_the_planner_at_a_temp_dir`,
   `a_relocated_install_dir_is_what_an_update_and_a_verify_use`): the planner

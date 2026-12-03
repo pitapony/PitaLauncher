@@ -156,6 +156,14 @@ pub struct Game {
     pub id: GameId,
     pub title: String,
     pub install_dir: Option<PathBuf>,
+    /// Whether `install_dir` was chosen by the user (a per-game relocate) rather
+    /// than reported by the store.
+    ///
+    /// A store sync must never rewrite a directory the user set by hand while it
+    /// still exists on disk — the store has no idea the files moved, so its own
+    /// path is the stale one. `stores::sync::merge` is what honours this flag.
+    #[serde(default)]
+    pub install_dir_user_set: bool,
     pub exe: Option<PathBuf>,
     pub installed: bool,
     pub size_bytes: Option<u64>,
@@ -178,6 +186,7 @@ impl Game {
             id,
             title: title.into(),
             install_dir: None,
+            install_dir_user_set: false,
             exe: None,
             installed: false,
             size_bytes: None,
