@@ -468,25 +468,27 @@ pub trait QueueRepository {
 
 const UPSERT_GAME: &str = r#"
 INSERT INTO games (
-    store, store_id, title, install_dir, exe, installed, size_bytes,
-    version, last_updated, playtime_secs, last_played, anticheat, tags, last_seen
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    store, store_id, title, install_dir, install_dir_user_set, exe, installed,
+    size_bytes, version, last_updated, playtime_secs, last_played, anticheat,
+    tags, last_seen
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (store, store_id) DO UPDATE SET
-    title        = excluded.title,
-    install_dir  = excluded.install_dir,
-    exe          = excluded.exe,
-    installed    = excluded.installed,
-    size_bytes   = excluded.size_bytes,
-    version      = excluded.version,
-    last_updated = excluded.last_updated,
-    anticheat    = excluded.anticheat,
-    tags         = excluded.tags,
-    last_seen    = excluded.last_seen
+    title                = excluded.title,
+    install_dir          = excluded.install_dir,
+    install_dir_user_set = excluded.install_dir_user_set,
+    exe                  = excluded.exe,
+    installed            = excluded.installed,
+    size_bytes           = excluded.size_bytes,
+    version              = excluded.version,
+    last_updated         = excluded.last_updated,
+    anticheat            = excluded.anticheat,
+    tags                 = excluded.tags,
+    last_seen            = excluded.last_seen
 "#;
 
 const SELECT_GAME: &str = r#"
-SELECT store, store_id, title, install_dir, exe, installed, size_bytes,
-       version, last_updated, playtime_secs, last_played, anticheat, tags
+SELECT store, store_id, title, install_dir, install_dir_user_set, exe, installed,
+       size_bytes, version, last_updated, playtime_secs, last_played, anticheat, tags
 FROM games
 "#;
 
@@ -504,6 +506,7 @@ where
         .bind(&game.id.store_id)
         .bind(&game.title)
         .bind(game.install_dir.as_deref().map(path_text))
+        .bind(game.install_dir_user_set)
         .bind(game.exe.as_deref().map(path_text))
         .bind(game.installed)
         .bind(game.size_bytes.map(|value| value as i64))
@@ -1081,6 +1084,7 @@ fn game_from_row(row: &SqliteRow) -> Result<Game> {
     let store_id: String = row.try_get("store_id")?;
     let title: String = row.try_get("title")?;
     let installed: i64 = row.try_get("installed")?;
+    let install_dir_user_set: i64 = row.try_get("install_dir_user_set")?;
     let size_bytes: Option<i64> = row.try_get("size_bytes")?;
     let playtime_secs: i64 = row.try_get("playtime_secs")?;
     let anticheat: String = row.try_get("anticheat")?;
@@ -1092,6 +1096,7 @@ fn game_from_row(row: &SqliteRow) -> Result<Game> {
         install_dir: row
             .try_get::<Option<String>, _>("install_dir")?
             .map(PathBuf::from),
+        install_dir_user_set: install_dir_user_set != 0,
         exe: row.try_get::<Option<String>, _>("exe")?.map(PathBuf::from),
         installed: installed != 0,
         size_bytes: size_bytes
@@ -1271,6 +1276,7 @@ mod tests {
     fn fully_populated_game() -> Game {
         let mut game = Game::new(GameId::new(Store::Epic, "epic-123"), "Ünïcode Game");
         game.install_dir = Some(PathBuf::from("/games/Foo Bar"));
+        game.install_dir_user_set = true;
         game.exe = Some(PathBuf::from("/games/Foo Bar/bin/game.exe"));
         game.installed = true;
         game.size_bytes = Some(12_345_678_901);
@@ -1523,6 +1529,35 @@ mod tests {
         let loaded = db.game(&game.id).await.unwrap().unwrap();
         assert_eq!(loaded.playtime, Duration::from_secs(7200));
         assert_eq!(loaded.last_played, Some(played_at));
+    }
+
+    #[tokio::test]
+    async fn a_replaced_row_writes_and_clears_the_user_set_install_dir_mark() {
+        let db = Db::open_in_memory().await.unwrap();
+        let mut user_set = epic_game("Gizmo", "Gizmo");
+        user_set.installed = true;
+        user_set.install_dir = Some(PathBuf::from("/mnt/big/Gizmo"));
+        user_set.install_dir_user_set = true;
+        db.upsert_game(&user_set).await.unwrap();
+
+        // A sync that decided the store's own row wins clears the mark.
+        let mut store_row = user_set.clone();
+        store_row.install_dir = Some(PathBuf::from("/games/epic/Gizmo"));
+        store_row.install_dir_user_set = false;
+        db.replace_store_games(Store::Epic, std::slice::from_ref(&store_row))
+            .await
+            .unwrap();
+        let loaded = db.game(&user_set.id).await.unwrap().unwrap();
+        assert!(!loaded.install_dir_user_set);
+        assert_eq!(loaded.install_dir, store_row.install_dir);
+
+        // A sync that kept the user's folder persists the mark.
+        db.replace_store_games(Store::Epic, std::slice::from_ref(&user_set))
+            .await
+            .unwrap();
+        let loaded = db.game(&user_set.id).await.unwrap().unwrap();
+        assert!(loaded.install_dir_user_set);
+        assert_eq!(loaded.install_dir, user_set.install_dir);
     }
 
     #[tokio::test]
@@ -2290,17 +2325,18 @@ mod tests {
             "a first open owes no backup"
         );
 
-        // Simulate an older install: forget the last migration and drop what it
+        // Simulate an older install: forget the last migration and undo what it
         // created, so reopening sees one migration pending. (Keep this aimed at
-        // the *latest* migration's table: the test's point is a pending
-        // migration, not which one.)
+        // the *latest* migration's effect — here, the `install_dir_user_set`
+        // column `0006` adds: the test's point is a pending migration, not
+        // which one.)
         {
             let db = Db::open(&path).await.unwrap();
             sqlx::query("DELETE FROM _sqlx_migrations WHERE version = (SELECT MAX(version) FROM _sqlx_migrations)")
                 .execute(db.pool())
                 .await
                 .unwrap();
-            sqlx::query("DROP TABLE install_queue")
+            sqlx::query("ALTER TABLE games DROP COLUMN install_dir_user_set")
                 .execute(db.pool())
                 .await
                 .unwrap();

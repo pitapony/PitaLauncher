@@ -8,10 +8,12 @@
 //! downloaded, and the installed list has the path, the size and the version.
 //!
 //! This module folds the two into [`Game`] rows and reconciles them with what
-//! the cache already holds. It is deliberately pure and backend-driven — no
-//! SQLite, no Dioxus — exactly like [`crate::status`]: the database write is a
-//! separate step (`pitagames_db::GameRepository::replace_store_games`), and the
-//! GUI and `pitagames-cli stores sync` are two callers of the same model.
+//! the cache already holds. It is deliberately backend-driven — no SQLite, no
+//! Dioxus — exactly like [`crate::status`]: the database write is a separate
+//! step (`pitagames_db::GameRepository::replace_store_games`), and the GUI and
+//! `pitagames-cli stores sync` are two callers of the same model. The one
+//! filesystem touch is [`merge`]'s: a user-set install directory is kept only
+//! while its folder is still on disk.
 //!
 //! ```text
 //!  Backends::library(store) ──► StoreLibrary { installed, owned, flags }
@@ -132,6 +134,11 @@ impl StoreLibrary {
 ///    and Heroic/Lutris/Bottles imports know about trees the store CLI does not.
 /// 4. When the store's owned listing failed the whole answer is incomplete, so
 ///    nothing is dropped: the cached rows come back unchanged.
+/// 5. A **user-set** install directory ([`Game::install_dir_user_set`]) wins
+///    over the store's own while the folder still exists on disk. The store
+///    never learns that the user moved the files, so its reported path is the
+///    stale one; once the folder is gone the user's point is moot and rule 1's
+///    answer takes over.
 pub fn merge(cached: &[Game], fresh: &StoreLibrary) -> Vec<Game> {
     let same_store = |row: &&Game| row.id.store == fresh.store;
     let cached: Vec<&Game> = cached.iter().filter(same_store).collect();
@@ -143,14 +150,29 @@ pub fn merge(cached: &[Game], fresh: &StoreLibrary) -> Vec<Game> {
     }
 
     let mut rows: Vec<Game> = Vec::new();
-    for game in fresh.rows() {
+    for mut game in fresh.rows() {
         let cached_row = cached.iter().find(|row| row.id == game.id);
         let keep_cached_install = !game.installed
             && !fresh.installed_known
             && cached_row.is_some_and(|row| row.installed);
-        if !keep_cached_install {
-            rows.push(game);
+        if keep_cached_install {
+            continue;
         }
+
+        // A user's folder wins over the store's own (rule 5): keep the
+        // directory and the executable that was recorded beside it, and hold
+        // the row installed even if the store's listing dropped its path. The
+        // size and version the store no longer carries fall back to what was
+        // recorded, so a relocated row keeps its install facts.
+        if let Some(kept) = kept_user_dir(cached_row.copied()) {
+            game.installed = true;
+            game.install_dir = kept.install_dir.clone();
+            game.exe = kept.exe.clone();
+            game.size_bytes = game.size_bytes.or(kept.size_bytes);
+            game.version = game.version.clone().or_else(|| kept.version.clone());
+            game.install_dir_user_set = true;
+        }
+        rows.push(game);
     }
 
     for game in cached.into_iter().filter(|row| row.installed) {
@@ -161,6 +183,20 @@ pub fn merge(cached: &[Game], fresh: &StoreLibrary) -> Vec<Game> {
 
     sort_rows(&mut rows);
     rows
+}
+
+/// The cached row's install directory when the user set it and it is still on
+/// disk.
+///
+/// A user-set (relocated) directory is the one install fact a store listing must
+/// never rewrite: the store reported its own path from its own record and cannot
+/// know the user moved the files. Keeping it is only safe while the folder is
+/// there — once it is gone the user's point no longer resolves and the store's
+/// answer is the best one left.
+fn kept_user_dir(cached: Option<&Game>) -> Option<&Game> {
+    cached.filter(|row| {
+        row.install_dir_user_set && row.install_dir.as_deref().is_some_and(|dir| dir.is_dir())
+    })
 }
 
 fn sort_rows(rows: &mut [Game]) {
@@ -472,6 +508,123 @@ mod tests {
         assert!(rows.contains(&imported));
         assert!(rows.contains(&other));
         assert!(!library.installed_known, "GOG has no install listing");
+    }
+
+    #[test]
+    fn a_user_set_install_dir_survives_a_sync_that_still_reports_the_stores_own() {
+        // The user moved Gizmo and relocated it. legendary never learns the
+        // files moved, so its installed listing still reports its own path: the
+        // sync must keep the user's folder while it is still there.
+        let dir = tempfile::tempdir().unwrap();
+        let relocated = dir.path().join("Gizmo");
+        fs::create_dir_all(&relocated).unwrap();
+
+        let mut cached = epic_game("Gizmo", "Gizmo");
+        cached.install_dir = Some(relocated.clone());
+        cached.install_dir_user_set = true;
+
+        let mut reported = epic_game("Gizmo", "Gizmo");
+        reported.install_dir = Some(PathBuf::from("/games/epic/Gizmo"));
+        let library = library_from(vec![reported], [("Gizmo", "Gizmo")]);
+
+        let rows = merge(&[cached], &library);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].install_dir.as_deref(), Some(relocated.as_path()));
+        assert!(
+            rows[0].install_dir_user_set,
+            "it is still the user's folder"
+        );
+        assert!(rows[0].installed, "a user's folder keeps it installed");
+    }
+
+    #[test]
+    fn a_store_reported_install_dir_still_updates_a_row_the_user_never_repointed() {
+        // No relocate happened: the store's own path is what is stored, so a
+        // sync that reports a new one must apply it.
+        let mut cached = epic_game("Gizmo", "Gizmo");
+        cached.install_dir = Some(PathBuf::from("/games/epic/Gizmo"));
+
+        let mut reported = epic_game("Gizmo", "Gizmo");
+        reported.install_dir = Some(PathBuf::from("/mnt/big/Gizmo"));
+        let library = library_from(vec![reported], [("Gizmo", "Gizmo")]);
+
+        let rows = merge(&[cached], &library);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].install_dir.as_deref(),
+            Some(Path::new("/mnt/big/Gizmo"))
+        );
+        assert!(
+            !rows[0].install_dir_user_set,
+            "the store still owns this row"
+        );
+    }
+
+    #[test]
+    fn a_user_set_install_dir_that_is_gone_yields_to_the_stores() {
+        // The user's folder is no longer there, so their point is moot: the
+        // store's answer takes over and the user-set mark clears.
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("Gizmo"); // never created
+
+        let mut cached = epic_game("Gizmo", "Gizmo");
+        cached.install_dir = Some(gone);
+        cached.install_dir_user_set = true;
+
+        let mut reported = epic_game("Gizmo", "Gizmo");
+        reported.install_dir = Some(PathBuf::from("/games/epic/Gizmo"));
+        let library = library_from(vec![reported], [("Gizmo", "Gizmo")]);
+
+        let rows = merge(&[cached], &library);
+        assert_eq!(
+            rows[0].install_dir.as_deref(),
+            Some(Path::new("/games/epic/Gizmo"))
+        );
+        assert!(!rows[0].install_dir_user_set);
+    }
+
+    #[test]
+    fn a_user_set_install_dir_survives_the_install_listing_dropping_the_game() {
+        // The install listing answered and no longer names Gizmo (its own record
+        // points elsewhere), but the user's folder is still on disk: the sync
+        // must keep the row installed at that folder, not rewrite it as an
+        // owned-only row.
+        let dir = tempfile::tempdir().unwrap();
+        let relocated = dir.path().join("Gizmo");
+        fs::create_dir_all(&relocated).unwrap();
+
+        let mut cached = epic_game("Gizmo", "Gizmo");
+        cached.install_dir = Some(relocated.clone());
+        cached.install_dir_user_set = true;
+
+        let library = library_from(Vec::new(), [("Gizmo", "Gizmo")]);
+
+        let rows = merge(&[cached], &library);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].installed, "the user's folder keeps it installed");
+        assert_eq!(rows[0].install_dir.as_deref(), Some(relocated.as_path()));
+        assert!(rows[0].install_dir_user_set);
+    }
+
+    #[test]
+    fn a_failed_install_listing_keeps_a_user_set_dir_and_its_mark() {
+        // A failed install listing is not an uninstall — and it must not lose
+        // the user-set mark either.
+        let dir = tempfile::tempdir().unwrap();
+        let relocated = dir.path().join("Gizmo");
+        fs::create_dir_all(&relocated).unwrap();
+
+        let mut cached = epic_game("Gizmo", "Gizmo");
+        cached.install_dir = Some(relocated.clone());
+        cached.install_dir_user_set = true;
+
+        let mut library = StoreLibrary::new(Store::Epic);
+        library.owned_known = true;
+        library.owned = vec![OwnedGame::new(GameId::new(Store::Epic, "Gizmo"), "Gizmo")];
+
+        let rows = merge(&[cached], &library);
+        assert_eq!(rows[0].install_dir.as_deref(), Some(relocated.as_path()));
+        assert!(rows[0].install_dir_user_set);
     }
 
     #[test]
