@@ -108,7 +108,8 @@ The one configurable root the install planner consults (ticket #66,
 **default** folder every store installs into, and one **override per CLI store**
 (Epic, Amazon, GOG) that wins over the default for that store. Steam is
 deliberately absent — its library folders are Steam's own, read and never
-written (ADR-0008), and the section says so.
+written (plan §4; the only Steam writes are the guarded config edits, ADR-0018),
+and the section says so.
 
 Each destination is one row with two cells (a Choose and a Clear), so the row is
 one `Band` in the screen's ragged graph: the d-pad walks to it, `Confirm` opens

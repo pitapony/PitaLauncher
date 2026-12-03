@@ -953,7 +953,8 @@ pub fn Detail(props: DetailProps) -> Element {
             // Per-game relocate: point this one game at the folder it now lives
             // in. Offered only for an installed, non-Steam row (`offers_relocate`)
             // — a not-installed row has no files to move and Steam's library
-            // folders are Steam's own (ADR-0008). The field, the button and the
+            // folders are Steam's own (plan §4; the only Steam writes are the
+            // guarded config edits, ADR-0018). The field, the button and the
             // pad's cell all funnel through the one model (`relocate::relocate`).
             if relocate_offered {
                 div {

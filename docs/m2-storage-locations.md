@@ -93,9 +93,12 @@ gog  = "/mnt/huge/gog"                # separate disks per store, if you like
 - **The environment override beats a store override too.** Precedence is the
   environment first, then the store, then the default, then the XDG fallback — so
   a one-run override cannot be silently defeated by a per-store setting.
-- **A blank value is "unset", not a path of spaces.** The config's sanitizer
-  turns an empty `games_dir` (or override) into `None`; a blank entry in
-  `library_roots` is dropped and a duplicate collapses, keeping the user's order.
+- **An empty value is "unset", not a path of spaces.** The config's sanitizer
+  turns a truly empty `games_dir` (or override) into `None`, drops an empty
+  `library_roots` entry, and collapses duplicates (keeping the user's order).
+  A whitespace-only value in a hand-edited file is **not** trimmed by the loader
+  and survives; only the Settings screen and the CLI commit path trim before
+  writing, so a path of spaces can only arrive by hand.
 
 The store's own layout is unchanged: the target is the resolved root plus the
 store's namespace and the game's title (e.g. `games/epic/<app name>`), decided by
@@ -147,8 +150,10 @@ pitagames-cli games [--store <store>] [--set <dir> | --unset] [--json]
   destination is validated with the **same** `storage::ensure_dir` the install
   path uses (created if missing, refused with the path if not), so a scripted set
   cannot store a folder an install would later fail on.
-- `--unset` clears the default or the named store back to the built-in XDG root.
-  `--set` and `--unset` are mutually exclusive.
+- `--unset` clears the default, or the named store's override. A store then
+  falls back to the configured default `games_dir` — and only to the built-in
+  XDG root when that default is unset too. `--set` and `--unset` are mutually
+  exclusive.
 - `--store` accepts `epic`, `amazon` or `gog` only. `steam` is rejected with
   *"has no CLI store backend; Steam's library folders are Steam's own"*, and an
   unknown name is rejected as unknown.
