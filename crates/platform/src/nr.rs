@@ -45,10 +45,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use pitagames_core::profile::{NeuralRendering, NrBackend, Profile, ProtonRef};
+use pitagames_mods::registry::{self, PinRegistry, Pinned};
 use pitagames_mods::release::{
     FetchedRelease, Fetcher, PinnedRelease, ReleaseError, ReleaseSource,
 };
 use serde::{Deserialize, Serialize};
+
+pub use pitagames_mods::registry::RegistryError;
 
 use crate::capability::{Availability, Field};
 use crate::compat::{Arch, CompatEntry, Version};
@@ -194,9 +197,20 @@ pub struct BackendPin {
     pub sha256: String,
 }
 
-impl BackendPin {
-    /// The [`PinnedRelease`] this pin resolves to.
-    pub fn pinned(&self) -> PinnedRelease {
+impl Pinned for BackendPin {
+    fn key(&self) -> &str {
+        backend_label(self.backend)
+    }
+
+    fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    fn set_sha256(&mut self, sha256: String) {
+        self.sha256 = sha256;
+    }
+
+    fn to_pinned_release(&self) -> PinnedRelease {
         PinnedRelease {
             source: self.source,
             project: self.project.clone(),
@@ -204,6 +218,13 @@ impl BackendPin {
             asset: self.asset.clone(),
             sha256: self.sha256.clone(),
         }
+    }
+}
+
+impl BackendPin {
+    /// The [`PinnedRelease`] this pin resolves to.
+    pub fn pinned(&self) -> PinnedRelease {
+        self.to_pinned_release()
     }
 
     /// Whether this backend is the unvalidated fork.
@@ -235,18 +256,12 @@ pub struct BackendRegistry {
 impl BackendRegistry {
     /// Parse a registry document.
     pub fn parse(text: &str) -> Result<Self, RegistryError> {
-        let registry: Self = toml::from_str(text)?;
-        registry.validate()?;
-        Ok(registry)
+        registry::parse_validated(text)
     }
 
     /// Read a registry from a file.
     pub fn load(path: &Path) -> Result<Self, RegistryError> {
-        let text = fs::read_to_string(path).map_err(|source| RegistryError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::parse(&text)
+        registry::load_validated(path)
     }
 
     /// The shipped registry.
@@ -263,85 +278,46 @@ impl BackendRegistry {
     /// a newer release without waiting for a PitaGames update); a new backend is
     /// added. A missing user file is not an error.
     pub fn effective(user_path: Option<&Path>) -> Result<Self, RegistryError> {
-        let mut registry = Self::shipped();
-        if let Some(path) = user_path
-            && path.is_file()
-        {
-            registry = registry.merge(Self::load(path)?);
-        }
-        Ok(registry)
+        registry::effective(SHIPPED, user_path)
     }
 
     /// Fold `other` in, `other`'s pin winning on a backend collision.
     #[must_use]
-    pub fn merge(mut self, other: Self) -> Self {
-        for pin in other.backends {
-            match self
-                .backends
-                .iter_mut()
-                .find(|existing| existing.backend == pin.backend)
-            {
-                Some(existing) => *existing = pin,
-                None => self.backends.push(pin),
-            }
-        }
-        self
+    pub fn merge(self, other: Self) -> Self {
+        registry::merge(self, other)
     }
 
     /// The pin for this backend, if any.
     pub fn get(&self, backend: NrBackend) -> Option<&BackendPin> {
-        self.backends.iter().find(|pin| pin.backend == backend)
+        registry::get(self, backend_label(backend))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.backends.is_empty()
+        registry::is_empty(self)
     }
 
     /// The pins, in file order.
     pub fn all(&self) -> &[BackendPin] {
         &self.backends
     }
+}
 
-    /// Refuse a document with a bad digest or a duplicated backend.
-    fn validate(&self) -> Result<(), RegistryError> {
-        for pin in &self.backends {
-            if pin.sha256.len() != 64 || !pin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err(RegistryError::InvalidPin {
-                    backend: backend_label(pin.backend),
-                    detail: format!("`{}` is not a 64-hex SHA-256", pin.sha256),
-                });
-            }
-        }
-        Ok(())
+impl PinRegistry for BackendRegistry {
+    type Pin = BackendPin;
+    const LABEL: &'static str = "DLSSNR backend";
+
+    fn pins(&self) -> &[BackendPin] {
+        &self.backends
+    }
+
+    fn pins_mut(&mut self) -> &mut Vec<BackendPin> {
+        &mut self.backends
     }
 }
 
 /// `<XDG_CONFIG_HOME>/pitagames/dlssnr/backends.toml`: the user pin override.
 pub fn default_user_path() -> Option<PathBuf> {
     pitagames_core::paths::config_dir().map(|dir| dir.join("dlssnr").join("backends.toml"))
-}
-
-/// Why a registry could not be read.
-#[derive(Debug, thiserror::Error)]
-pub enum RegistryError {
-    #[error("cannot read {path}: {source}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("the DLSSNR backend registry could not be read: {source}")]
-    Toml {
-        #[from]
-        source: toml::de::Error,
-    },
-
-    #[error("the `{backend}` pin is invalid: {detail}")]
-    InvalidPin {
-        backend: &'static str,
-        detail: String,
-    },
 }
 
 // ---------------------------------------------------------------------------
