@@ -1033,14 +1033,20 @@ mod tests {
         };
         let mut session = start(&spec, &options).unwrap();
         // Wait for the child to be running before signalling it; the marker
-        // keeps the test off a sleep-and-hope race. The budget is generous
-        // because a saturated CI box can take seconds to schedule the child.
-        let mut waited = 0;
-        while !marker.exists() && waited < 10_000 {
+        // keeps the test off a sleep-and-hope race. The budget is deliberately
+        // large (60 s) because a host under sustained load (load average 40+)
+        // can take many seconds to schedule the child; the elapsed wait is
+        // reported so a genuine hang stays diagnosable.
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(60);
+        while !marker.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
-            waited += 10;
         }
-        assert!(marker.exists(), "the fake game never started");
+        assert!(
+            marker.exists(),
+            "the fake game never started after waiting {:?}",
+            started.elapsed(),
+        );
 
         session.cancel();
         let outcome = session.wait().unwrap();
