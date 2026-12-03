@@ -33,6 +33,7 @@ zbus = "5"
 [dev-dependencies]
 flate2.workspace = true
 insta.workspace = true
+pitagames-testkit.workspace = true
 # The HelixSR flow (`platform::helixsr_install`) is tested by driving the real
 # PTY relay (`stores::mod_install::InstallRun`) behind a fake `helixsr-setup.sh`
 # on `PATH` (ticket #53); the flow itself stays framework-free.

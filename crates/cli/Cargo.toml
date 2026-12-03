@@ -31,4 +31,5 @@ flate2.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
+pitagames-testkit.workspace = true
 zip.workspace = true

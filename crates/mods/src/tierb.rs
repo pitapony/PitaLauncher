@@ -320,10 +320,10 @@ fn find_root_file<'a>(files: &'a [String], name: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     use crate::manifest::tree_hash;
     use crate::release::{MapFetcher, ReleaseError, ReleaseSource, sha256_hex};
+    use pitagames_testkit::zip_bytes;
 
     /// Stand-in bytes for the OptiScaler DLL; the deploy never inspects them.
     const DUMMY_DLL: &[u8] = b"not really a PE, but the bytes are what matter";
@@ -340,21 +340,6 @@ FGType=fsr3
 ";
 
     const LICENSE: &[u8] = b"the license text";
-
-    fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            for (name, data) in files {
-                writer
-                    .start_file(*name, zip::write::SimpleFileOptions::default())
-                    .unwrap();
-                writer.write_all(data).unwrap();
-            }
-            writer.finish().unwrap();
-        }
-        cursor.into_inner()
-    }
 
     /// A fixture release archive (DLL, ini, folder, and a root file that must
     /// not be copied) plus the pin and fetcher that resolve it with no network.

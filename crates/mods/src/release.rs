@@ -821,22 +821,8 @@ impl Fetcher for MapFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pitagames_testkit::zip_bytes;
     use std::io::Write;
-
-    fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            for (name, data) in files {
-                writer
-                    .start_file(*name, zip::write::SimpleFileOptions::default())
-                    .unwrap();
-                writer.write_all(data).unwrap();
-            }
-            writer.finish().unwrap();
-        }
-        cursor.into_inner()
-    }
 
     fn tar_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());

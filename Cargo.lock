@@ -4347,11 +4347,11 @@ dependencies = [
  "pitagames-repair",
  "pitagames-secrets",
  "pitagames-stores",
+ "pitagames-testkit",
  "serde_json",
  "tempfile",
  "time",
  "tokio",
- "zip",
 ]
 
 [[package]]
@@ -4384,6 +4384,7 @@ dependencies = [
  "pitagames-repair",
  "pitagames-secrets",
  "pitagames-stores",
+ "pitagames-testkit",
  "serde_json",
  "sha2 0.10.9",
  "tar",
@@ -4453,6 +4454,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "flate2",
+ "pitagames-testkit",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4485,6 +4487,7 @@ dependencies = [
  "pitagames-core",
  "pitagames-mods",
  "pitagames-stores",
+ "pitagames-testkit",
  "serde",
  "serde_json",
  "tar",
@@ -4548,6 +4551,13 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "toml",
+]
+
+[[package]]
+name = "pitagames-testkit"
+version = "0.1.0"
+dependencies = [
+ "zip",
 ]
 
 [[package]]

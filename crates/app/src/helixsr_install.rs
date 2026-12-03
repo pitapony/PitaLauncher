@@ -27,10 +27,16 @@
 //!   `remove`, which lives in the unpacked package; the manifest restore is the
 //!   fallback (see [`crate::helixsr_install_view`]).
 //!
+//! The phase machine, the fetch → verify → unpack step and the terminal bridge
+//! are the shared [`crate::mod_install`] driver; this module is only the data
+//! that driver runs — HelixSR's `helixsr-setup.sh` marker, its catalog keys, the
+//! flow that derives the ledger, and the chmod a zip-carried setup script needs.
+//!
 //! A zip carries no Unix mode and the release unpacker does not restore one, so
 //! [`make_setup_executable`] sets the bit on `helixsr-setup.sh` before the plan
 //! runs it as a bare program resolved through `PATH`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,7 +45,6 @@ use std::sync::{Arc, Mutex};
 use futures_channel::mpsc::UnboundedSender;
 use pitagames_core::i18n::t;
 use pitagames_core::paths;
-use pitagames_mods::CapturedEnv;
 use pitagames_mods::release::{FetchedRelease, Fetcher};
 use pitagames_net::HttpFetcher;
 use pitagames_platform::helixsr::HelixsrPin;
@@ -47,21 +52,10 @@ use pitagames_platform::helixsr_install::{
     self, InstallError, InstallForm, Relay, RelayFinished, RelayLine, SETUP_SCRIPT,
 };
 use pitagames_platform::helixsr_uninstall::RemovePlan;
-use pitagames_stores::cli::CliOptions;
 use pitagames_stores::mod_install::{InstallRun, InstallStep};
 
-use crate::terminal::{
-    self, TerminalDriver, TerminalEvent, TerminalInputs, TerminalOutcome, TerminalStep,
-};
-
-/// Everything a started install hands back to the screen.
-pub struct Started {
-    /// The window's handle on the run's input, for the Cancel button.
-    pub inputs: TerminalInputs,
-    /// The allowlisted env captured from the installer's printed lines, filled
-    /// in when the run finishes.
-    pub captured: Arc<Mutex<Option<CapturedEnv>>>,
-}
+use crate::mod_install::{self, InstallState, ModInstall, Started};
+use crate::terminal::{TerminalEvent, TerminalOutcome, TerminalStep};
 
 /// Everything a HelixSR fetch-and-install run needs.
 pub struct InstallRequest {
@@ -114,129 +108,27 @@ impl Relay for InstallRelay {
     }
 }
 
-/// Classify one installer step for the shared terminal.
+/// HelixSR's contribution to the shared driver.
 ///
-/// An ENTER courtesy the relay already answered is an ordinary
-/// [`TerminalStep::Line`] here: nothing has to be typed now.
-fn terminal_step(step: InstallStep) -> TerminalStep {
-    match step {
-        InstallStep::Line(text) | InstallStep::Continued(text) => TerminalStep::Line(text),
-        InstallStep::Prompt { text, hint } => TerminalStep::Prompt { text, hint },
-    }
-}
-
-/// Upstream's engine `remove`, as the shared terminal's driver.
-struct RemoveDriver {
-    run: InstallRun,
-}
-
-impl TerminalDriver for RemoveDriver {
-    fn next_step(&self) -> Result<Option<TerminalStep>, String> {
-        self.run
-            .next()
-            .map(|step| step.map(terminal_step))
-            .map_err(|error| error.to_string())
-    }
-
-    fn answer(&self, line: &str) -> Result<(), String> {
-        self.run.answer(line).map_err(|error| error.to_string())
-    }
-
-    fn cancel(&self) {
-        self.run.cancel();
-    }
-
-    fn finish(&self) -> Result<TerminalOutcome, String> {
-        let outcome = self.run.finish().map_err(|error| error.to_string())?;
-        Ok(TerminalOutcome {
-            succeeded: outcome.success,
-            cancelled: outcome.cancelled,
-            message: outcome.failure_message(),
-            log: outcome.transcript,
-        })
-    }
-}
-
-/// How far a fetch-and-install run has got.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    /// Nothing reported yet.
-    Start,
-    /// The download has been announced; the next step fetches it.
-    Download,
-    /// The package is on disk; upstream's setup runs.
-    Installing,
-    /// The run is over.
-    Done,
-}
-
-/// The fetch-and-install driver: download the pinned zip (unless it is already
-/// cached), then drive upstream's setup — both on the one terminal.
-///
-/// The fetch is a blocking whole-body read and the flow drives the installer to
-/// the end of its stream, so both run on the reader thread inside
-/// [`TerminalDriver::next_step`]; the install streams its own lines directly to
-/// the terminal via the [`InstallRelay`], and a failure ends the run with the
-/// fetcher's or the flow's own message.
-struct InstallDriver {
-    pin: HelixsrPin,
-    package_dir: PathBuf,
+/// The flow owns the prompt policy and the ledger: the shared driver hands the
+/// whole installing phase to [`HelixsrInstall::run_install`], which streams
+/// upstream's lines out-of-band through the [`InstallRelay`] and, on a clean
+/// exit, writes the launcher manifest derived from upstream's own record.
+struct HelixsrInstall {
     form: InstallForm,
-    fetcher: Box<dyn Fetcher + Send + Sync>,
     /// The inherited `PATH` the plan prepends the package directory to.
     path: String,
     events: UnboundedSender<TerminalEvent>,
     run_id: u64,
-    phase: Mutex<Phase>,
-    run: Mutex<Option<Arc<InstallRun>>>,
-    cancelled: AtomicBool,
     installed: AtomicBool,
     message: Mutex<Option<String>>,
-    captured: Arc<Mutex<Option<CapturedEnv>>>,
 }
 
-impl InstallDriver {
-    fn phase(&self) -> Phase {
-        match self.phase.lock() {
-            Ok(phase) => *phase,
-            // A poisoned lock means a thread panicked holding it; the run is
-            // already failing, so stop rather than panic again.
-            Err(_) => Phase::Done,
-        }
-    }
-
-    fn set_phase(&self, phase: Phase) {
-        if let Ok(mut slot) = self.phase.lock() {
-            *slot = phase;
-        }
-    }
-
+impl HelixsrInstall {
     fn set_message(&self, message: impl Into<String>) {
         if let Ok(mut slot) = self.message.lock() {
             *slot = Some(message.into());
         }
-    }
-
-    fn shared_run(&self) -> Option<Arc<InstallRun>> {
-        match self.run.lock() {
-            Ok(slot) => slot.clone(),
-            Err(_) => None,
-        }
-    }
-
-    /// Whether the package is already unpacked, so nothing has to be fetched.
-    fn package_ready(&self) -> bool {
-        self.package_dir.join(SETUP_SCRIPT).is_file()
-    }
-
-    /// Fetch, SHA-256-verify and unpack the pinned zip into the cache dir.
-    fn acquire(&self) -> Result<FetchedRelease, String> {
-        let report = self
-            .pin
-            .fetch_and_unpack(self.fetcher.as_ref(), &self.package_dir)
-            .map_err(|error| error.to_string())?;
-        make_setup_executable(&self.package_dir);
-        Ok(report)
     }
 
     /// Run upstream's setup through the HelixSR flow, streaming its lines.
@@ -245,7 +137,7 @@ impl InstallDriver {
     /// installer's prompts (the mode prompt with the pick, the rest with the
     /// installer's default) and — on a clean exit — derives and writes the
     /// launcher manifest from upstream's own record.
-    fn run_install(&self) {
+    fn run_install(&self, state: &InstallState) {
         let _ = self.events.unbounded_send(TerminalEvent::Line {
             run: self.run_id,
             text: t("helixsr.installing").replace("{mode}", self.form.mode.label()),
@@ -258,12 +150,14 @@ impl InstallDriver {
                 return;
             }
         };
-        let options = install_options(plan.cwd.clone(), plan.path_env(&self.path));
+        let options = mod_install::install_options(
+            plan.cwd.clone(),
+            BTreeMap::from([("PATH".to_string(), plan.path_env(&self.path))]),
+        );
         // Bind the argv by value so the `move` closure captures them rather
         // than moving them out of `plan`, which `install` still borrows.
         let program = plan.program.clone();
         let args = plan.args.clone();
-        let run_slot = &self.run;
         let events = self.events.clone();
         let run_id = self.run_id;
 
@@ -271,9 +165,7 @@ impl InstallDriver {
             let run = InstallRun::start(&program, &args, &options)
                 .map_err(|error| InstallError::Relay(error.to_string()))?;
             let run = Arc::new(run);
-            if let Ok(mut slot) = run_slot.lock() {
-                *slot = Some(Arc::clone(&run));
-            }
+            state.set_run(Arc::clone(&run));
             Ok(InstallRelay {
                 run,
                 events,
@@ -283,12 +175,10 @@ impl InstallDriver {
 
         match outcome {
             Ok(outcome) => {
-                if let Ok(mut slot) = self.captured.lock() {
-                    *slot = Some(outcome.captured);
-                }
+                state.store_captured(outcome.captured);
                 if outcome.installed {
                     self.installed.store(true, Ordering::SeqCst);
-                } else if !self.cancelled.load(Ordering::SeqCst) {
+                } else if !state.is_cancelled() {
                     self.set_message(t("helixsr.not_installed").to_string());
                 }
             }
@@ -297,72 +187,53 @@ impl InstallDriver {
     }
 }
 
-impl TerminalDriver for InstallDriver {
-    fn next_step(&self) -> Result<Option<TerminalStep>, String> {
-        match self.phase() {
-            Phase::Start => {
-                // A package already on disk (a retry, or an earlier run) is
-                // reused rather than downloaded again.
-                if self.package_ready() {
-                    make_setup_executable(&self.package_dir);
-                    self.set_phase(Phase::Installing);
-                    return Ok(Some(TerminalStep::Line(
-                        t("helixsr.cached")
-                            .replace("{path}", &self.package_dir.display().to_string()),
-                    )));
-                }
-                self.set_phase(Phase::Download);
-                Ok(Some(TerminalStep::Line(
-                    t("helixsr.downloading").replace("{asset}", &self.pin.asset),
-                )))
-            }
-            Phase::Download => {
-                let report = match self.acquire() {
-                    Ok(report) => report,
-                    // The fetcher's own message, surfaced — never a panic.
-                    Err(message) => {
-                        self.set_message(message);
-                        self.set_phase(Phase::Done);
-                        return Ok(None);
-                    }
-                };
-                if self.cancelled.load(Ordering::SeqCst) {
-                    self.set_phase(Phase::Done);
-                    return Ok(None);
-                }
-                self.set_phase(Phase::Installing);
-                Ok(Some(TerminalStep::Line(
-                    t("helixsr.downloaded")
-                        .replace("{sha256}", &report.sha256)
-                        .replace("{files}", &report.files.len().to_string()),
-                )))
-            }
-            Phase::Installing => {
-                self.run_install();
-                self.set_phase(Phase::Done);
-                Ok(None)
-            }
-            Phase::Done => Ok(None),
-        }
+impl ModInstall for HelixsrInstall {
+    fn ready_marker(&self) -> &'static str {
+        SETUP_SCRIPT
     }
 
-    fn answer(&self, line: &str) -> Result<(), String> {
-        match self.shared_run() {
-            Some(run) => run.answer(line).map_err(|error| error.to_string()),
-            // Nothing has asked a question yet (the download is still running).
-            None => Ok(()),
-        }
+    fn acquire(&self, state: &InstallState) -> Result<FetchedRelease, String> {
+        let report = state.acquire()?;
+        make_setup_executable(state.package_dir());
+        Ok(report)
     }
 
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        if let Some(run) = self.shared_run() {
-            run.cancel();
-        }
+    fn prepare_cached(&self, state: &InstallState) -> Result<(), String> {
+        make_setup_executable(state.package_dir());
+        Ok(())
     }
 
-    fn finish(&self) -> Result<TerminalOutcome, String> {
-        let cancelled = self.cancelled.load(Ordering::SeqCst);
+    fn prepare_after_acquire(&self, _state: &InstallState) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn acquire_failed(&self, message: String) -> Result<Option<TerminalStep>, String> {
+        self.set_message(message);
+        Ok(None)
+    }
+
+    fn downloading_line(&self, state: &InstallState) -> String {
+        t("helixsr.downloading").replace("{asset}", state.asset())
+    }
+
+    fn cached_line(&self, state: &InstallState) -> String {
+        t("helixsr.cached").replace("{path}", &state.package_dir().display().to_string())
+    }
+
+    fn downloaded_line(&self, _state: &InstallState, report: &FetchedRelease) -> String {
+        t("helixsr.downloaded")
+            .replace("{sha256}", &report.sha256)
+            .replace("{files}", &report.files.len().to_string())
+    }
+
+    fn install_step(&self, state: &InstallState) -> Result<Option<TerminalStep>, String> {
+        self.run_install(state);
+        state.set_phase(mod_install::Phase::Done);
+        Ok(None)
+    }
+
+    fn verdict(&self, state: &InstallState) -> Result<TerminalOutcome, String> {
+        let cancelled = state.is_cancelled();
         let installed = self.installed.load(Ordering::SeqCst);
         let message = self.message.lock().ok().and_then(|slot| slot.clone());
         Ok(TerminalOutcome {
@@ -377,24 +248,6 @@ impl TerminalDriver for InstallDriver {
             },
             log: None,
         })
-    }
-}
-
-/// The CLI options an install runs under.
-///
-/// An installer waits for a person and may build for minutes, so only the hard
-/// cap applies (an idle timeout would kill a run whose user is reading a
-/// prompt). `PATH` is the plan's — the package directory first — so the bare
-/// `helixsr-setup.sh` resolves to the package's own script, and the transcript
-/// lands in the launcher's own log directory.
-pub fn install_options(cwd: PathBuf, path: String) -> CliOptions {
-    let mut env = std::collections::BTreeMap::new();
-    env.insert("PATH".to_string(), path);
-    CliOptions {
-        log_dir: paths::logs_dir(),
-        env,
-        cwd: Some(cwd),
-        ..CliOptions::interactive()
     }
 }
 
@@ -426,9 +279,7 @@ fn make_setup_executable(package_dir: &Path) {
 /// The pinned zip is fetched, SHA-256-verified and unpacked through the
 /// production HTTP client ([`pitagames_net::HttpFetcher`]); then upstream's
 /// `helixsr-setup.sh` runs — all on the one sheet, so the person sees the
-/// download and the installer together. Everything is spawned **inside the
-/// worker thread**, so a network failure or a missing package is a failed run
-/// rather than blocking the click, and a closed sheet stops the installer.
+/// download and the installer together.
 pub fn spawn_install(
     run: u64,
     request: InstallRequest,
@@ -448,34 +299,23 @@ fn spawn_with(
     fetcher: Box<dyn Fetcher + Send + Sync>,
     events: UnboundedSender<TerminalEvent>,
 ) -> Started {
-    let captured = Arc::new(Mutex::new(None));
-    let driver_captured = Arc::clone(&captured);
-    let driver_events = events.clone();
     let path = std::env::var("PATH").unwrap_or_default();
-    let inputs = terminal::spawn(
+    mod_install::spawn_mod(
         run,
-        "pitagames-helixsr-install".to_string(),
-        move || {
-            let driver: Box<dyn TerminalDriver> = Box::new(InstallDriver {
-                pin: request.pin,
-                package_dir: request.package_dir,
-                form: request.form,
-                fetcher,
-                path,
-                events: driver_events,
-                run_id: run,
-                phase: Mutex::new(Phase::Start),
-                run: Mutex::new(None),
-                cancelled: AtomicBool::new(false),
-                installed: AtomicBool::new(false),
-                message: Mutex::new(None),
-                captured: driver_captured,
-            });
-            Ok(driver)
+        "pitagames-helixsr-install",
+        request.pin.pinned(),
+        request.package_dir,
+        fetcher,
+        HelixsrInstall {
+            form: request.form,
+            path,
+            events: events.clone(),
+            run_id: run,
+            installed: AtomicBool::new(false),
+            message: Mutex::new(None),
         },
         events,
-    );
-    Started { inputs, captured }
+    )
 }
 
 /// Start upstream's engine `remove` on the shared terminal, reporting to
@@ -484,21 +324,16 @@ fn spawn_with(
 /// The uninstall runs on the same PTY relay and sheet as the install: it can ask
 /// for an answer and it can be cancelled.
 pub fn spawn_remove(run: u64, plan: RemovePlan, events: UnboundedSender<TerminalEvent>) -> Started {
-    let captured = Arc::new(Mutex::new(None));
-    let inputs = terminal::spawn(
+    let path = std::env::var("PATH").unwrap_or_default();
+    mod_install::spawn_command(
         run,
-        "pitagames-helixsr-uninstall".to_string(),
-        move || {
-            let path = std::env::var("PATH").unwrap_or_default();
-            let options = install_options(plan.cwd.clone(), path);
-            let run = InstallRun::start(&plan.program, &plan.args, &options)
-                .map_err(|error| error.to_string())?;
-            let driver: Box<dyn TerminalDriver> = Box::new(RemoveDriver { run });
-            Ok(driver)
-        },
+        "pitagames-helixsr-uninstall",
+        plan.program,
+        plan.args,
+        mod_install::install_options(plan.cwd, BTreeMap::from([("PATH".to_string(), path)])),
+        false,
         events,
-    );
-    Started { inputs, captured }
+    )
 }
 
 /// The default label for an install's terminal sheet.
@@ -523,11 +358,11 @@ pub fn default_package_path(pin: &HelixsrPin) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::{Terminal, TerminalStatus};
+    use crate::terminal::{self, Terminal, TerminalStatus};
     use futures_channel::mpsc::{TryRecvError, UnboundedReceiver};
     use pitagames_mods::release::{MapFetcher, ReleaseSource, sha256_hex};
     use pitagames_platform::compat::HelixsrMode;
-    use std::io::Write as _;
+    use pitagames_testkit::zip_bytes;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -554,24 +389,10 @@ mod tests {
         )
     }
 
-    /// A zip holding one file at the archive root.
-    fn zip_bytes(name: &str, data: &[u8]) -> Vec<u8> {
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            writer
-                .start_file(name, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            writer.write_all(data).unwrap();
-            writer.finish().unwrap();
-        }
-        cursor.into_inner()
-    }
-
     /// A HelixSR package fixture: a `helixsr-setup.sh` zip, its pin, the game
     /// directory and a [`MapFetcher`] that serves the release API and the asset.
     fn package_fixture(dir: &Path, mode: HelixsrMode) -> (InstallRequest, MapFetcher) {
-        let archive = zip_bytes("helixsr-setup.sh", setup_script(mode).as_bytes());
+        let archive = zip_bytes(&[("helixsr-setup.sh", setup_script(mode).as_bytes())]);
         let digest = sha256_hex(&archive);
         let asset = "HelixSR-3.4.1.zip";
         let pin = HelixsrPin {
