@@ -51,7 +51,7 @@ use std::process;
 
 use pitagames_core::paths;
 use pitagames_mods::registry::{self, PinRegistry, Pinned};
-use pitagames_mods::release::{Fetcher, PinnedRelease, ReleaseError, ReleaseSource};
+use pitagames_mods::release::{Digest, Fetcher, PinnedRelease, ReleaseError, ReleaseSource};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -81,8 +81,8 @@ pub struct ToolPin {
     pub tag: String,
     /// The exact asset file name to fetch.
     pub asset: String,
-    /// The pinned SHA-256 of that asset, lowercase hex.
-    pub sha256: String,
+    /// The pinned SHA-256 of that asset.
+    pub sha256: Digest,
 }
 
 impl Pinned for ToolPin {
@@ -90,12 +90,8 @@ impl Pinned for ToolPin {
         &self.tool
     }
 
-    fn sha256(&self) -> &str {
+    fn sha256(&self) -> &Digest {
         &self.sha256
-    }
-
-    fn set_sha256(&mut self, sha256: String) {
-        self.sha256 = sha256;
     }
 
     fn to_pinned_release(&self) -> PinnedRelease {
@@ -129,14 +125,12 @@ pub struct Registry {
 impl Registry {
     /// Parse a registry document.
     ///
-    /// Digests are normalised to lowercase as they load, so the stored value is
-    /// canonical (a pin's `sha256` is documented as lowercase hex). Validation
-    /// is [`validate`](Self::validate)'s job, so a malformed digest still parses.
-    ///
-    /// Kept deliberately, unlike Proton/HelixSR/DLSSNR: this registry exposes its
-    /// site-specific `validate_pin` rule (the empty-required-field check) through
-    /// a separate public [`validate`](Self::validate), and the production entry
-    /// point [`effective`](Self::effective) still validates at the boundary.
+    /// A pin's digest is a `Digest`, so it is validated and normalised to
+    /// lowercase as it loads; a malformed digest is refused here. This registry
+    /// still exposes its site-specific `validate_pin` rule (the
+    /// empty-required-field check) through a separate public
+    /// [`validate`](Self::validate), and the production entry point
+    /// [`effective`](Self::effective) validates at the boundary.
     pub fn parse(text: &str) -> Result<Self, RegistryError> {
         registry::parse(text)
     }
@@ -178,11 +172,11 @@ impl Registry {
         registry::is_empty(self)
     }
 
-    /// Check every pin is well-formed: named, sourced, and carrying a real
-    /// 64-hex SHA-256.
+    /// Check every pin names its required fields.
     ///
-    /// This is the only "verification" this slice does — it validates the shipped
-    /// data, not a downloaded artifact.
+    /// The digest is not re-checked: it is a `Digest`, validated as it
+    /// deserialises. This is the only "verification" this slice does — it
+    /// validates the shipped data, not a downloaded artifact.
     pub fn validate(&self) -> Result<(), RegistryError> {
         registry::validate(self)
     }
@@ -200,8 +194,7 @@ impl PinRegistry for Registry {
         &mut self.tools
     }
 
-    /// A store-tool pin must also name its tool, program, project, tag and
-    /// asset; the shared check only covers the digest.
+    /// A store-tool pin must name its tool, program, project, tag and asset.
     fn validate_pin(&self, pin: &ToolPin) -> Result<(), RegistryError> {
         let missing = [
             ("tool", pin.tool.as_str()),
@@ -497,6 +490,11 @@ fn link_tool(dir: &Path, pin: &ToolPin) -> Result<PathBuf, ToolInstallError> {
 mod tests {
     use super::*;
 
+    /// A validated digest built from a fixture string.
+    fn as_digest(text: &str) -> Digest {
+        text.parse().unwrap()
+    }
+
     /// A pin for `tool` whose program and tag are distinctive, so a status
     /// assertion can tell which pin a path came from.
     fn pin(tool: &str) -> ToolPin {
@@ -507,7 +505,7 @@ mod tests {
             project: format!("example/{tool}"),
             tag: "v9.9.9".to_string(),
             asset: format!("{tool}_linux_x86_64"),
-            sha256: "a".repeat(64),
+            sha256: as_digest(&"a".repeat(64)),
         }
     }
 
@@ -560,9 +558,9 @@ mod tests {
     #[test]
     fn every_shipped_digest_is_a_64_hex_sha256() {
         for pin in &Registry::shipped().tools {
-            assert_eq!(pin.sha256.len(), 64, "{} digest length", pin.tool);
+            assert_eq!(pin.sha256.as_str().len(), 64, "{} digest length", pin.tool);
             assert!(
-                pin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                pin.sha256.as_str().bytes().all(|b| b.is_ascii_hexdigit()),
                 "{} digest is hex",
                 pin.tool
             );
@@ -570,16 +568,29 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_pin_fails_validation() {
-        let mut registry = Registry::shipped();
-        registry.tools[0].sha256 = "not-a-digest".to_string();
-        let error = registry.validate().unwrap_err();
-        assert!(matches!(error, RegistryError::InvalidPin { .. }), "{error}");
-
-        // An empty required field is invalid too.
+    fn a_pin_with_an_empty_required_field_fails_validation() {
         let mut registry = Registry::shipped();
         registry.tools[0].program = String::new();
-        assert!(registry.validate().is_err());
+        let error = registry.validate().unwrap_err();
+        assert!(matches!(error, RegistryError::InvalidPin { .. }), "{error}");
+    }
+
+    #[test]
+    fn a_malformed_digest_is_refused_when_the_document_loads() {
+        // The `Digest` type validates as it deserialises, so a malformed digest
+        // never reaches validation.
+        let text = r#"
+[[tools]]
+tool = "legendary"
+program = "legendary"
+source = "github"
+project = "legendary-gl/legendary"
+tag = "0.21.1"
+asset = "legendary_linux_x64"
+sha256 = "not-a-digest"
+"#;
+        let error = Registry::parse(text).unwrap_err();
+        assert!(matches!(error, RegistryError::Toml { .. }), "{error}");
     }
 
     #[test]
@@ -656,7 +667,7 @@ mod tests {
         let shipped = Registry::shipped();
         let replacement = Registry {
             tools: vec![ToolPin {
-                sha256: "b".repeat(64),
+                sha256: as_digest(&"b".repeat(64)),
                 tag: "0.99.0".to_string(),
                 ..shipped.get("legendary").unwrap().clone()
             }],
@@ -664,7 +675,10 @@ mod tests {
 
         let merged = Registry::shipped().merge(replacement);
         assert_eq!(merged.get("legendary").unwrap().tag, "0.99.0");
-        assert_eq!(merged.get("legendary").unwrap().sha256, "b".repeat(64));
+        assert_eq!(
+            merged.get("legendary").unwrap().sha256.as_str(),
+            "b".repeat(64)
+        );
         assert_eq!(
             merged.tools.len(),
             shipped.tools.len(),
@@ -762,7 +776,7 @@ sha256 = "{upper}"
             .validate()
             .expect("an uppercase digest is accepted");
         assert_eq!(
-            registry.get("legendary").unwrap().sha256,
+            registry.get("legendary").unwrap().sha256.as_str(),
             "ab".repeat(32),
             "the stored digest is canonical lowercase"
         );
@@ -773,7 +787,8 @@ sha256 = "{upper}"
         // Not TOML at all.
         assert!(Registry::parse("[[tools]").is_err());
 
-        // Valid TOML, but a pin with an empty digest fails validation.
+        // Valid TOML, but a pin with an empty digest is refused as it parses:
+        // the `Digest` type will not accept it.
         let empty_digest = r#"
 [[tools]]
 tool = "legendary"
@@ -784,10 +799,12 @@ tag = "0.21.1"
 asset = "legendary_linux_x64"
 sha256 = ""
 "#;
-        let registry = Registry::parse(empty_digest).expect("valid TOML");
         assert!(
-            matches!(registry.validate(), Err(RegistryError::InvalidPin { .. })),
-            "an empty digest is refused by validation"
+            matches!(
+                Registry::parse(empty_digest),
+                Err(RegistryError::Toml { .. })
+            ),
+            "an empty digest is refused at parse"
         );
 
         // A missing required field is a parse failure.
@@ -827,7 +844,7 @@ sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             project: format!("example/{tool}"),
             tag: tag.to_string(),
             asset: format!("{tool}_linux_x86_64"),
-            sha256: sha256_hex(bytes),
+            sha256: as_digest(&sha256_hex(bytes)),
         }
     }
 
@@ -870,7 +887,7 @@ sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             .join("legendary-bin");
         assert_eq!(report.path, versioned);
         assert_eq!(report.asset, pin.asset);
-        assert_eq!(report.sha256, pin.sha256);
+        assert_eq!(report.sha256, pin.sha256.as_str());
         assert_eq!(fs::read(&versioned).unwrap(), bytes);
         assert!(is_executable(&versioned), "the executable is chmod 0o755");
 
@@ -910,7 +927,7 @@ sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"#!/bin/sh\n".to_vec();
         let mut pin = pin_for("legendary", "0.21.1", &bytes);
-        pin.sha256 = "0".repeat(64);
+        pin.sha256 = as_digest(&"0".repeat(64));
         let fetcher = fetcher_for(&pin, bytes);
 
         let error = install(&pin, dir.path(), &fetcher).unwrap_err();

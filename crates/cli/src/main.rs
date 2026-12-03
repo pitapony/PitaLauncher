@@ -10567,6 +10567,11 @@ mod tests {
     use pitagames_stores::{InstallPhase, install::InstallProgress};
     use std::fs;
 
+    /// A validated digest built from a fixture string.
+    fn as_digest(text: &str) -> pitagames_mods::release::Digest {
+        text.parse().unwrap()
+    }
+
     #[test]
     fn parses_steam_account_actions_and_targets() {
         let parsed = parse_steam_account_args(&[
@@ -12254,7 +12259,7 @@ mod tests {
             project: format!("example/{tool}"),
             tag: tag.to_string(),
             asset: format!("{tool}_linux_x86_64"),
-            sha256: pitagames_mods::release::sha256_hex(bytes),
+            sha256: as_digest(&pitagames_mods::release::sha256_hex(bytes)),
         }
     }
 
@@ -12323,7 +12328,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"#!/bin/sh\n".to_vec();
         let mut pin = tool_pin("legendary", "0.21.1", &bytes);
-        pin.sha256 = "0".repeat(64);
+        pin.sha256 = as_digest(&"0".repeat(64));
         let fetcher = tool_fetcher(&pin, bytes);
 
         let registry = tools::Registry {

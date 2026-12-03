@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+// The `sha2` hashing trait, imported anonymously so this module's own
+// [`Digest`] type can take the name.
+use sha2::{Digest as _, Sha256};
 
 /// Which release host an asset comes from.
 ///
@@ -213,11 +215,82 @@ fn parse_gitlab(body: &str) -> Result<Release, ReleaseError> {
     })
 }
 
+/// A validated SHA-256 digest: exactly 64 lowercase hex characters.
+///
+/// A pinned release's trust anchor (ADR-0024). Because a value of this type is
+/// always a real digest, one cannot travel through the code as a bare string:
+/// construction goes through [`TryFrom`]/[`FromStr`], which validate and
+/// lower-case at the boundary, and serde deserialisation validates too. Its wire
+/// form is transparent — a bare string — so the `sha256 = "…"` TOML shape is
+/// unchanged and round-trips.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Digest(String);
+
+impl Digest {
+    /// The digest as a lowercase 64-hex string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Digest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl From<Digest> for String {
+    fn from(digest: Digest) -> Self {
+        digest.0
+    }
+}
+
+impl TryFrom<String> for Digest {
+    type Error = DigestError;
+
+    /// Validate and normalise: a value that is 64 ASCII hex digits (any case)
+    /// becomes a lowercase [`Digest`]; anything else is refused.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let lower = value.to_ascii_lowercase();
+        if lower.len() == 64 && lower.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            Ok(Self(lower))
+        } else {
+            Err(DigestError { value })
+        }
+    }
+}
+
+impl TryFrom<&str> for Digest {
+    type Error = DigestError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::try_from(value.to_string())
+    }
+}
+
+impl FromStr for Digest {
+    type Err = DigestError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::try_from(text)
+    }
+}
+
+/// Why a string is not a SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{value}` is not a 64-hex SHA-256 digest")]
+pub struct DigestError {
+    /// The rejected string.
+    pub value: String,
+}
+
 /// A release pinned to one asset and one SHA-256.
 ///
 /// This is the "shipped/caller-provided data" ADR-0024 requires: the version,
 /// the exact asset name and the digest are all fixed by us, so a moved tag or a
-/// swapped artifact cannot silently become a different install.
+/// swapped artifact cannot silently become a different install. The digest is a
+/// [`Digest`], so a pin cannot hold anything but a validated 64-hex value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedRelease {
     /// The host the release lives on.
@@ -228,8 +301,8 @@ pub struct PinnedRelease {
     pub tag: String,
     /// The exact asset file name to fetch.
     pub asset: String,
-    /// The pinned SHA-256 of that asset, lowercase hex.
-    pub sha256: String,
+    /// The pinned SHA-256 of that asset.
+    pub sha256: Digest,
 }
 
 /// What a fetch produced: the bytes, and the digest the bytes actually had.
@@ -266,10 +339,10 @@ impl PinnedRelease {
             .clone();
         let bytes = fetcher.get(&asset.url).map_err(ReleaseError::Fetch)?;
         let actual = sha256_hex(&bytes);
-        if !hex_eq(&actual, &self.sha256) {
+        if !hex_eq(&actual, self.sha256.as_str()) {
             return Err(ReleaseError::DigestMismatch {
                 asset: self.asset.clone(),
-                expected: self.sha256.clone(),
+                expected: self.sha256.to_string(),
                 actual,
             });
         }
@@ -824,6 +897,11 @@ mod tests {
     use pitagames_testkit::zip_bytes;
     use std::io::Write;
 
+    /// A validated digest built from a fixture string.
+    fn as_digest(text: &str) -> Digest {
+        text.parse().unwrap()
+    }
+
     fn tar_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         for (name, data) in files {
@@ -871,6 +949,77 @@ mod tests {
             }],
         })
         .to_string()
+    }
+
+    // -- the Digest type ----------------------------------------------------
+
+    #[test]
+    fn a_digest_accepts_a_lowercase_64_hex_value() {
+        let digest: Digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            digest.as_str(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn a_digest_normalises_uppercase_to_lowercase() {
+        let digest: Digest = "AB".repeat(32).parse().unwrap();
+        assert_eq!(digest.as_str(), "ab".repeat(32));
+    }
+
+    #[test]
+    fn a_value_that_is_not_64_hex_is_rejected() {
+        // Too short, too long, non-hex and empty are all refused.
+        for bad in [
+            "",
+            "not-a-digest",
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"g".repeat(64),
+        ] {
+            assert!(
+                Digest::try_from(bad).is_err(),
+                "`{bad}` must not be a digest"
+            );
+        }
+    }
+
+    #[test]
+    fn a_digest_round_trips_through_toml_in_a_pinned_release() {
+        // The wire shape is a bare `sha256 = "…"`, unchanged by the newtype.
+        let text = "\
+source = \"github\"
+project = \"owner/repo\"
+tag = \"v1\"
+asset = \"thing.zip\"
+sha256 = \"abababababababababababababababababababababababababababababababab\"
+";
+        let pin: PinnedRelease = toml::from_str(text).unwrap();
+        assert_eq!(pin.sha256.as_str(), "ab".repeat(32));
+
+        let reencoded = toml::to_string(&pin).unwrap();
+        // Serialised, it is still a bare string, not a table.
+        assert!(
+            reencoded.contains("sha256 = \"abababab"),
+            "the TOML shape is unchanged: {reencoded}"
+        );
+        let reparsed: PinnedRelease = toml::from_str(&reencoded).unwrap();
+        assert_eq!(reparsed, pin);
+    }
+
+    #[test]
+    fn a_malformed_digest_is_refused_when_a_pin_is_deserialised() {
+        let text = "\
+source = \"github\"
+project = \"owner/repo\"
+tag = \"v1\"
+asset = \"thing.zip\"
+sha256 = \"not-a-digest\"
+";
+        assert!(toml::from_str::<PinnedRelease>(text).is_err());
     }
 
     // -- SHA-256 ------------------------------------------------------------
@@ -947,7 +1096,7 @@ mod tests {
             project: "mauri870/DLSSNR-RDNA3".to_string(),
             tag: "v0.0.9".to_string(),
             asset: "DLSSNR-AMD.zip".to_string(),
-            sha256: sha256.to_string(),
+            sha256: as_digest(sha256),
         }
     }
 
@@ -1090,7 +1239,7 @@ mod tests {
             project: "mochizuki0323/DLSSNR-AMD".to_string(),
             tag: "v0.0.9".to_string(),
             asset: "DLSSNR-AMD.tar.zst".to_string(),
-            sha256: digest.clone(),
+            sha256: as_digest(&digest),
         };
         let dir = tempfile::tempdir().unwrap();
         let report = pinned
@@ -1146,7 +1295,7 @@ mod tests {
             project: "GloriousEggroll/proton-ge-custom".to_string(),
             tag: "GE-Proton11-14".to_string(),
             asset: "GE-Proton11-14-x86_64.tar.gz".to_string(),
-            sha256: digest.clone(),
+            sha256: as_digest(&digest),
         };
 
         let dir = tempfile::tempdir().unwrap();

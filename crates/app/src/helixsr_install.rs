@@ -400,7 +400,7 @@ mod tests {
             project: "lonewolf0622/HelixSR".to_string(),
             tag: "v9.9.9".to_string(),
             asset: asset.to_string(),
-            sha256: digest,
+            sha256: digest.parse().unwrap(),
         };
 
         let game_dir = dir.join("Game");

@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use pitagames_core::paths;
 use pitagames_mods::registry::{self, PinRegistry, Pinned};
 use pitagames_mods::release::{
-    FetchedRelease, Fetcher, LinkPolicy, PinnedRelease, ReleaseError, ReleaseSource,
+    Digest, FetchedRelease, Fetcher, LinkPolicy, PinnedRelease, ReleaseError, ReleaseSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -65,8 +65,8 @@ pub struct ProtonPin {
     pub tag: String,
     /// The exact asset file name to fetch.
     pub asset: String,
-    /// The pinned SHA-256 of that asset, lowercase hex.
-    pub sha256: String,
+    /// The pinned SHA-256 of that asset.
+    pub sha256: Digest,
 }
 
 impl Pinned for ProtonPin {
@@ -74,12 +74,8 @@ impl Pinned for ProtonPin {
         &self.name
     }
 
-    fn sha256(&self) -> &str {
+    fn sha256(&self) -> &Digest {
         &self.sha256
-    }
-
-    fn set_sha256(&mut self, sha256: String) {
-        self.sha256 = sha256;
     }
 
     fn to_pinned_release(&self) -> PinnedRelease {
@@ -301,6 +297,11 @@ mod tests {
     use std::fs;
     use std::io::Write;
 
+    /// A validated digest built from a fixture string.
+    fn as_digest(text: &str) -> Digest {
+        text.parse().unwrap()
+    }
+
     fn script_proton(dir: &Path, name: &str) {
         let build = dir.join(name);
         fs::create_dir_all(&build).unwrap();
@@ -336,7 +337,7 @@ mod tests {
             project: "GloriousEggroll/proton-ge-custom".to_string(),
             tag: name.to_string(),
             asset: format!("{name}.tar.gz"),
-            sha256: sha256_hex(archive),
+            sha256: as_digest(&sha256_hex(archive)),
         }
     }
 
@@ -365,8 +366,8 @@ mod tests {
         assert_eq!(pin.tag, "GE-Proton11-14");
         assert_eq!(pin.asset, "GE-Proton11-14-x86_64.tar.gz");
         // A 64-hex digest, not a placeholder.
-        assert_eq!(pin.sha256.len(), 64);
-        assert!(pin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(pin.sha256.as_str().len(), 64);
+        assert!(pin.sha256.as_str().bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[test]
@@ -376,13 +377,13 @@ mod tests {
         let replacement = Registry {
             builds: vec![ProtonPin {
                 name: name.clone(),
-                sha256: "a".repeat(64),
+                sha256: as_digest(&"a".repeat(64)),
                 ..shipped.builds[0].clone()
             }],
         };
 
         let merged = Registry::shipped().merge(replacement);
-        assert_eq!(merged.get(&name).unwrap().sha256, "a".repeat(64));
+        assert_eq!(merged.get(&name).unwrap().sha256.as_str(), "a".repeat(64));
         assert_eq!(merged.builds.len(), shipped.builds.len(), "no duplicate");
     }
 
@@ -418,7 +419,7 @@ mod tests {
 
         assert_eq!(report.name, name);
         assert_eq!(report.asset, format!("{name}.tar.gz"));
-        assert_eq!(report.sha256, pin.sha256);
+        assert_eq!(report.sha256, pin.sha256.as_str());
         assert_eq!(report.path, dir.path().join(name));
         assert!(dir.path().join(name).join("proton").is_file());
         // `platform::proton` now discovers it: the directory is a Proton build.
@@ -436,7 +437,7 @@ mod tests {
         let name = "GE-Proton11-14-x86_64";
         let archive = ge_like_archive(name);
         let mut pin = pin_for(name, &archive);
-        pin.sha256 = "0".repeat(64);
+        pin.sha256 = as_digest(&"0".repeat(64));
         let fetcher = fetcher_for(&pin, archive);
 
         let error = apply(&pin, dir.path(), &fetcher).unwrap_err();

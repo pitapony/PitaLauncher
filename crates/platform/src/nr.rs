@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use pitagames_core::profile::{NeuralRendering, NrBackend, Profile, ProtonRef};
 use pitagames_mods::registry::{self, PinRegistry, Pinned};
 use pitagames_mods::release::{
-    FetchedRelease, Fetcher, PinnedRelease, ReleaseError, ReleaseSource,
+    Digest, FetchedRelease, Fetcher, PinnedRelease, ReleaseError, ReleaseSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -193,8 +193,8 @@ pub struct BackendPin {
     pub version: Version,
     /// The exact asset file name to fetch.
     pub asset: String,
-    /// The pinned SHA-256 of that asset, lowercase hex.
-    pub sha256: String,
+    /// The pinned SHA-256 of that asset.
+    pub sha256: Digest,
 }
 
 impl Pinned for BackendPin {
@@ -202,12 +202,8 @@ impl Pinned for BackendPin {
         backend_label(self.backend)
     }
 
-    fn sha256(&self) -> &str {
+    fn sha256(&self) -> &Digest {
         &self.sha256
-    }
-
-    fn set_sha256(&mut self, sha256: String) {
-        self.sha256 = sha256;
     }
 
     fn to_pinned_release(&self) -> PinnedRelease {
@@ -765,6 +761,11 @@ mod tests {
     use pitagames_core::{GameId, Store};
     use pitagames_mods::release::{MapFetcher, sha256_hex};
 
+    /// A validated digest built from a fixture string.
+    fn as_digest(text: &str) -> Digest {
+        text.parse().unwrap()
+    }
+
     const CYBERPUNK: &str = r#"
 [game]
 store = "steam"
@@ -857,7 +858,7 @@ requires_64bit = true
         assert_eq!(upstream.source, ReleaseSource::GitLab);
         assert_eq!(upstream.project, "mochizuki0323/DLSSNR-AMD");
         assert!(!upstream.is_experimental());
-        assert_eq!(upstream.sha256.len(), 64);
+        assert_eq!(upstream.sha256.as_str().len(), 64);
 
         let fork = registry.get(NrBackend::Rdna3Fork).expect("fork pin");
         assert_eq!(fork.source, ReleaseSource::GitHub);
@@ -871,14 +872,14 @@ requires_64bit = true
         let replacement = BackendRegistry {
             backends: vec![BackendPin {
                 backend: NrBackend::Rdna3Fork,
-                sha256: "a".repeat(64),
+                sha256: as_digest(&"a".repeat(64)),
                 ..shipped.get(NrBackend::Rdna3Fork).unwrap().clone()
             }],
         };
 
         let merged = BackendRegistry::shipped().merge(replacement);
         assert_eq!(
-            merged.get(NrBackend::Rdna3Fork).unwrap().sha256,
+            merged.get(NrBackend::Rdna3Fork).unwrap().sha256.as_str(),
             "a".repeat(64)
         );
         assert_eq!(
@@ -901,7 +902,7 @@ asset = "DLSSNR-AMD.tar.gz"
 sha256 = "not-a-digest"
 "#;
         let error = BackendRegistry::parse(text).unwrap_err();
-        assert!(matches!(error, RegistryError::InvalidPin { .. }), "{error}");
+        assert!(matches!(error, RegistryError::Toml { .. }), "{error}");
     }
 
     #[test]
@@ -982,7 +983,7 @@ sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             tag: tag.to_string(),
             version: Version::parse(tag.trim_start_matches('v')).unwrap(),
             asset: asset.to_string(),
-            sha256: digest,
+            sha256: as_digest(&digest),
         };
         let url = format!("https://dl.test/{asset}");
         let body = match source {
@@ -1009,7 +1010,7 @@ sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             let (pin, fetcher) = fixture(backend);
             let dir = tempfile::tempdir().unwrap();
             let report = pin.fetch_and_unpack(&fetcher, dir.path()).unwrap();
-            assert_eq!(report.sha256, pin.sha256, "{backend:?}");
+            assert_eq!(report.sha256, pin.sha256.as_str(), "{backend:?}");
             assert_eq!(report.files, ["dlssnr-amd.asi"], "{backend:?}");
             assert_eq!(
                 fs::read(dir.path().join("dlssnr-amd.asi")).unwrap(),
@@ -1021,7 +1022,7 @@ sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     #[test]
     fn a_pin_that_does_not_match_is_refused() {
         let (mut pin, fetcher) = fixture(NrBackend::Rdna4Upstream);
-        pin.sha256 = "0".repeat(64);
+        pin.sha256 = as_digest(&"0".repeat(64));
         let dir = tempfile::tempdir().unwrap();
         let error = pin.fetch_and_unpack(&fetcher, dir.path()).unwrap_err();
         assert!(
