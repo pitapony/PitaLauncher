@@ -342,11 +342,6 @@ impl ChipRow {
         &self.chips
     }
 
-    /// How many chips fit on one line.
-    pub fn columns(&self) -> usize {
-        self.columns
-    }
-
     /// The chip a focus id names, when the id is a chip rather than a tile.
     pub fn chip(&self, id: FocusId) -> Option<Chip> {
         self.chip_index(id)

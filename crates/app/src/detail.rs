@@ -4,6 +4,13 @@
 //! the About block comes from the cached store metadata. The Runtime panel adds
 //! the per-game launch configuration: the Proton choice, the compiled shim
 //! profile and the Steam launch options that route the game through it.
+//!
+//! Layout follows the Penpot "Game detail" board: a two-column hero (16:9 art
+//! plus back link, title, meta, description, actions and status hint), then a
+//! Game status card beside a Recent sessions card, with the remaining panels
+//! below as matching `#1e1e28` cards (24 px radius, hairline border) holding
+//! nested `#110f16` rows. The console shell keeps its full-bleed hero and the
+//! same panels carry on below the fold.
 
 use std::path::PathBuf;
 
@@ -25,6 +32,7 @@ use crate::eac::EacView;
 use crate::focus::{self, ActionChannel};
 use crate::format;
 use crate::game_page::{self, Badge, BadgeKind, BadgeTone, Primary};
+use crate::home::store_label;
 use crate::library::{GameEntry, Library};
 use crate::persist;
 use crate::play::{Play, PlayEvent};
@@ -144,6 +152,8 @@ pub fn Detail(props: DetailProps) -> Element {
     let mut eac_message = use_signal(String::new);
     // The game's curated compat entry, for the in-game hint card's note override.
     let mut compat_entry = use_signal(|| None::<pitagames_platform::compat::CompatEntry>);
+    // The host GPU detected once for the Game status card's Graphics fact.
+    let mut gpu = use_signal(|| None::<pitagames_platform::gpu::GpuProfile>);
 
     // Load the profiles once per mounted game; the parent keys this component
     // by appid so opening another game remounts it.
@@ -207,6 +217,12 @@ pub fn Detail(props: DetailProps) -> Element {
             let readiness =
                 pitagames_platform::eac::probe(&pitagames_platform::eac::EacProbe::host());
             eac_view.set(crate::eac::summarize(effective, eac_v2, &readiness));
+
+            // The host GPU, read once for the status card's Graphics fact.
+            // Read-only, and the same detection the Graphics screen runs.
+            gpu.set(Some(pitagames_platform::gpu::detect(
+                &pitagames_platform::gpu::GpuProbe::host(),
+            )));
         }
     });
 
@@ -227,6 +243,9 @@ pub fn Detail(props: DetailProps) -> Element {
 
     let title = entry.title().to_string();
     let status = entry.status_label();
+    let install_status = entry.install_status();
+    let install_warning = status.is_some();
+    let store_fact = store_label(entry.store()).to_string();
     let playtime = format::playtime(entry.playtime());
     let now = time::OffsetDateTime::now_utc();
     let last_played = entry
@@ -268,9 +287,32 @@ pub fn Detail(props: DetailProps) -> Element {
     let eac_report = eac_message.read().clone();
     let reboot_confirming = reboot_confirm();
 
+    // The Game status card's Graphics fact: the marketing name when
+    // vulkaninfo reported one, paired with the detected architecture; a
+    // missing detection shows no fact rather than an invented one.
+    let gpu_label = gpu.read().as_ref().map(|profile| {
+        let arch = profile.arch;
+        if arch == pitagames_platform::gpu::GpuArch::Unknown {
+            profile
+                .name
+                .clone()
+                .unwrap_or_else(|| profile.vendor.label().to_string())
+        } else {
+            match &profile.name {
+                Some(name) => format!("{name} · {}", arch.label()),
+                None => arch.label().to_string(),
+            }
+        }
+    });
+
     // Store metadata is a cache: the page renders fine without it, and the
-    // grid's background refresh fills this in without a reload.
+    // grid's background refresh fills this in without a reload. The short
+    // description moves to the hero's right column; the About card keeps the
+    // genres and the structured facts.
     let store_metadata = entry.store_metadata().cloned();
+    let hero_description = store_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.short_description.clone());
     let metadata_age = entry
         .metadata_fetched_at()
         .map(|fetched_at| format::last_played(fetched_at, now));
@@ -278,10 +320,22 @@ pub fn Detail(props: DetailProps) -> Element {
         .as_ref()
         .map(|metadata| metadata.kind.as_str().to_string())
         .filter(|kind| kind != "game");
+    let hero_meta = {
+        let mut parts = vec![store_fact.clone(), install_status.to_string()];
+        if let Some(bytes) = entry.size_bytes() {
+            parts.push(format::human_bytes(bytes));
+        }
+        if let Some(date) = store_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.release_date.as_deref())
+        {
+            parts.push(format!("{} {date}", t("detail.released")));
+        }
+        parts.join(t("library.meta_separator"))
+    };
 
     let about_body = match store_metadata {
         Some(metadata) => {
-            let description = metadata.short_description.clone();
             let genres = metadata.genres.clone();
             let mut facts: Vec<(&'static str, String)> = Vec::new();
             if !metadata.developers.is_empty() {
@@ -310,20 +364,13 @@ pub fn Detail(props: DetailProps) -> Element {
             }
 
             rsx! {
-                if let Some(description) = description {
-                    p {
-                        style: "margin:0;font-size:var(--text-body);line-height:1.5;color:var(--text-secondary);max-width:80ch;",
-                        "{description}"
-                    }
-                }
-
                 if !genres.is_empty() {
                     div {
-                        style: "display:flex;flex-wrap:wrap;gap:6px;",
+                        style: "display:flex;flex-wrap:wrap;gap:8px;",
                         for genre in genres {
                             span {
                                 key: "{genre}",
-                                style: "padding:3px 10px;border-radius:999px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-micro);",
+                                style: "padding:4px 12px;border-radius:999px;border:1px solid var(--border);background:var(--bg);color:var(--text-secondary);font-size:var(--text-caption);font-weight:500;",
                                 "{genre}"
                             }
                         }
@@ -434,6 +481,13 @@ pub fn Detail(props: DetailProps) -> Element {
         .iter()
         .find(|option| option.reference == current_choice)
         .and_then(|option| option.tool_name.clone());
+    // The Game status card's Compatibility fact: the label of the selected
+    // Proton choice (Automatic, Steam default, or a discovered build).
+    let compat_value = proton_options
+        .iter()
+        .find(|option| option.reference == current_choice)
+        .map(|option| option.label.clone())
+        .unwrap_or_else(|| t("detail.proton_steam_default").to_string());
     let routing_status = routing.read().clone();
     let compat_status = compat.read().clone();
     let runtime_note = runtime_message.read().clone();
@@ -447,6 +501,14 @@ pub fn Detail(props: DetailProps) -> Element {
     // action. The desktop page keeps its original chrome, so the two shells read
     // the same facts without the desktop layout changing.
     let console = props.shell.read().is_console();
+    // The page's own padding: the console hero is full-bleed at the top, while
+    // the desktop page sits under the shared header with the Penpot board's
+    // 64 px gutters and 32 px top gap.
+    let page_style = if console {
+        "display:flex;flex-direction:column;gap:24px;padding:0 calc(64px * var(--ui-scale, 1)) 48px;box-sizing:border-box;"
+    } else {
+        "display:flex;flex-direction:column;gap:24px;padding:32px calc(64px * var(--ui-scale, 1)) 48px;box-sizing:border-box;"
+    };
     let forced_tool = compat_status.as_ref().map(|tool| tool.name.clone());
     let badges = game_page::badges(&entry, anticheat_view.kind, forced_tool.as_deref());
     let primary = game_page::primary_action(&entry);
@@ -460,7 +522,16 @@ pub fn Detail(props: DetailProps) -> Element {
     // The hero button and the hero badge read one source
     // (`GameEntry::install_status`), so they can never disagree.
     let install_label = game_page::primary_label(&entry, primary);
-    let meta_line = entry.meta_line();
+    // The hero's muted status hint: the install state and, when discovery
+    // found one, the best available Proton build.
+    let hero_helper = match props.proton.as_ref().and_then(|report| report.best()) {
+        Some(best) => format!(
+            "{} · {}",
+            install_status,
+            t("penpot.detail.hero_proton").replace("{name}", &best.name)
+        ),
+        None => install_status.to_string(),
+    };
     let initial = title
         .chars()
         .next()
@@ -694,15 +765,15 @@ pub fn Detail(props: DetailProps) -> Element {
 
     rsx! {
         div {
-            style: "display:flex;flex-direction:column;gap:18px;padding:0 32px 40px;",
+            style: page_style,
 
             if console {
                 // The console game page's full-bleed hero: the game's art behind
                 // its true badges, its title and its one primary action. Back is
                 // overlaid top-left (the cheat-sheet footer also names it), and
-                // the existing panels carry on below the fold.
+                // the restyled panels carry on below the fold.
                 div {
-                    style: "position:relative;margin:0 -32px;height:44vh;min-height:280px;overflow:hidden;background:#1e1e28;",
+                    style: "position:relative;margin:0 calc(-64px * var(--ui-scale, 1));height:44vh;min-height:280px;overflow:hidden;background:var(--card);border-bottom:1px solid var(--border);",
 
                     if let Some(url) = hero_url.clone() {
                         img {
@@ -712,13 +783,13 @@ pub fn Detail(props: DetailProps) -> Element {
                         }
                     } else {
                         div {
-                            style: "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#26263a,#191922);color:#414158;font-size:72px;font-weight:600;",
+                            style: "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,var(--raised),var(--card));color:var(--text-disabled);font-family:var(--font-display);font-size:96px;font-weight:600;",
                             "{initial}"
                         }
                     }
 
                     div {
-                        style: "position:absolute;inset:0;background:linear-gradient(90deg, rgba(12,12,18,0.94) 0%, rgba(12,12,18,0.55) 55%, rgba(12,12,18,0.10) 100%);",
+                        style: "position:absolute;inset:0;background:linear-gradient(90deg, rgba(17,15,22,0.94) 0%, rgba(17,15,22,0.55) 55%, rgba(17,15,22,0.10) 100%);",
                     }
 
                     {
@@ -731,14 +802,14 @@ pub fn Detail(props: DetailProps) -> Element {
                                     let to = session.read().back();
                                     session.write().set_view(to);
                                 },
-                                style: "position:absolute;top:16px;left:16px;padding:8px 14px;border-radius:8px;border:1px solid #3a3a4c;background:rgba(18,18,26,0.82);color:#ffffff;font-size:var(--text-caption);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{ring}",
+                                style: "position:absolute;top:16px;left:calc(24px * var(--ui-scale, 1));padding:8px 16px;border-radius:999px;border:1px solid var(--border);background:rgba(17,15,22,0.82);color:var(--text);font-size:var(--text-caption);font-weight:600;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{ring}",
                                 "{label}"
                             }
                         }
                     }
 
                     div {
-                        style: "position:absolute;left:0;right:0;bottom:0;display:flex;flex-direction:column;gap:12px;padding:28px 40px;",
+                        style: "position:absolute;left:0;right:0;bottom:0;display:flex;flex-direction:column;gap:12px;padding:28px calc(40px * var(--ui-scale, 1));",
 
                         // Only true badges: the store, the install/update state,
                         // a loud anti-cheat chip when protected, and a forced
@@ -761,13 +832,13 @@ pub fn Detail(props: DetailProps) -> Element {
                         }
 
                         h2 {
-                            style: "margin:0;font-size:var(--text-title);font-weight:700;color:#ffffff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+                            style: "margin:0;font-family:var(--font-display);font-size:var(--text-title);font-weight:600;line-height:1.05;letter-spacing:-1px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
                             "{title}"
                         }
 
                         div {
-                            style: "display:flex;align-items:baseline;gap:12px;font-size:var(--text-body);color:var(--text-secondary);",
-                            span { "{meta_line}" }
+                            style: "display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;font-size:var(--text-body);font-weight:500;color:var(--text-muted);",
+                            span { "{hero_meta}" }
                             if let Some(status) = status {
                                 span {
                                     style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--warning);",
@@ -777,11 +848,11 @@ pub fn Detail(props: DetailProps) -> Element {
                         }
 
                         div {
-                            style: "display:flex;gap:10px;margin-top:4px;max-width:560px;",
+                            style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:4px;max-width:640px;",
 
                             if let Some(label) = playing {
                                 span {
-                                    style: "padding:12px 20px;border-radius:10px;border:1px solid #3a5a48;background:#243a2e;color:var(--success);font-size:var(--text-heading);",
+                                    style: "display:inline-flex;align-items:center;padding:12px 24px;border-radius:999px;border:1px solid #3a5a48;background:#243a2e;color:var(--success);font-size:var(--text-heading);font-weight:600;",
                                     "{label}"
                                 }
                             } else if primary == Primary::Play {
@@ -834,7 +905,7 @@ pub fn Detail(props: DetailProps) -> Element {
                                 // A button that cannot launch is worse than a
                                 // sentence that says so.
                                 span {
-                                    style: "padding:12px 20px;border-radius:10px;border:1px solid #2c2c38;background:rgba(26,26,34,0.82);color:var(--text-muted);font-size:var(--text-caption);",
+                                    style: "padding:12px 20px;border-radius:16px;border:1px solid var(--border);background:var(--card);color:var(--text-muted);font-size:var(--text-caption);",
                                     "{reason}"
                                 }
                             }
@@ -842,174 +913,325 @@ pub fn Detail(props: DetailProps) -> Element {
                     }
                 }
             } else {
-                {
-                    let focused = screen_focus.index() == Some(0);
-                    let ring = focus::ring_style(focused);
-                    let label = back_label(session.read().back());
-                    rsx! {
-                        button {
-                            onclick: move |_| {
-                                let to = session.read().back();
-                                session.write().set_view(to);
-                            },
-                            style: "align-self:flex-start;padding:6px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-caption);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{ring}",
-                            "{label}"
-                        }
-                    }
-                }
-
-                if let Some(hero) = hero_url.clone() {
-                    div {
-                        style: "width:100%;max-width:760px;aspect-ratio:460/215;border-radius:12px;overflow:hidden;background:#1e1e28;",
-                        img {
-                            src: "{hero}",
-                            alt: "",
-                            style: "width:100%;height:100%;object-fit:cover;display:block;",
-                        }
-                    }
-                }
-
+                // The desktop hero, matching the Penpot "Game detail" board:
+                // the 16:9 art on the left, and the back link, title, meta line,
+                // description, primary/outline actions and status hint on the
+                // right.
                 div {
-                    style: "display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;",
-                    h2 {
-                        style: "margin:0;font-size:var(--text-title);font-weight:600;color:#ffffff;",
-                        "{title}"
-                    }
-                    if let Some(kind) = app_kind.clone() {
-                        span {
-                            style: "padding:2px 8px;border-radius:999px;border:1px solid #3a3a4c;color:var(--text-secondary);font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;",
-                            "{kind}"
+                    style: "display:flex;flex-wrap:wrap;gap:calc(48px * var(--ui-scale, 1));align-items:stretch;",
+
+                    div {
+                        style: "position:relative;flex:2 1 520px;min-width:0;min-height:300px;aspect-ratio:16/9;border-radius:24px;overflow:hidden;background:var(--card);border:1px solid var(--border);",
+                        if let Some(hero) = hero_url.clone() {
+                            img {
+                                src: "{hero}",
+                                alt: "",
+                                style: "position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;",
+                            }
+                        } else {
+                            div {
+                                style: "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,var(--raised),var(--card));color:var(--text-disabled);font-family:var(--font-display);font-size:96px;font-weight:600;",
+                                "{initial}"
+                            }
                         }
                     }
-                    if let Some(status) = status {
-                        span {
-                            style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--warning);",
-                            "{status}"
-                        }
-                    }
-                    if let Some(label) = playing {
-                        span {
-                            style: "padding:8px 12px;border-radius:8px;border:1px solid #3a5a48;background:#243a2e;color:var(--success);font-size:var(--text-caption);",
-                            "{label}"
-                        }
-                    } else if play_wired {
+
+                    div {
+                        style: "display:flex;flex-direction:column;gap:12px;flex:1 1 320px;min-width:0;justify-content:center;",
+
                         {
-                            let focused = screen_focus.index() == Some(1);
+                            let focused = screen_focus.index() == Some(0);
                             let ring = focus::ring_style(focused);
+                            let label = back_label(session.read().back());
                             rsx! {
                                 button {
-                                    disabled: !can_play,
                                     onclick: move |_| {
-                                        start_play(
-                                            error,
-                                            play_signal,
-                                            play_events,
-                                            play_entry.clone(),
-                                            play_db.clone(),
-                                        );
+                                        let to = session.read().back();
+                                        session.write().set_view(to);
                                     },
-                                    style: "{play_style(can_play)}{ring}",
-                                    {t("action.play")}
+                                    style: "align-self:flex-start;display:inline-flex;align-items:center;padding:4px 0;border:0;background:transparent;color:var(--text-muted);font-size:var(--text-caption);font-weight:500;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{ring}",
+                                    "{label}"
                                 }
                             }
                         }
-                    } else if let Some(reason) = play_blocked {
-                        // A button that cannot launch is worse than a sentence that
-                        // says so; the grid's Install action is the way forward here.
-                        span {
-                            style: "padding:8px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1a1a22;color:var(--text-muted);font-size:var(--text-caption);",
-                            "{reason}"
-                        }
-                    }
 
-                    button {
-                        onclick: move |_| session.write().open_graphics(graphics_game.clone()),
-                        style: "padding:8px 14px;border-radius:8px;border:1px solid #3a3a4c;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-caption);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
-                        "Graphics"
+                        div {
+                            style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;",
+                            h2 {
+                                style: "margin:0;font-family:var(--font-display);font-size:calc(var(--text-title) * 1.15);font-weight:600;line-height:1.05;letter-spacing:-1px;color:var(--text);overflow-wrap:anywhere;",
+                                "{title}"
+                            }
+                            if let Some(kind) = app_kind.clone() {
+                                span {
+                                    style: "display:inline-flex;align-items:center;padding:4px 12px;border-radius:999px;border:1px solid var(--border);background:var(--card);color:var(--text-secondary);font-size:var(--text-micro);font-weight:600;text-transform:uppercase;letter-spacing:0.06em;",
+                                    "{kind}"
+                                }
+                            }
+                        }
+
+                        div {
+                            style: "font-size:var(--text-body);font-weight:500;line-height:1.4;color:var(--text-muted);",
+                            "{hero_meta}"
+                        }
+
+                        if let Some(description) = hero_description.clone() {
+                            p {
+                                style: "margin:0;font-size:var(--text-body);font-weight:500;line-height:1.5;color:var(--text-muted);max-width:64ch;",
+                                "{description}"
+                            }
+                        }
+
+                        div {
+                            style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:8px;",
+                            if let Some(label) = playing {
+                                span {
+                                    style: "display:inline-flex;align-items:center;padding:12px 24px;border-radius:999px;border:1px solid #3a5a48;background:#243a2e;color:var(--success);font-size:var(--text-heading);font-weight:600;",
+                                    "{label}"
+                                }
+                            } else if play_wired {
+                                {
+                                    let focused = screen_focus.index() == Some(1);
+                                    let ring = focus::ring_style(focused);
+                                    rsx! {
+                                        button {
+                                            disabled: !can_play,
+                                            onclick: move |_| {
+                                                start_play(
+                                                    error,
+                                                    play_signal,
+                                                    play_events,
+                                                    play_entry.clone(),
+                                                    play_db.clone(),
+                                                );
+                                            },
+                                            style: "{play_style(can_play)}{ring}",
+                                            {t("action.play")}
+                                        }
+                                    }
+                                }
+                            } else if let Some(reason) = play_blocked {
+                                // A button that cannot launch is worse than a sentence that
+                                // says so; the grid's Install action is the way forward here.
+                                span {
+                                    style: "padding:12px 18px;border-radius:16px;border:1px solid var(--border);background:var(--card);color:var(--text-muted);font-size:var(--text-caption);",
+                                    "{reason}"
+                                }
+                            }
+
+                            button {
+                                onclick: move |_| session.write().open_graphics(graphics_game.clone()),
+                                style: outline_button(true),
+                                {t("nav.graphics")}
+                            }
+
+                            if let Some(status) = status {
+                                span {
+                                    style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--warning);",
+                                    "{status}"
+                                }
+                            }
+                        }
+
+                        div {
+                            style: "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);",
+                            "{hero_helper}"
+                        }
                     }
                 }
             }
 
             if !error_text.is_empty() {
                 div {
-                    style: "padding:10px 14px;border-radius:8px;background:#3a1e1e;color:var(--danger);font-size:var(--text-caption);",
+                    style: "padding:12px 16px;border-radius:16px;border:1px solid #5a2e2e;background:#3a1e1e;color:var(--danger);font-size:var(--text-caption);",
                     "{error_text}"
                 }
             }
 
+            // Penpot's two lower panels: the Game status card (left, two thirds)
+            // and Recent sessions (right, one third). They wrap on narrow
+            // windows; the remaining detail sections follow below as cards.
             div {
-                style: "display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;",
-                {info_card(t("detail.playtime"), playtime)}
-                {info_card(t("detail.last_played"), last_played)}
-                {info_card(t("detail.size"), size)}
-                {info_card(t("detail.install_path"), install_path)}
-                {info_card(t("detail.version"), version)}
-                {info_card(t("detail.anticheat"), anticheat_label)}
-                if eac_show {
-                    {info_card(t("detail.eac_linux_v2"), eac_label.clone())}
-                }
-            }
+                style: "display:flex;flex-wrap:wrap;gap:24px;align-items:stretch;",
 
-            // Per-game relocate: point this one game at the folder it now lives
-            // in. Offered only for an installed, non-Steam row (`offers_relocate`)
-            // — a not-installed row has no files to move and Steam's library
-            // folders are Steam's own (plan §4; the only Steam writes are the
-            // guarded config edits, ADR-0018). The field, the button and the
-            // pad's cell all funnel through the one model (`relocate::relocate`).
-            if relocate_offered {
                 div {
-                    style: "display:flex;flex-direction:column;gap:10px;padding-top:6px;",
-                    h3 {
-                        style: "margin:0;font-size:var(--text-body);font-weight:600;color:#ffffff;",
-                        {t("detail.relocate")}
-                    }
-                    p {
-                        style: "margin:0;font-size:var(--text-caption);color:var(--text-muted);",
-                        {t("detail.relocate_hint")}
-                    }
+                    style: card_style("flex:2 1 560px;min-width:0;"),
                     div {
-                        style: "display:flex;gap:8px;flex-wrap:wrap;",
-                        input {
-                            value: "{relocate_draft}",
-                            placeholder: t("detail.relocate_placeholder"),
-                            oninput: move |event| relocate_form.write().draft = event.value(),
-                            onfocus: move |_| session.write().set_text_focused(true),
-                            onblur: move |_| session.write().set_text_focused(false),
-                            style: "flex:1;min-width:240px;padding:8px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text);outline:none;font-size:var(--text-body);",
+                        style: "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;",
+                        h3 {
+                            style: SECTION_TITLE,
+                            {t("penpot.detail.game_status")}
+                        }
+                        span {
+                            style: state_pill_style(install_warning),
+                            "{install_status}"
+                        }
+                    }
+
+                    div {
+                        style: "display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;",
+                        {info_card(t("penpot.detail.compatibility"), compat_value.clone())}
+                        if let Some(label) = gpu_label.clone() {
+                            {info_card(t("penpot.detail.graphics"), label)}
+                        }
+                        {info_card(t("detail.anticheat"), anticheat_label)}
+                        {info_card(t("detail.size"), size)}
+                        {info_card(t("detail.last_played"), last_played)}
+                        {info_card(t("detail.playtime"), playtime)}
+                        {info_card(t("penpot.detail.store"), store_fact.clone())}
+                        {info_card(t("detail.install_path"), install_path)}
+                        {info_card(t("detail.version"), version)}
+                        if eac_show {
+                            {info_card(t("detail.eac_linux_v2"), eac_label.clone())}
+                        }
+                    }
+
+                    // Per-game relocate: point this one game at the folder it now lives
+                    // in. Offered only for an installed, non-Steam row (`offers_relocate`)
+                    // — a not-installed row has no files to move and Steam's library
+                    // folders are Steam's own (plan §4; the only Steam writes are the
+                    // guarded config edits, ADR-0018). The field, the button and the
+                    // pad's cell all funnel through the one model (`relocate::relocate`).
+                    if relocate_offered {
+                        div {
+                            style: "height:1px;background:var(--border);",
+                        }
+                        div {
+                            style: "display:flex;flex-direction:column;gap:10px;",
+                            h4 {
+                                style: "margin:0;font-family:var(--font-display);font-size:var(--text-body);font-weight:600;color:var(--text);",
+                                {t("detail.relocate")}
+                            }
+                            p {
+                                style: "margin:0;font-size:var(--text-caption);color:var(--text-muted);",
+                                {t("detail.relocate_hint")}
+                            }
+                            div {
+                                style: "display:flex;gap:8px;flex-wrap:wrap;",
+                                input {
+                                    value: "{relocate_draft}",
+                                    placeholder: t("detail.relocate_placeholder"),
+                                    oninput: move |event| relocate_form.write().draft = event.value(),
+                                    onfocus: move |_| session.write().set_text_focused(true),
+                                    onblur: move |_| session.write().set_text_focused(false),
+                                    style: "flex:1;min-width:240px;padding:10px 14px;border-radius:16px;border:1px solid var(--border);background:var(--bg);color:var(--text);outline:none;font-size:var(--text-body);box-sizing:border-box;",
+                                }
+                                button {
+                                    onclick: move |_| relocate_game(
+                                        relocate_draft.clone(),
+                                        relocate_entry.clone(),
+                                        library,
+                                        relocate_db.clone(),
+                                        relocate_form,
+                                    ),
+                                    style: "padding:10px 18px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text);font-size:var(--text-caption);font-weight:600;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{relocate_ring}",
+                                    {t("detail.relocate_use")}
+                                }
+                            }
+                            if !relocate_note.is_empty() {
+                                div {
+                                    style: if relocate_failed {
+                                        "padding:10px 14px;border-radius:16px;background:#3a1e1e;color:var(--danger);font-size:var(--text-caption);overflow-wrap:anywhere;"
+                                    } else {
+                                        "padding:10px 14px;border-radius:16px;background:var(--raised);color:var(--text-secondary);font-size:var(--text-caption);overflow-wrap:anywhere;"
+                                    },
+                                    "{relocate_note}"
+                                }
+                            }
+                        }
+                    }
+                }
+
+                div {
+                    style: card_style("flex:1 1 300px;min-width:0;"),
+                    role: "region",
+                    "aria-label": t("detail.recent_launches"),
+                    div {
+                        style: "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;",
+                        div {
+                            style: "display:flex;flex-direction:column;gap:2px;min-width:0;",
+                            h3 {
+                                style: SECTION_TITLE,
+                                {t("penpot.detail.recent_sessions")}
+                            }
+                            span {
+                                style: "font-size:var(--text-caption);color:var(--text-muted);",
+                                {t("detail.recent_launches_hint")}
+                            }
                         }
                         button {
-                            onclick: move |_| relocate_game(
-                                relocate_draft.clone(),
-                                relocate_entry.clone(),
-                                library,
-                                relocate_db.clone(),
-                                relocate_form,
-                            ),
-                            style: "padding:8px 16px;border-radius:8px;border:1px solid #3a3a4c;background:#2e3a56;color:#ffffff;font-size:var(--text-body);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{relocate_ring}",
-                            {t("detail.relocate_use")}
+                            onclick: move |_| session.write().set_view(View::History),
+                            style: "padding:4px 10px;border:0;background:transparent;color:var(--text-muted);font-size:var(--text-caption);font-weight:600;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
+                            {t("penpot.detail.view_all")}
                         }
                     }
-                    if !relocate_note.is_empty() {
-                        div {
-                            style: if relocate_failed {
-                                "padding:8px 12px;border-radius:8px;background:#3a1e1e;color:var(--danger);font-size:var(--text-caption);overflow-wrap:anywhere;"
-                            } else {
-                                "padding:8px 12px;border-radius:8px;background:#1e2430;color:#9ab0d8;font-size:var(--text-caption);overflow-wrap:anywhere;"
-                            },
-                            "{relocate_note}"
+                    if is_steam {
+                        p {
+                            style: "margin:0;font-size:var(--text-caption);color:var(--text-muted);",
+                            {t("detail.steam_sessions_hint")}
                         }
+                    } else if sessions.is_empty() {
+                        p {
+                            style: "margin:0;font-size:var(--text-caption);color:var(--text-muted);",
+                            {t("detail.no_sessions")}
+                        }
+                    } else {
+                        div {
+                            style: "display:flex;flex-direction:column;gap:8px;",
+                            for row in sessions {
+                                div {
+                                    key: "{row.key}",
+                                    style: "display:flex;flex-direction:column;gap:8px;padding:12px 14px;border-radius:16px;background:var(--bg);border:1px solid var(--border);",
+                                    div {
+                                        style: "display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;",
+                                        span {
+                                            style: "font-size:var(--text-body);font-weight:600;color:var(--text);",
+                                            "{row.when}"
+                                        }
+                                        span {
+                                            style: "font-family:monospace;font-size:var(--text-micro);color:var(--accent);",
+                                            "{row.mode}"
+                                        }
+                                        span {
+                                            style: if row.ok {
+                                                "margin-left:auto;font-size:var(--text-caption);font-weight:500;color:var(--text-muted);"
+                                            } else {
+                                                "margin-left:auto;font-size:var(--text-caption);font-weight:500;color:var(--warning);"
+                                            },
+                                            "{row.verdict}"
+                                        }
+                                    }
+                                    if let Some(log) = row.log.clone() {
+                                        div {
+                                            style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
+                                            span {
+                                                style: "flex:1;min-width:0;font-family:monospace;font-size:var(--text-micro);color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+                                                "{log}"
+                                            }
+                                            CopyButton { text: log, label: t("history.copy_log_path").to_string() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    p {
+                        style: "margin:0;font-size:var(--text-caption);line-height:1.35;color:var(--text-muted);",
+                        {t("penpot.detail.sessions_footnote")}
                     }
                 }
             }
 
             if let Some(warning) = anticheat_warning.clone() {
                 div {
-                    style: "display:flex;flex-direction:column;gap:4px;padding:10px 14px;border-radius:8px;background:#3a2e1e;color:#e8c890;font-size:var(--text-caption);",
+                    style: card_style("border-color:#5a4a2a;"),
                     span {
-                        style: "font-weight:600;",
+                        style: "font-size:var(--text-body);font-weight:600;color:var(--warning);",
                         {t("detail.anticheat_warning")}
                     }
-                    span { "{warning}" }
+                    span {
+                        style: "font-size:var(--text-caption);color:#e8c890;",
+                        "{warning}"
+                    }
                     for item in anticheat_evidence {
                         span {
                             style: "font-family:monospace;font-size:var(--text-micro);color:#c8a870;overflow-wrap:anywhere;",
@@ -1021,26 +1243,32 @@ pub fn Detail(props: DetailProps) -> Element {
 
             if eac_show {
                 div {
-                    style: "display:flex;flex-direction:column;gap:6px;padding:10px 14px;border-radius:8px;background:#1e2436;color:#c8d4f0;font-size:var(--text-caption);",
+                    style: card_style(""),
                     div {
                         style: "display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;",
-                        span {
-                            style: "font-weight:600;color:#ffffff;",
+                        h3 {
+                            style: SECTION_TITLE,
                             {t("detail.eac_linux_v2")}
                         }
                         span {
-                            style: "font-size:var(--text-micro);color:#a8b4d0;",
+                            style: "font-size:var(--text-caption);color:var(--text-muted);",
                             "{eac_label}"
                         }
                     }
                     if let Some(message) = eac_message_text.clone() {
-                        span { "{message}" }
+                        span {
+                            style: "font-size:var(--text-caption);color:var(--text-secondary);",
+                            "{message}"
+                        }
                     }
                     if !eac_missing.is_empty() {
-                        for item in eac_missing.clone() {
-                            span {
-                                style: "font-size:var(--text-micro);color:#a8b4d0;",
-                                "• {item}"
+                        div {
+                            style: "display:flex;flex-direction:column;gap:4px;padding:12px 14px;border-radius:16px;background:var(--bg);border:1px solid var(--border);",
+                            for item in eac_missing.clone() {
+                                span {
+                                    style: "font-size:var(--text-micro);color:var(--text-muted);",
+                                    "• {item}"
+                                }
                             }
                         }
                     }
@@ -1069,31 +1297,31 @@ pub fn Detail(props: DetailProps) -> Element {
                                             ),
                                         }
                                     },
-                                    style: "padding:6px 12px;border-radius:8px;border:1px solid #4a5a8c;background:#2e3a56;color:#ffffff;font-size:var(--text-micro);cursor:pointer;",
+                                    style: "padding:8px 16px;border-radius:999px;border:0;background:var(--accent);color:var(--bg);font-size:var(--text-caption);font-weight:700;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
                                     {t("detail.eac_reboot_now")}
                                 }
                                 button {
                                     onclick: move |_| reboot_confirm.set(false),
-                                    style: "padding:6px 12px;border-radius:8px;border:1px solid #2c2c38;background:#14141c;color:var(--text-muted);font-size:var(--text-micro);cursor:pointer;",
+                                    style: "padding:8px 16px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text-secondary);font-size:var(--text-caption);font-weight:600;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
                                     {t("action.cancel")}
                                 }
                             }
                         } else {
                             button {
                                 onclick: move |_| reboot_confirm.set(true),
-                                style: "align-self:flex-start;padding:6px 12px;border-radius:8px;border:1px solid #4a5a8c;background:#2e3a56;color:#ffffff;font-size:var(--text-micro);cursor:pointer;",
+                                style: "align-self:flex-start;padding:8px 16px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text);font-size:var(--text-caption);font-weight:600;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
                                 {t("detail.eac_reboot_play")}
                             }
                         }
                     } else if eac_needs_entry {
                         span {
-                            style: "font-family:monospace;font-size:var(--text-micro);color:#a8b4d0;overflow-wrap:anywhere;",
+                            style: "font-family:monospace;font-size:var(--text-micro);color:var(--text-muted);overflow-wrap:anywhere;",
                             {t("detail.eac_run").replace("{command}", &eac_command)}
                         }
                     }
                     if !eac_report.is_empty() {
                         span {
-                            style: "font-size:var(--text-micro);color:#a8b4d0;",
+                            style: "font-size:var(--text-micro);color:var(--text-muted);",
                             "{eac_report}"
                         }
                     }
@@ -1101,16 +1329,16 @@ pub fn Detail(props: DetailProps) -> Element {
             }
 
             div {
-                style: "display:flex;flex-direction:column;gap:12px;padding-top:6px;",
+                style: card_style(""),
                 div {
-                    style: "display:flex;align-items:baseline;gap:12px;",
+                    style: "display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;",
                     h3 {
-                        style: "margin:0;font-size:var(--text-body);font-weight:600;color:#ffffff;",
+                        style: SECTION_TITLE,
                         {t("detail.about")}
                     }
                     if let Some(age) = metadata_age.clone() {
                         span {
-                            style: "font-size:var(--text-micro);color:var(--text-muted);",
+                            style: "font-size:var(--text-caption);color:var(--text-muted);",
                             {t("detail.metadata_updated").replace("{age}", &age)}
                         }
                     }
@@ -1120,11 +1348,11 @@ pub fn Detail(props: DetailProps) -> Element {
 
             if let Some(hints) = in_game_hints.clone() {
                 div {
-                    style: "display:flex;flex-direction:column;gap:10px;padding-top:6px;",
+                    style: card_style(""),
                     div {
                         style: "display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;",
                         h3 {
-                            style: "margin:0;font-size:var(--text-body);font-weight:600;color:#ffffff;",
+                            style: SECTION_TITLE,
                             {t("detail.in_game_keys")}
                         }
                         span {
@@ -1141,9 +1369,9 @@ pub fn Detail(props: DetailProps) -> Element {
                     for hint in hints.hints.iter() {
                         div {
                             key: "{hint.keys}",
-                            style: "display:flex;align-items:center;gap:12px;padding:10px 14px;border-radius:10px;background:#1a1a22;border:1px solid #26262f;",
+                            style: "display:flex;align-items:center;gap:12px;padding:10px 14px;border-radius:16px;background:var(--bg);border:1px solid var(--border);",
                             span {
-                                style: "font-family:monospace;font-size:var(--text-caption);color:var(--accent);min-width:88px;",
+                                style: "display:inline-flex;justify-content:center;padding:4px 10px;border-radius:8px;background:var(--raised);border:1px solid var(--border);font-family:monospace;font-size:var(--text-caption);color:var(--accent);min-width:88px;box-sizing:border-box;",
                                 "{hint.keys}"
                             }
                             span {
@@ -1156,180 +1384,124 @@ pub fn Detail(props: DetailProps) -> Element {
             }
 
             div {
-                style: "display:flex;flex-direction:column;gap:10px;padding-top:6px;",
-                div {
-                    style: "display:flex;align-items:baseline;gap:12px;",
-                    h3 {
-                        style: "margin:0;font-size:var(--text-body);font-weight:600;color:#ffffff;",
-                        {t("detail.recent_launches")}
-                    }
-                    span {
-                        style: "font-size:var(--text-micro);color:var(--text-muted);",
-                        {t("detail.recent_launches_hint")}
+                style: card_style(""),
+                h3 {
+                    style: SECTION_TITLE,
+                    {t("detail.profiles")}
+                }
+                p {
+                    style: "margin:0;font-size:var(--text-caption);color:var(--text-muted);",
+                    {t("detail.profiles_hint")}
+                }
+
+                if !has_profiles {
+                    div {
+                        style: "padding:16px;border-radius:16px;background:var(--bg);border:1px solid var(--border);color:var(--text-muted);font-size:var(--text-caption);",
+                        {t("detail.no_profiles")}
                     }
                 }
-                if is_steam {
-                    p {
-                        style: "margin:0;font-size:var(--text-caption);color:var(--text-muted);",
-                        {t("detail.steam_sessions_hint")}
-                    }
-                } else if sessions.is_empty() {
-                    p {
-                        style: "margin:0;font-size:var(--text-caption);color:var(--text-muted);",
-                        {t("detail.no_sessions")}
-                    }
-                } else {
-                    for row in sessions {
-                        div {
-                            key: "{row.key}",
-                            style: "display:flex;align-items:center;gap:12px;padding:10px 14px;border-radius:10px;background:#1a1a22;border:1px solid #26262f;",
-                            span {
-                                style: "font-size:var(--text-caption);color:var(--text-secondary);min-width:88px;",
-                                "{row.when}"
-                            }
-                            span {
-                                style: "font-family:monospace;font-size:var(--text-micro);color:var(--accent);min-width:76px;",
-                                "{row.mode}"
-                            }
-                            span {
-                                style: if row.ok {
-                                    "font-size:var(--text-caption);color:var(--success);flex:1;"
-                                } else {
-                                    "font-size:var(--text-caption);color:#e8c890;flex:1;"
-                                },
-                                "{row.verdict}"
-                            }
-                            if let Some(log) = row.log.clone() {
+
+                for row in profile_rows {
+                    {
+                        let profile_name = row.profile.name.clone();
+                        let is_active = selected_name.as_deref() == Some(profile_name.as_str());
+                        let pick_name = profile_name.clone();
+                        let pick_proton = row.profile.proton.clone();
+                        let pick_wrappers = row.profile.wrappers.clone();
+                        let pick_diagnostics = row.profile.diagnostics;
+                        let delete_name = profile_name.clone();
+                        let delete_db = db.clone();
+                        let delete_game = game_id.clone();
+
+                        rsx! {
+                            div {
+                                key: "{profile_name}",
+                                style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 14px;border-radius:16px;background:var(--bg);border:1px solid var(--border);",
                                 span {
-                                    style: "font-family:monospace;font-size:var(--text-micro);color:var(--text-disabled);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
-                                    "{log}"
+                                    style: "font-size:var(--text-body);font-weight:600;color:var(--text);",
+                                    "{profile_name}"
                                 }
-                                CopyButton { text: log, label: t("history.copy_log_path").to_string() }
+                                if is_active {
+                                    span {
+                                        style: "display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;background:var(--sticker);color:var(--bg);font-size:var(--text-micro);font-weight:600;text-transform:uppercase;letter-spacing:0.06em;",
+                                        {t("detail.active")}
+                                    }
+                                }
+                                button {
+                                    onclick: move |_| {
+                                        selected.set(Some(pick_name.clone()));
+                                        proton_choice.set(pick_proton.clone());
+                                        wrapper_draft.set(WrapperDraft::from_chain(&pick_wrappers));
+                                        diagnostics_draft
+                                            .set(DiagnosticsDraft::from_diagnostics(&pick_diagnostics));
+                                    },
+                                    style: "margin-left:auto;padding:8px 16px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text);font-size:var(--text-caption);font-weight:600;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
+                                    {t("detail.use")}
+                                }
+                                button {
+                                    onclick: move |_| {
+                                        let db = delete_db.clone();
+                                        let game_id = delete_game.clone();
+                                        let name = delete_name.clone();
+                                        spawn(async move {
+                                            let Some(db) = db else {
+                                                error.set(t("detail.profiles_unavailable").to_string());
+                                                return;
+                                            };
+                                            match persist::delete_profile(&db, &game_id, &name).await {
+                                                Ok(_) => load_profiles(Some(db), game_id, rows, selected, proton_choice, wrapper_draft, diagnostics_draft, error).await,
+                                                Err(message) => error.set(message),
+                                            }
+                                        });
+                                    },
+                                    style: "padding:8px 16px;border-radius:999px;border:1px solid #4a2c2c;background:#2a1e1e;color:var(--danger);font-size:var(--text-caption);font-weight:600;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
+                                    {t("detail.delete")}
+                                }
                             }
                         }
+                    }
+                }
+
+                div {
+                    style: "display:flex;gap:8px;padding-top:4px;flex-wrap:wrap;",
+                    input {
+                        placeholder: t("detail.new_profile_placeholder"),
+                        value: "{name}",
+                        oninput: move |event| new_name.set(event.value()),
+                        onfocus: move |_| session.write().set_text_focused(true),
+                        onblur: move |_| session.write().set_text_focused(false),
+                        style: "flex:1;min-width:200px;padding:10px 14px;border-radius:16px;border:1px solid var(--border);background:var(--bg);color:var(--text);outline:none;font-size:var(--text-body);box-sizing:border-box;",
+                    }
+                    button {
+                        disabled: name.trim().is_empty(),
+                        onclick: move |_| {
+                            let name = new_name.read().trim().to_string();
+                            if name.is_empty() {
+                                return;
+                            }
+                            spawn(create_profile(
+                                create_db.clone(),
+                                create_game.clone(),
+                                name,
+                                new_name,
+                                rows,
+                                selected,
+                                proton_choice,
+                                wrapper_draft,
+                                diagnostics_draft,
+                                error,
+                            ));
+                        },
+                        style: create_style(name.trim().is_empty()),
+                        {t("detail.save_profile")}
                     }
                 }
             }
 
             div {
-                style: "display:flex;flex-direction:column;gap:10px;padding-top:6px;",
+                style: card_style(""),
                 h3 {
-                    style: "margin:0;font-size:var(--text-body);font-weight:600;color:#ffffff;",
-                    {t("detail.profiles")}
-                }
-                    p {
-                        style: "margin:0;font-size:var(--text-caption);color:var(--text-muted);",
-                        {t("detail.profiles_hint")}
-                    }
-
-                    if !has_profiles {
-                        div {
-                            style: "padding:16px;border-radius:10px;background:#1a1a22;border:1px solid #26262f;color:var(--text-muted);font-size:var(--text-caption);",
-                            {t("detail.no_profiles")}
-                        }
-                    }
-
-                    for row in profile_rows {
-                        {
-                            let profile_name = row.profile.name.clone();
-                            let is_active = selected_name.as_deref() == Some(profile_name.as_str());
-                            let pick_name = profile_name.clone();
-                            let pick_proton = row.profile.proton.clone();
-                            let pick_wrappers = row.profile.wrappers.clone();
-                            let pick_diagnostics = row.profile.diagnostics;
-                            let delete_name = profile_name.clone();
-                            let delete_db = db.clone();
-                            let delete_game = game_id.clone();
-
-                            rsx! {
-                                div {
-                                    key: "{profile_name}",
-                                    style: "display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:10px;background:#1e1e28;border:1px solid #2c2c38;",
-                                    span {
-                                        style: "font-size:var(--text-body);color:var(--text);",
-                                        "{profile_name}"
-                                    }
-                                    if is_active {
-                                        span {
-                                            style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--accent);",
-                                            {t("detail.active")}
-                                        }
-                                    }
-                                    button {
-                                        onclick: move |_| {
-                                            selected.set(Some(pick_name.clone()));
-                                            proton_choice.set(pick_proton.clone());
-                                            wrapper_draft.set(WrapperDraft::from_chain(&pick_wrappers));
-                                            diagnostics_draft
-                                                .set(DiagnosticsDraft::from_diagnostics(&pick_diagnostics));
-                                        },
-                                        style: "margin-left:auto;padding:6px 12px;border-radius:8px;border:1px solid #3a3a4c;background:#2e3a56;color:#ffffff;font-size:var(--text-caption);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
-                                        {t("detail.use")}
-                                    }
-                                    button {
-                                        onclick: move |_| {
-                                            let db = delete_db.clone();
-                                            let game_id = delete_game.clone();
-                                            let name = delete_name.clone();
-                                            spawn(async move {
-                                                let Some(db) = db else {
-                                                    error.set(t("detail.profiles_unavailable").to_string());
-                                                    return;
-                                                };
-                                                match persist::delete_profile(&db, &game_id, &name).await {
-                                                    Ok(_) => load_profiles(Some(db), game_id, rows, selected, proton_choice, wrapper_draft, diagnostics_draft, error).await,
-                                                    Err(message) => error.set(message),
-                                                }
-                                            });
-                                        },
-                                        style: "padding:6px 12px;border-radius:8px;border:1px solid #4a2c2c;background:#2a1e1e;color:#e0a0a0;font-size:var(--text-caption);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
-                                        {t("detail.delete")}
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    div {
-                        style: "display:flex;gap:8px;padding-top:4px;",
-                        input {
-                            placeholder: t("detail.new_profile_placeholder"),
-                            value: "{name}",
-                            oninput: move |event| new_name.set(event.value()),
-                            onfocus: move |_| session.write().set_text_focused(true),
-                            onblur: move |_| session.write().set_text_focused(false),
-                            style: "flex:1;padding:8px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text);outline:none;font-size:var(--text-body);",
-                        }
-                        button {
-                            disabled: name.trim().is_empty(),
-                            onclick: move |_| {
-                                let name = new_name.read().trim().to_string();
-                                if name.is_empty() {
-                                    return;
-                                }
-                                spawn(create_profile(
-                                    create_db.clone(),
-                                    create_game.clone(),
-                                    name,
-                                    new_name,
-                                    rows,
-                                    selected,
-                                    proton_choice,
-                                    wrapper_draft,
-                                    diagnostics_draft,
-                                    error,
-                                ));
-                            },
-                            style: create_style(name.trim().is_empty()),
-                            {t("detail.save_profile")}
-                        }
-                    }
-                }
-
-            div {
-                style: "display:flex;flex-direction:column;gap:10px;padding-top:6px;",
-                h3 {
-                    style: "margin:0;font-size:var(--text-body);font-weight:600;color:#ffffff;",
+                    style: SECTION_TITLE,
                     {t("detail.runtime")}
                 }
                 p {
@@ -1341,353 +1513,353 @@ pub fn Detail(props: DetailProps) -> Element {
                     }
                 }
 
-                    if let Some(profile) = selected_profile.clone() {
-                        div {
-                            style: "font-size:var(--text-micro);color:var(--text-muted);",
-                            {t("detail.editing_active")}
-                            span { style: "color:var(--text-secondary);", "{profile.name}" }
-                            {t("detail.editing_active_suffix")}
-                        }
-                    } else {
-                        div {
-                            style: "padding:12px 14px;border-radius:10px;background:#1a1a22;border:1px solid #26262f;color:var(--text-muted);font-size:var(--text-caption);",
-                            {t("detail.no_profile_proton")}
-                        }
-                    }
-
+                if let Some(profile) = selected_profile.clone() {
                     div {
-                        style: "display:flex;flex-direction:column;gap:6px;",
-                        for (index, option) in proton_options.into_iter().enumerate() {
-                            {
-                                let reference = option.reference.clone();
-                                let chosen = reference == current_choice;
-                                let label = option.label.clone();
-                                let detail = option.detail.clone();
-                                rsx! {
-                                    button {
-                                        key: "{index}",
-                                        onclick: move |_| proton_choice.set(reference.clone()),
-                                        style: choice_style(chosen),
-                                        span {
-                                            style: "font-size:var(--text-body);font-weight:600;color:var(--text);",
-                                            "{label}"
-                                        }
-                                        span {
-                                            style: "font-size:var(--text-micro);color:var(--text-muted);overflow-wrap:anywhere;",
-                                            "{detail}"
-                                        }
+                        style: "font-size:var(--text-caption);color:var(--text-muted);",
+                        {t("detail.editing_active")}
+                        span { style: "color:var(--text-secondary);font-weight:600;", "{profile.name}" }
+                        {t("detail.editing_active_suffix")}
+                    }
+                } else {
+                    div {
+                        style: "padding:12px 14px;border-radius:16px;background:var(--bg);border:1px solid var(--border);color:var(--text-muted);font-size:var(--text-caption);",
+                        {t("detail.no_profile_proton")}
+                    }
+                }
+
+                div {
+                    style: "display:flex;flex-direction:column;gap:8px;",
+                    for (index, option) in proton_options.into_iter().enumerate() {
+                        {
+                            let reference = option.reference.clone();
+                            let chosen = reference == current_choice;
+                            let label = option.label.clone();
+                            let detail = option.detail.clone();
+                            rsx! {
+                                button {
+                                    key: "{index}",
+                                    onclick: move |_| proton_choice.set(reference.clone()),
+                                    style: choice_style(chosen),
+                                    span {
+                                        style: "font-size:var(--text-body);font-weight:600;color:var(--text);",
+                                        "{label}"
+                                    }
+                                    span {
+                                        style: "font-size:var(--text-micro);color:var(--text-muted);overflow-wrap:anywhere;",
+                                        "{detail}"
                                     }
                                 }
                             }
-                        }
-                    }
-
-                    WrapperEditor { draft: wrapper_draft }
-
-                    DiagnosticsEditor { draft: diagnostics_draft }
-
-                    div {
-                        style: "display:flex;gap:8px;flex-wrap:wrap;",
-                        button {
-                            disabled: !save_available,
-                            onclick: move |_| {
-                                runtime_message.set(String::new());
-                                let Some(profile) = save_target.clone() else {
-                                    runtime_message.set(t("detail.create_profile_first").to_string());
-                                    return;
-                                };
-                                let Some(report) = save_report.clone() else {
-                                    runtime_message.set(t("detail.proton_not_ready").to_string());
-                                    return;
-                                };
-                                let Some(db) = save_db.clone() else {
-                                    runtime_message.set(t("detail.profiles_unavailable").to_string());
-                                    return;
-                                };
-                                let game = save_game.clone();
-                                let choice = proton_choice();
-                                let draft = wrapper_draft();
-                                let diagnostics = diagnostics_draft();
-                                spawn(async move {
-                                    let mut profile = profile;
-                                    profile.proton = choice;
-                                    if let Err(message) = draft.apply_to(&mut profile) {
-                                        runtime_message.set(message);
-                                        return;
-                                    }
-                                    if let Err(message) = diagnostics.apply_to(&mut profile) {
-                                        runtime_message.set(message);
-                                        return;
-                                    }
-                                    if let Err(message) = persist::save_profile(&db, &profile).await {
-                                        runtime_message.set(message);
-                                        return;
-                                    }
-                                    match runtime::write_shim_profile(&profile, &report) {
-                                        Ok((path, compiled)) => {
-                                            runtime_message.set(
-                                                t("detail.wrote_profile")
-                                                    .replace("{path}", &path.display().to_string())
-                                                    .replace("{count}", &compiled.env.len().to_string())
-                                                    .replace(
-                                                        "{entries}",
-                                                        if compiled.env.len() == 1 { "y" } else { "ies" },
-                                                    ),
-                                            );
-                                            load_profiles(Some(db), game, rows, selected, proton_choice, wrapper_draft, diagnostics_draft, error).await;
-                                        }
-                                        Err(message) => runtime_message.set(message),
-                                    }
-                                });
-                            },
-                            style: action_style(save_available),
-                            {t("detail.save_write_profile")}
-                        }
-
-                        if let Some(root) = route_root.clone().filter(|_| is_steam) {
-                            button {
-                                onclick: {
-                                    let root = root.clone();
-                                    let app_id = route_app.clone();
-                                    move |_| {
-                                        runtime_message.set(String::new());
-                                        let root = root.clone();
-                                        let app_id = app_id.clone();
-                                        spawn(async move {
-                                            match runtime::apply(&root, &app_id, false) {
-                                                Ok(report) => {
-                                                    runtime_message.set(
-                                                        t("detail.routed_shim").replace(
-                                                            "{options}",
-                                                            &report.applied.unwrap_or_default(),
-                                                        ),
-                                                    );
-                                                    routing.set(Some(runtime::routing_status(&root, &app_id)));
-                                                }
-                                                Err(message) => runtime_message.set(message),
-                                            }
-                                        });
-                                    }
-                                },
-                                style: action_style(true),
-                                {t("detail.route_through")}
-                            }
-                            button {
-                                onclick: {
-                                    let root = root.clone();
-                                    let app_id = route_app.clone();
-                                    move |_| {
-                                        runtime_message.set(String::new());
-                                        let root = root.clone();
-                                        let app_id = app_id.clone();
-                                        spawn(async move {
-                                            match runtime::restore(&root, &app_id, false) {
-                                                Ok(report) => {
-                                                    runtime_message.set(
-                                                        t("detail.restored_original").replace(
-                                                            "{options}",
-                                                            &report.restored.unwrap_or_else(|| {
-                                                                t("detail.not_set").to_string()
-                                                            }),
-                                                        ),
-                                                    );
-                                                    routing.set(Some(runtime::routing_status(&root, &app_id)));
-                                                }
-                                                Err(message) => runtime_message.set(message),
-                                            }
-                                        });
-                                    }
-                                },
-                                style: action_style(true),
-                                {t("detail.restore_original")}
-                            }
-                            button {
-                                disabled: current_tool.is_none(),
-                                onclick: {
-                                    let root = root.clone();
-                                    let app_id = route_app.clone();
-                                    let tool_name = current_tool.clone();
-                                    move |_| {
-                                        runtime_message.set(String::new());
-                                        let Some(name) = tool_name.clone() else {
-                                            runtime_message
-                                                .set(t("detail.pick_ct_build").to_string());
-                                            return;
-                                        };
-                                        let root = root.clone();
-                                        let app_id = app_id.clone();
-                                        spawn(async move {
-                                            let tool = CompatTool::new(name);
-                                            match runtime::apply_compat(&root, &app_id, &tool, false) {
-                                                Ok(report) => {
-                                                    let applied = report
-                                                        .applied
-                                                        .map(|tool| tool.name)
-                                                        .unwrap_or_default();
-                                                    runtime_message.set(
-                                                        t("detail.steam_now_forces")
-                                                            .replace("{tool}", &applied),
-                                                    );
-                                                    compat.set(runtime::read_compat(&root, &app_id).ok().flatten());
-                                                }
-                                                Err(message) => runtime_message.set(message),
-                                            }
-                                        });
-                                    }
-                                },
-                                style: action_style(current_tool.is_some()),
-                                {t("detail.force_in_steam")}
-                            }
-                            button {
-                                disabled: compat_status.is_none(),
-                                onclick: {
-                                    let root = root.clone();
-                                    let app_id = route_app.clone();
-                                    move |_| {
-                                        runtime_message.set(String::new());
-                                        let root = root.clone();
-                                        let app_id = app_id.clone();
-                                        spawn(async move {
-                                            match runtime::clear_compat(&root, &app_id, false) {
-                                                Ok(_) => {
-                                                    runtime_message
-                                                        .set(t("detail.cleared_forced").to_string());
-                                                    compat.set(runtime::read_compat(&root, &app_id).ok().flatten());
-                                                }
-                                                Err(message) => runtime_message.set(message),
-                                            }
-                                        });
-                                    }
-                                },
-                                style: action_style(compat_status.is_some()),
-                                {t("detail.clear_forced")}
-                            }
-                            button {
-                                onclick: {
-                                    let root = root.clone();
-                                    let app_id = route_app.clone();
-                                    move |_| {
-                                        runtime_message.set(String::new());
-                                        let root = root.clone();
-                                        let app_id = app_id.clone();
-                                        spawn(async move {
-                                            match runtime::restore_compat(&root, &app_id, false) {
-                                                Ok(report) => {
-                                                    let restored = report
-                                                        .restored
-                                                        .map(|tool| tool.name)
-                                                        .unwrap_or_else(|| {
-                                                            t("detail.steam_decides_short").to_string()
-                                                        });
-                                                    runtime_message.set(
-                                                        t("detail.restored_compat")
-                                                            .replace("{tool}", &restored),
-                                                    );
-                                                    compat.set(runtime::read_compat(&root, &app_id).ok().flatten());
-                                                }
-                                                Err(message) => runtime_message.set(message),
-                                            }
-                                        });
-                                    }
-                                },
-                                style: action_style(true),
-                                {t("detail.restore_forced")}
-                            }
-                        }
-                    }
-
-                    if let Some(status) = routing_status.clone().filter(|_| is_steam) {
-                        div {
-                            style: "display:flex;flex-direction:column;gap:2px;font-size:var(--text-micro);color:var(--text-muted);",
-                            span { {t("detail.steam_status").replace("{status}", &status.steam.describe())} }
-                            if let Some(value) = status.launch_options.clone() {
-                                span { {t("detail.launch_options").replace("{value}", &value)} }
-                            } else {
-                                span { {t("detail.launch_options_not_set")} }
-                            }
-                            if status.shim_installed {
-                                span { style: "color:var(--accent);", {t("detail.routed_through_shim")} }
-                            }
-                            span { "{compat_label}" }
-                            if let Some(warning) = status.warning.clone() {
-                                span { style: "color:var(--warning);", "{warning}" }
-                            }
-                        }
-                    }
-
-                    div {
-                        style: "display:flex;flex-direction:column;gap:6px;padding-top:4px;",
-                        div {
-                            style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                            span {
-                                style: "font-size:var(--text-caption);font-weight:600;color:var(--text);",
-                                {t("detail.command")}
-                            }
-                            CopyButton { text: command_text.clone() }
-                            span {
-                                style: "font-size:var(--text-micro);color:var(--text-muted);",
-                                if is_steam {
-                                    {t("detail.command_hint_steam")}
-                                } else {
-                                    {t("detail.command_hint_other")}
-                                }
-                            }
-                        }
-                        if let Some(message) = command_error.clone() {
-                            span {
-                                style: "padding:8px 12px;border-radius:8px;background:#3a2a1e;color:#e0c090;font-size:var(--text-caption);overflow-wrap:anywhere;",
-                                "{message}"
-                            }
-                        } else {
-                            code {
-                                style: "display:block;padding:10px 12px;border-radius:8px;background:#14141b;border:1px solid #26262f;color:#b8c8e8;font-family:monospace;font-size:var(--text-micro);overflow-wrap:anywhere;white-space:pre-wrap;user-select:text;",
-                                "{command_text}"
-                            }
-                        }
-                        if let Some(note) = handoff_note.clone() {
-                            span {
-                                style: "font-size:var(--text-micro);color:var(--text-muted);",
-                                {t("detail.launch_shape").replace("{note}", &note)}
-                            }
-                        }
-                    }
-
-                    if !runtime_note.is_empty() {
-                        div {
-                            style: "padding:10px 14px;border-radius:8px;background:#1e2430;color:#9ab0d8;font-size:var(--text-caption);overflow-wrap:anywhere;",
-                            "{runtime_note}"
                         }
                     }
                 }
-        }
 
-        // The on-screen keyboard serves both text fields on this page: a new
-        // profile's name and the install folder. `Done` submits whichever field
-        // opened it, exactly as the pointer's button does.
-        if osk_visible {
-            crate::osk::OskSheet {
-                title: osk_title,
-                keyboard: osk,
-                on_done: move |text| {
-                    osk_open.set(false);
-                    submit_osk(
-                        text,
-                        osk_field(),
-                        osk_entry.clone(),
-                        osk_db.clone(),
-                        library,
-                        relocate_form,
-                        osk_game.clone(),
-                        new_name,
-                        rows,
-                        selected,
-                        proton_choice,
-                        wrapper_draft,
-                        diagnostics_draft,
-                        error,
-                    );
-                },
-                on_cancel: move |_| osk_open.set(false),
+                WrapperEditor { draft: wrapper_draft }
+
+                DiagnosticsEditor { draft: diagnostics_draft }
+
+                div {
+                    style: "display:flex;gap:8px;flex-wrap:wrap;",
+                    button {
+                        disabled: !save_available,
+                        onclick: move |_| {
+                            runtime_message.set(String::new());
+                            let Some(profile) = save_target.clone() else {
+                                runtime_message.set(t("detail.create_profile_first").to_string());
+                                return;
+                            };
+                            let Some(report) = save_report.clone() else {
+                                runtime_message.set(t("detail.proton_not_ready").to_string());
+                                return;
+                            };
+                            let Some(db) = save_db.clone() else {
+                                runtime_message.set(t("detail.profiles_unavailable").to_string());
+                                return;
+                            };
+                            let game = save_game.clone();
+                            let choice = proton_choice();
+                            let draft = wrapper_draft();
+                            let diagnostics = diagnostics_draft();
+                            spawn(async move {
+                                let mut profile = profile;
+                                profile.proton = choice;
+                                if let Err(message) = draft.apply_to(&mut profile) {
+                                    runtime_message.set(message);
+                                    return;
+                                }
+                                if let Err(message) = diagnostics.apply_to(&mut profile) {
+                                    runtime_message.set(message);
+                                    return;
+                                }
+                                if let Err(message) = persist::save_profile(&db, &profile).await {
+                                    runtime_message.set(message);
+                                    return;
+                                }
+                                match runtime::write_shim_profile(&profile, &report) {
+                                    Ok((path, compiled)) => {
+                                        runtime_message.set(
+                                            t("detail.wrote_profile")
+                                                .replace("{path}", &path.display().to_string())
+                                                .replace("{count}", &compiled.env.len().to_string())
+                                                .replace(
+                                                    "{entries}",
+                                                    if compiled.env.len() == 1 { "y" } else { "ies" },
+                                                ),
+                                        );
+                                        load_profiles(Some(db), game, rows, selected, proton_choice, wrapper_draft, diagnostics_draft, error).await;
+                                    }
+                                    Err(message) => runtime_message.set(message),
+                                }
+                            });
+                        },
+                        style: action_style(save_available),
+                        {t("detail.save_write_profile")}
+                    }
+
+                    if let Some(root) = route_root.clone().filter(|_| is_steam) {
+                        button {
+                            onclick: {
+                                let root = root.clone();
+                                let app_id = route_app.clone();
+                                move |_| {
+                                    runtime_message.set(String::new());
+                                    let root = root.clone();
+                                    let app_id = app_id.clone();
+                                    spawn(async move {
+                                        match runtime::apply(&root, &app_id, false) {
+                                            Ok(report) => {
+                                                runtime_message.set(
+                                                    t("detail.routed_shim").replace(
+                                                        "{options}",
+                                                        &report.applied.unwrap_or_default(),
+                                                    ),
+                                                );
+                                                routing.set(Some(runtime::routing_status(&root, &app_id)));
+                                            }
+                                            Err(message) => runtime_message.set(message),
+                                        }
+                                    });
+                                }
+                            },
+                            style: action_style(true),
+                            {t("detail.route_through")}
+                        }
+                        button {
+                            onclick: {
+                                let root = root.clone();
+                                let app_id = route_app.clone();
+                                move |_| {
+                                    runtime_message.set(String::new());
+                                    let root = root.clone();
+                                    let app_id = app_id.clone();
+                                    spawn(async move {
+                                        match runtime::restore(&root, &app_id, false) {
+                                            Ok(report) => {
+                                                runtime_message.set(
+                                                    t("detail.restored_original").replace(
+                                                        "{options}",
+                                                        &report.restored.unwrap_or_else(|| {
+                                                            t("detail.not_set").to_string()
+                                                        }),
+                                                    ),
+                                                );
+                                                routing.set(Some(runtime::routing_status(&root, &app_id)));
+                                            }
+                                            Err(message) => runtime_message.set(message),
+                                        }
+                                    });
+                                }
+                            },
+                            style: action_style(true),
+                            {t("detail.restore_original")}
+                        }
+                        button {
+                            disabled: current_tool.is_none(),
+                            onclick: {
+                                let root = root.clone();
+                                let app_id = route_app.clone();
+                                let tool_name = current_tool.clone();
+                                move |_| {
+                                    runtime_message.set(String::new());
+                                    let Some(name) = tool_name.clone() else {
+                                        runtime_message
+                                            .set(t("detail.pick_ct_build").to_string());
+                                        return;
+                                    };
+                                    let root = root.clone();
+                                    let app_id = app_id.clone();
+                                    spawn(async move {
+                                        let tool = CompatTool::new(name);
+                                        match runtime::apply_compat(&root, &app_id, &tool, false) {
+                                            Ok(report) => {
+                                                let applied = report
+                                                    .applied
+                                                    .map(|tool| tool.name)
+                                                    .unwrap_or_default();
+                                                runtime_message.set(
+                                                    t("detail.steam_now_forces")
+                                                        .replace("{tool}", &applied),
+                                                );
+                                                compat.set(runtime::read_compat(&root, &app_id).ok().flatten());
+                                            }
+                                            Err(message) => runtime_message.set(message),
+                                        }
+                                    });
+                                }
+                            },
+                            style: action_style(current_tool.is_some()),
+                            {t("detail.force_in_steam")}
+                        }
+                        button {
+                            disabled: compat_status.is_none(),
+                            onclick: {
+                                let root = root.clone();
+                                let app_id = route_app.clone();
+                                move |_| {
+                                    runtime_message.set(String::new());
+                                    let root = root.clone();
+                                    let app_id = app_id.clone();
+                                    spawn(async move {
+                                        match runtime::clear_compat(&root, &app_id, false) {
+                                            Ok(_) => {
+                                                runtime_message
+                                                    .set(t("detail.cleared_forced").to_string());
+                                                compat.set(runtime::read_compat(&root, &app_id).ok().flatten());
+                                            }
+                                            Err(message) => runtime_message.set(message),
+                                        }
+                                    });
+                                }
+                            },
+                            style: action_style(compat_status.is_some()),
+                            {t("detail.clear_forced")}
+                        }
+                        button {
+                            onclick: {
+                                let root = root.clone();
+                                let app_id = route_app.clone();
+                                move |_| {
+                                    runtime_message.set(String::new());
+                                    let root = root.clone();
+                                    let app_id = app_id.clone();
+                                    spawn(async move {
+                                        match runtime::restore_compat(&root, &app_id, false) {
+                                            Ok(report) => {
+                                                let restored = report
+                                                    .restored
+                                                    .map(|tool| tool.name)
+                                                    .unwrap_or_else(|| {
+                                                        t("detail.steam_decides_short").to_string()
+                                                    });
+                                                runtime_message.set(
+                                                    t("detail.restored_compat")
+                                                        .replace("{tool}", &restored),
+                                                );
+                                                compat.set(runtime::read_compat(&root, &app_id).ok().flatten());
+                                            }
+                                            Err(message) => runtime_message.set(message),
+                                        }
+                                    });
+                                }
+                            },
+                            style: action_style(true),
+                            {t("detail.restore_forced")}
+                        }
+                    }
+                }
+
+                if let Some(status) = routing_status.clone().filter(|_| is_steam) {
+                    div {
+                        style: "display:flex;flex-direction:column;gap:4px;padding:14px 16px;border-radius:16px;background:var(--bg);border:1px solid var(--border);font-size:var(--text-caption);color:var(--text-muted);",
+                        span { {t("detail.steam_status").replace("{status}", &status.steam.describe())} }
+                        if let Some(value) = status.launch_options.clone() {
+                            span { {t("detail.launch_options").replace("{value}", &value)} }
+                        } else {
+                            span { {t("detail.launch_options_not_set")} }
+                        }
+                        if status.shim_installed {
+                            span { style: "color:var(--accent);", {t("detail.routed_through_shim")} }
+                        }
+                        span { "{compat_label}" }
+                        if let Some(warning) = status.warning.clone() {
+                            span { style: "color:var(--warning);", "{warning}" }
+                        }
+                    }
+                }
+
+                div {
+                    style: "display:flex;flex-direction:column;gap:8px;padding-top:4px;",
+                    div {
+                        style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
+                        span {
+                            style: "font-size:var(--text-caption);font-weight:600;color:var(--text);",
+                            {t("detail.command")}
+                        }
+                        CopyButton { text: command_text.clone() }
+                        span {
+                            style: "font-size:var(--text-micro);color:var(--text-muted);",
+                            if is_steam {
+                                {t("detail.command_hint_steam")}
+                            } else {
+                                {t("detail.command_hint_other")}
+                            }
+                        }
+                    }
+                    if let Some(message) = command_error.clone() {
+                        span {
+                            style: "padding:10px 14px;border-radius:16px;background:#3a2a1e;color:#e0c090;font-size:var(--text-caption);overflow-wrap:anywhere;",
+                            "{message}"
+                        }
+                    } else {
+                        code {
+                            style: "display:block;padding:12px 14px;border-radius:16px;background:var(--bg);border:1px solid var(--border);color:#b8c8e8;font-family:monospace;font-size:var(--text-micro);overflow-wrap:anywhere;white-space:pre-wrap;user-select:text;",
+                            "{command_text}"
+                        }
+                    }
+                    if let Some(note) = handoff_note.clone() {
+                        span {
+                            style: "font-size:var(--text-micro);color:var(--text-muted);",
+                            {t("detail.launch_shape").replace("{note}", &note)}
+                        }
+                    }
+                }
+
+                if !runtime_note.is_empty() {
+                    div {
+                        style: "padding:10px 14px;border-radius:16px;background:var(--raised);color:var(--text-secondary);font-size:var(--text-caption);overflow-wrap:anywhere;",
+                        "{runtime_note}"
+                    }
+                }
+            }
+
+            // The on-screen keyboard serves both text fields on this page: a new
+            // profile's name and the install folder. `Done` submits whichever field that
+            // opened it, exactly as the pointer's button does.
+            if osk_visible {
+                crate::osk::OskSheet {
+                    title: osk_title,
+                    keyboard: osk,
+                    on_done: move |text| {
+                        osk_open.set(false);
+                        submit_osk(
+                            text,
+                            osk_field(),
+                            osk_entry.clone(),
+                            osk_db.clone(),
+                            library,
+                            relocate_form,
+                            osk_game.clone(),
+                            new_name,
+                            rows,
+                            selected,
+                            proton_choice,
+                            wrapper_draft,
+                            diagnostics_draft,
+                            error,
+                        );
+                    },
+                    on_cancel: move |_| osk_open.set(false),
+                }
             }
         }
     }
@@ -1940,16 +2112,58 @@ async fn create_profile(
     }
 }
 
+/// The Fredoka heading of a section card, matching the Penpot board's
+/// section/card title (24 px, weight 600, 1.2 line height).
+const SECTION_TITLE: &str = "margin:0;font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;letter-spacing:-0.2px;color:var(--text);";
+
+/// A detail-page panel: `#1e1e28` surface, 24 px radius, hairline `#262632`
+/// border and 24 px padding. `extra` appends the panel's flex sizing.
+fn card_style(extra: &str) -> String {
+    format!(
+        "display:flex;flex-direction:column;gap:16px;padding:24px;border-radius:24px;border:1px solid var(--border);background:var(--card);{extra}"
+    )
+}
+
+/// A pill-shaped outlined button (the Penpot secondary action): transparent
+/// fill, hairline border, cream text; disabled uses the shared grey via
+/// [`shell::action_style`].
+fn outline_button(enabled: bool) -> String {
+    shell::action_style(
+        "display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:10px 18px;border-radius:999px;font-size:var(--text-caption);font-weight:600;",
+        "border:1px solid var(--border);background:transparent;color:var(--text);",
+        enabled,
+    )
+}
+
+/// The pink primary CTA pill: accent fill, dark ink from `--bg`, weight 700.
+fn primary_pill(layout: &str, enabled: bool) -> String {
+    shell::action_style(
+        layout,
+        "border:0;background:var(--accent);color:var(--bg);",
+        enabled,
+    )
+}
+
+/// The state pill beside a card's title (e.g. "Installed"). A warning state
+/// (update waiting, unknown or busy) reads in the warning tone.
+fn state_pill_style(warning: bool) -> &'static str {
+    if warning {
+        "display:inline-flex;align-items:center;padding:4px 12px;border-radius:999px;background:#3a2e1e;color:var(--warning);font-size:var(--text-caption);font-weight:600;white-space:nowrap;"
+    } else {
+        "display:inline-flex;align-items:center;padding:4px 12px;border-radius:999px;background:var(--raised);color:var(--text);font-size:var(--text-caption);font-weight:600;white-space:nowrap;"
+    }
+}
+
 fn info_card(label: &str, value: String) -> Element {
     rsx! {
         div {
-            style: "display:flex;flex-direction:column;gap:4px;padding:12px 14px;border-radius:10px;background:#1e1e28;border:1px solid #2c2c38;",
+            style: "display:flex;flex-direction:column;gap:4px;padding:12px 14px;border-radius:16px;background:var(--bg);border:1px solid var(--border);min-width:0;",
             span {
-                style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--text-muted);",
+                style: "font-size:var(--text-caption);font-weight:500;color:var(--text-muted);",
                 "{label}"
             }
             span {
-                style: "font-size:var(--text-body);color:var(--text);overflow-wrap:anywhere;",
+                style: "font-size:var(--text-body);font-weight:600;color:var(--text);overflow-wrap:anywhere;",
                 "{value}"
             }
         }
@@ -2010,55 +2224,52 @@ fn start_play(
 }
 
 fn play_style(enabled: bool) -> String {
-    shell::action_style(
-        "margin-left:auto;padding:8px 22px;border-radius:8px;font-size:var(--text-body);",
-        "border:1px solid #3a3a4c;background:#2e3a56;color:#ffffff;",
+    primary_pill(
+        "display:inline-flex;align-items:center;justify-content:center;min-width:calc(140px * var(--ui-scale, 1));padding:16px 32px;border-radius:999px;font-size:var(--text-body);font-weight:700;letter-spacing:0.01em;",
         enabled,
     )
 }
 
 /// The console hero's primary Play button.
 fn hero_action_style(enabled: bool) -> String {
-    shell::action_style(
-        "padding:12px 28px;border-radius:10px;font-size:var(--text-heading);font-weight:600;",
-        "border:1px solid #3a5a8c;background:#2e3a56;color:#ffffff;",
+    primary_pill(
+        "display:inline-flex;align-items:center;justify-content:center;padding:12px 28px;border-radius:999px;font-size:var(--text-heading);font-weight:700;",
         enabled,
     )
 }
 
 /// The console hero's Install/Update button.
 fn hero_install_style(enabled: bool) -> String {
-    shell::action_style(
-        "padding:12px 28px;border-radius:10px;font-size:var(--text-heading);font-weight:600;",
-        "border:1px solid #3a5a48;background:#243024;color:#d8e8d0;",
+    primary_pill(
+        "display:inline-flex;align-items:center;justify-content:center;padding:12px 28px;border-radius:999px;font-size:var(--text-heading);font-weight:700;",
         enabled,
     )
 }
 
 /// The console badge chip's inline style, by kind and tone.
 ///
-/// The store chip reads as identity (accent), the install chip is plain unless
-/// it warns, the anti-cheat chip is danger-red, and the forced-build chip is
-/// neutral. Every chip reads `--text-micro` so it scales with the shell.
+/// The store chip reads as identity, the install chip is a raised neutral pill
+/// unless it warns, the anti-cheat chip is danger-red, and the forced-build
+/// chip is neutral. Every chip reads `--text-caption` so it scales with the
+/// shell.
 fn badge_style(badge: &Badge) -> String {
     let (border, background, color) = match badge.kind {
-        BadgeKind::Store => ("#3f5c8c", "#243044", "#9ab0e8"),
+        BadgeKind::Store => ("var(--border)", "var(--card)", "var(--text-secondary)"),
         BadgeKind::Install => match badge.tone {
-            BadgeTone::Warning => ("#5a4a2a", "#3a2e1e", "#e8c890"),
-            _ => ("#3a3a4c", "#1e1e28", "var(--text-secondary)"),
+            BadgeTone::Warning => ("#5a4a2a", "#3a2e1e", "var(--warning)"),
+            _ => ("transparent", "var(--raised)", "var(--text)"),
         },
         BadgeKind::AntiCheat => ("#6a2a2a", "#3a1e1e", "var(--danger)"),
-        BadgeKind::CompatTool => ("#3a3a4c", "#1e1e28", "var(--text-secondary)"),
+        BadgeKind::CompatTool => ("var(--border)", "var(--card)", "var(--text-secondary)"),
     };
     format!(
-        "display:inline-flex;align-items:center;padding:5px 12px;border-radius:999px;border:1px solid {border};background:{background};color:{color};font-size:var(--text-micro);font-weight:600;text-transform:uppercase;letter-spacing:0.06em;"
+        "display:inline-flex;align-items:center;padding:5px 12px;border-radius:999px;border:1px solid {border};background:{background};color:{color};font-size:var(--text-caption);font-weight:600;white-space:nowrap;"
     )
 }
 
 fn create_style(disabled: bool) -> String {
-    shell::action_style(
-        "padding:8px 16px;border-radius:8px;font-size:var(--text-body);",
-        "border:1px solid #3a3a4c;background:#243024;color:#d8e8d0;",
+    primary_pill(
+        "display:inline-flex;align-items:center;justify-content:center;padding:10px 20px;border-radius:999px;font-size:var(--text-caption);font-weight:700;",
         !disabled,
     )
 }
@@ -2124,18 +2335,14 @@ fn install_detail(install: &ProtonInstall) -> String {
 
 fn choice_style(chosen: bool) -> &'static str {
     if chosen {
-        "display:flex;flex-direction:column;gap:2px;align-items:flex-start;text-align:left;padding:10px 14px;border-radius:10px;border:1px solid #3f5c8c;background:#243044;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
+        "display:flex;flex-direction:column;gap:2px;align-items:flex-start;text-align:left;width:100%;padding:12px 16px;border-radius:16px;border:1px solid var(--accent);background:var(--raised);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
     } else {
-        "display:flex;flex-direction:column;gap:2px;align-items:flex-start;text-align:left;padding:10px 14px;border-radius:10px;border:1px solid #2c2c38;background:#1e1e28;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
+        "display:flex;flex-direction:column;gap:2px;align-items:flex-start;text-align:left;width:100%;padding:12px 16px;border-radius:16px;border:1px solid var(--border);background:var(--bg);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
     }
 }
 
 fn action_style(enabled: bool) -> String {
-    if enabled {
-        "padding:8px 16px;border-radius:8px;border:1px solid #3a3a4c;background:#2e3a56;color:#ffffff;font-size:var(--text-body);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);".to_string()
-    } else {
-        "padding:8px 16px;border-radius:8px;border:1px solid #26262f;background:#1a1a22;color:var(--text-disabled);font-size:var(--text-body);cursor:default;".to_string()
-    }
+    outline_button(enabled)
 }
 
 #[cfg(test)]

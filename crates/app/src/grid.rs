@@ -11,32 +11,56 @@
 //! the viewport size, the scroll offset and the item count it returns which
 //! items to draw and where the drawn block sits inside the sizer.
 //!
-//! The layout is per-shell ([`GridGeometry::for_shell`]): the console shell is a
-//! 10-foot grid and shows fewer, larger tiles than the windowed desktop grid,
-//! from the same geometry model so the two shells cannot drift.
+//! The layout is per-shell ([`GridGeometry::for_shell`]): the desktop shell
+//! draws Penpot's four-column Library grid (four 430px cards at the 1920px
+//! design width, shrinking to four 270px cards in the default 1280×800 window),
+//! while the console shell keeps its 10-foot [`TILE_MIN_WIDTH_CONSOLE`] floor,
+//! taller chrome and larger tiles from the same geometry model so the two
+//! shells cannot drift.
 
 use pitagames_core::ui::Shell;
 
-/// The grid's shared layout numbers live in `pitagames-input` so the pure
+/// The console shell's tile floor lives in `pitagames-input` so the pure
 /// layout model — the column fit and the ragged focus graph — can be tested and
 /// snapshotted headlessly on macOS. Re-exported here so `crate::grid::…` keeps
-/// reading the same names.
-pub use pitagames_input::{COLUMN_GAP, H_PADDING, TILE_MIN_WIDTH, TILE_MIN_WIDTH_CONSOLE};
-/// Vertical gap between rows.
-pub const ROW_GAP: f64 = 16.0;
-/// Height / width of the capsule art (Steam's 231×87 header art).
-pub const ART_RATIO: f64 = 87.0 / 231.0;
-/// Everything below the art on a desktop card: title, status, meta line,
-/// buttons and the card's own padding. Deliberately generous so a row never
-/// clips its contents; the card is drawn at exactly this height so rows stay
-/// uniform.
-pub const TILE_CHROME: f64 = 132.0;
+/// reading the same name.
+pub use pitagames_input::TILE_MIN_WIDTH_CONSOLE;
+
+/// Horizontal page padding inside the library grid, in CSS pixels.
+///
+/// The Penpot Library board lays its toolbar and four-column grid out from
+/// x=64 on a 1920px canvas (1792px content width), so the cards line up with
+/// the toolbar title, search field and chips above them.
+pub const H_PADDING: f64 = 64.0;
+/// Horizontal gap between two tiles (Penpot grid: 24px).
+pub const COLUMN_GAP: f64 = 24.0;
+/// Vertical gap between rows (Penpot grid: 24px).
+pub const ROW_GAP: f64 = 24.0;
+/// The smallest tile width the desktop (windowed) grid uses before wrapping to
+/// fewer columns, in CSS pixels.
+///
+/// At the design content width (1792px) four 270px columns fit, and the
+/// desktop grid is capped at four columns so it draws Penpot's 430px cards; at
+/// the default 1280×800 window the same four columns shrink to 270px, and a
+/// narrower window wraps down without ever bottoming out below one column.
+pub const DESKTOP_MIN_TILE_WIDTH: f64 = 270.0;
+/// The desktop grid's maximum column count — Penpot's four-column Library grid.
+pub const DESKTOP_MAX_COLUMNS: usize = 4;
+/// Height / width of the card art box. Penpot's 430px card carries a 220.5px
+/// art panel (a 460×215 cover image cropped to fill the width), so the card
+/// keeps that proportion at any responsive width.
+pub const ART_RATIO: f64 = 441.0 / 860.0;
+/// Everything below the art on a desktop card, in CSS pixels: Penpot's 151px
+/// body (16px padding, title, meta line, played line, 12px gap, 34px action
+/// row) plus the card's 1px top and bottom border.
+pub const TILE_CHROME: f64 = 154.0;
 /// Everything below the art on a console card, in CSS pixels.
 ///
 /// Taller than [`TILE_CHROME`]: the console type floor makes the title, the
-/// store/install status and the meta line each a line taller, and the buttons
-/// carry the console hit floor, so the desktop height would clip them.
-pub const TILE_CHROME_CONSOLE: f64 = 176.0;
+/// store/install status, the status and meta lines each a line taller, the
+/// played line is shown too, and the buttons carry the console hit floor, so
+/// the desktop height would clip them.
+pub const TILE_CHROME_CONSOLE: f64 = 244.0;
 /// Rows drawn above and below the viewport so a fast scroll does not flash an
 /// empty band.
 pub const OVERSCAN_ROWS: usize = 2;
@@ -55,13 +79,15 @@ pub struct GridGeometry {
 }
 
 impl GridGeometry {
-    /// Fit as many tiles as possible, using the shell's own tile floor, on a
-    /// display with this scale.
+    /// Fit the cards for the shell at its display scale.
     ///
+    /// The desktop shell lays out Penpot's four-column Library grid: it fits
+    /// [`DESKTOP_MAX_COLUMNS`] at 1280×800 and above using the
+    /// [`DESKTOP_MIN_TILE_WIDTH`] floor, and wraps down on narrower windows.
     /// The console shell is a 10-foot grid: it uses
-    /// [`TILE_MIN_WIDTH_CONSOLE`] instead of [`TILE_MIN_WIDTH`], so at 1080p it
-    /// shows fewer, larger tiles than the desktop grid. Both shells share this
-    /// one model, so the scroll arithmetic cannot drift between them.
+    /// [`TILE_MIN_WIDTH_CONSOLE`] so its tiles stay couch-sized. Both shells
+    /// share this one model, so the scroll arithmetic cannot drift between
+    /// them.
     ///
     /// `display_scale` comes from `pitagames_core::ui::display_scale`: `1.0` for
     /// a 1080p panel (the design) and `2.0` for a 4K panel the compositor is not
@@ -74,18 +100,32 @@ impl GridGeometry {
     /// A zero or unknown width falls back to a single column so the first paint
     /// (before the resize observer reports) still shows something.
     pub fn for_shell(shell: Shell, viewport_width: f64, display_scale: f64) -> Self {
-        let (min_tile_width, chrome) = if shell.is_console() {
-            (TILE_MIN_WIDTH_CONSOLE, TILE_CHROME_CONSOLE)
+        let raw_available = viewport_width - 2.0 * H_PADDING;
+        let (columns, chrome, available) = if shell.is_console() {
+            let available = raw_available.max(TILE_MIN_WIDTH_CONSOLE);
+            let columns = pitagames_input::fit_columns_scaled(
+                available,
+                TILE_MIN_WIDTH_CONSOLE,
+                COLUMN_GAP,
+                display_scale,
+            );
+            (columns, TILE_CHROME_CONSOLE, available)
         } else {
-            (TILE_MIN_WIDTH, TILE_CHROME)
+            let available = raw_available.max(DESKTOP_MIN_TILE_WIDTH);
+            // An unmeasured (zero) width is a single column for the first paint.
+            let columns = if viewport_width <= 0.0 {
+                1
+            } else {
+                pitagames_input::fit_columns_scaled(
+                    available,
+                    DESKTOP_MIN_TILE_WIDTH,
+                    COLUMN_GAP,
+                    display_scale,
+                )
+                .clamp(1, DESKTOP_MAX_COLUMNS)
+            };
+            (columns, TILE_CHROME, available)
         };
-        let available = (viewport_width - 2.0 * H_PADDING).max(min_tile_width);
-        let columns = pitagames_input::fit_columns_scaled(
-            available,
-            min_tile_width,
-            COLUMN_GAP,
-            display_scale,
-        );
         let tile_width = (available - (columns as f64 - 1.0) * COLUMN_GAP) / columns as f64;
         let row_height = tile_width * ART_RATIO + chrome + ROW_GAP;
         Self {
@@ -96,7 +136,7 @@ impl GridGeometry {
         }
     }
 
-    /// Height of the capsule art on a tile, for the card's `aspect-ratio`.
+    /// Height of the art panel on a tile, matching the card's layout height.
     pub fn art_height(&self) -> f64 {
         self.tile_width * ART_RATIO
     }
@@ -248,14 +288,21 @@ mod tests {
     }
 
     #[test]
-    fn columns_grow_with_the_viewport_and_never_bottom_out_at_zero() {
+    fn the_desktop_grid_fits_four_penpot_columns_and_never_bottoms_out_at_zero() {
         assert_eq!(desktop(0.0).columns, 1);
         assert_eq!(desktop(200.0).columns, 1);
-        assert_eq!(desktop(220.0 + 64.0).columns, 1);
+        assert_eq!(desktop(900.0).columns, 2);
 
-        let two = desktop(2.0 * 220.0 + COLUMN_GAP + 64.0);
-        assert_eq!(two.columns, 2);
-        assert_eq!(desktop(1280.0).columns, 5);
+        // The 1280×800 default window keeps four columns, and the 1920px design
+        // content width (1792px after padding) gives Penpot's 430px cards.
+        assert_eq!(desktop(1280.0).columns, 4);
+        let design = desktop(1920.0);
+        assert_eq!(design.columns, 4);
+        assert!(
+            (design.tile_width - 430.0).abs() < 1e-6,
+            "the 1920px design fits 4 × 430px cards with 24px gaps, got {}",
+            design.tile_width
+        );
     }
 
     #[test]
@@ -273,43 +320,37 @@ mod tests {
 
     #[test]
     fn fewer_columns_means_wider_taller_tiles() {
-        let narrow = desktop(960.0);
-        let wide = desktop(1920.0);
-        assert!(narrow.columns < wide.columns);
-        assert!(narrow.tile_width > wide.tile_width);
-        assert!(narrow.row_height > wide.row_height);
+        // 900px wraps to two columns, 1200px fits three at the 270px floor:
+        // the narrower grid's two tiles are wider and taller than the three.
+        let narrow = desktop(900.0);
+        let mid = desktop(1200.0);
+        assert!(narrow.columns < mid.columns);
+        assert!(narrow.tile_width > mid.tile_width);
+        assert!(narrow.row_height > mid.row_height);
+        // The full 1920px design is capped at four columns.
+        assert_eq!(desktop(1920.0).columns, DESKTOP_MAX_COLUMNS);
     }
 
     #[test]
-    fn the_desktop_shell_uses_the_desktop_floor() {
-        // The windowed grid is the plain width fit with the desktop chrome; the
-        // console shell is a separate floor, not a change to the desktop one.
+    fn the_desktop_shell_uses_the_desktop_chrome() {
+        // The windowed grid is the Penpot four-column fit with the desktop
+        // chrome; the console shell keeps its taller chrome and own floor.
         assert_eq!(desktop(1280.0).chrome, TILE_CHROME);
         assert_ne!(desktop(1280.0).chrome, TILE_CHROME_CONSOLE);
         assert_eq!(desktop(0.0).columns, 1);
     }
 
     #[test]
-    fn the_console_grid_shows_fewer_larger_tiles_than_the_desktop_at_1080p_and_4k() {
+    fn the_console_grid_keeps_its_own_floor_and_taller_chrome_at_1080p_and_4k() {
         // The two widths the 10-foot pass validates against: a 1080p and a 4K
-        // monitor, in CSS pixels.
+        // monitor, in CSS pixels. The desktop grid is capped at Penpot's four
+        // columns, while the console grid keeps its 320px 10-foot floor.
         for width in [1920.0, 3840.0] {
             let desktop_geo = desktop(width);
             let console_geo = console(width);
-            assert!(
-                console_geo.columns < desktop_geo.columns,
-                "at {width}px the console shows {} columns, the desktop {}",
-                console_geo.columns,
-                desktop_geo.columns
-            );
-            assert!(
-                console_geo.tile_width > desktop_geo.tile_width,
-                "at {width}px the console tile ({}) is not larger than the desktop's ({})",
-                console_geo.tile_width,
-                desktop_geo.tile_width
-            );
+            assert_eq!(desktop_geo.columns, DESKTOP_MAX_COLUMNS);
             // Each shell respects its own floor.
-            assert!(desktop_geo.tile_width >= TILE_MIN_WIDTH - 1e-6);
+            assert!(desktop_geo.tile_width >= DESKTOP_MIN_TILE_WIDTH - 1e-6);
             assert!(console_geo.tile_width >= TILE_MIN_WIDTH_CONSOLE - 1e-6);
             // The console chrome is taller so the console type floor fits.
             assert!(console_geo.chrome > desktop_geo.chrome);
@@ -318,12 +359,12 @@ mod tests {
 
     #[test]
     fn the_per_shell_column_counts_are_worked_examples() {
-        // 1920 = 1080p, 3840 = 4K, both minus the 2×32px padding, at the design
-        // scale.
+        // 1920 = 1080p, 3840 = 4K, both minus the 2×64px padding, at the design
+        // scale. The desktop grid is capped at Penpot's four columns.
         assert_eq!(console(1920.0).columns, 5);
-        assert_eq!(desktop(1920.0).columns, 7);
-        assert_eq!(console(3840.0).columns, 11);
-        assert_eq!(desktop(3840.0).columns, 16);
+        assert_eq!(desktop(1920.0).columns, 4);
+        assert_eq!(console(3840.0).columns, 10);
+        assert_eq!(desktop(3840.0).columns, 4);
     }
 
     #[test]
@@ -334,7 +375,7 @@ mod tests {
             console(3840.0)
         );
         // Scale 2 is a 4K panel: the console floor doubles, so it shows the same
-        // five large 10-foot tiles a 1080p couch sees, not eleven small ones.
+        // five large 10-foot tiles a 1080p couch sees, not ten small ones.
         let console_1080 = console(1920.0);
         let console_4k = GridGeometry::for_shell(Shell::Console, 3840.0, 2.0);
         assert_eq!(console_4k.columns, console_1080.columns);
@@ -348,9 +389,10 @@ mod tests {
             GridGeometry::for_shell(Shell::Console, 3840.0, f64::NAN),
             console(3840.0)
         );
-        // The desktop grid scales too, so a 4K window keeps its column count.
-        assert!(
-            GridGeometry::for_shell(Shell::Desktop, 3840.0, 2.0).columns < desktop(3840.0).columns
+        // The desktop grid stays capped at four columns at both scales.
+        assert_eq!(
+            GridGeometry::for_shell(Shell::Desktop, 3840.0, 2.0).columns,
+            desktop(3840.0).columns
         );
     }
 
@@ -403,7 +445,7 @@ mod tests {
     fn the_tail_clamps_and_keeps_the_scrollbar_height() {
         let geometry = geometry();
         let columns = geometry.columns;
-        // 200 items → 40 rows at 5 columns; scroll far past the end.
+        // 200 items → 50 rows at the default 4 columns; scroll far past the end.
         let total_rows = 200usize.div_ceil(columns);
         let window = window(200, geometry, 1_000_000.0, 900.0, OVERSCAN_ROWS);
 

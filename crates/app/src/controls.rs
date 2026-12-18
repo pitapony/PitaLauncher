@@ -19,6 +19,14 @@
 //! Saving writes `<XDG_CONFIG_HOME>/pitagames/input.toml` through
 //! [`InputMaps::save_default`], applies the maps to the hint row, and pushes them
 //! into the running gamepad worker so a remap takes effect without a restart.
+//!
+//! Layout (the approved Penpot "Controls" board): an intro bar with the page
+//! title and saved-state pill; a two-column workspace where the left card holds
+//! the device switcher and the two-column action list, and the right column
+//! holds the edit card (capture callout, binding slots, the Feel tuning) over
+//! the bottom Reset all / Save / Discard bar. The list and detail levels and
+//! their focus cells are unchanged; the action list stays visible while an
+//! action is open so a pointer can switch directly.
 
 use dioxus::prelude::*;
 use pitagames_core::i18n::t;
@@ -105,18 +113,51 @@ fn detail_cells(session: &RemapSession, action: Action) -> Vec<DetailCell> {
     cells
 }
 
+/// Whether a list-level cell (a device chip or a global button) is focused.
+/// The detail level's ring indices belong to the edit card, so the list stays
+/// unringed while an action is open.
+fn list_focused(detail: Option<Action>, focused: Option<usize>, index: usize) -> bool {
+    detail.is_none() && focused == Some(index)
+}
+
+/// Whether the `row`th action row holds the list-level focus ring.
+fn action_row_focused(
+    detail: Option<Action>,
+    focused: Option<usize>,
+    target_count: usize,
+    row: usize,
+) -> bool {
+    list_focused(detail, focused, target_count + row)
+}
+
+/// Whether the `row`th action row is the open action or the focused list row.
+fn action_row_highlighted(
+    detail: Option<Action>,
+    action: Action,
+    focused: Option<usize>,
+    target_count: usize,
+    row: usize,
+) -> bool {
+    detail == Some(action) || action_row_focused(detail, focused, target_count, row)
+}
+
+/// Whether either cell of a binding slot (Rebind or Remove) is focused.
+fn slot_focused(focused: Option<usize>, index: usize) -> bool {
+    focused == Some(index * 2) || focused == Some(index * 2 + 1)
+}
+
 /// One binding's short label, or a placeholder for a shape with none.
 fn binding_text(binding: &Binding) -> String {
     binding_label(binding).unwrap_or_else(|| t("controls.no_binding").to_string())
 }
 
-/// An action's bindings as one line, `unbound` when it has none.
+/// An action's bindings as one comma-separated line, `unbound` when it has none.
 fn binding_summary(session: &RemapSession, action: Action) -> String {
     let labels: Vec<String> = session.bindings(action).iter().map(binding_text).collect();
     if labels.is_empty() {
         t("controls.unbound").to_string()
     } else {
-        labels.join("  ·  ")
+        labels.join(", ")
     }
 }
 
@@ -271,214 +312,357 @@ pub fn ControlsView(props: ControlsViewProps) -> Element {
         (Some(session), Some(action)) => detail_cells(session, action).len() - 1,
         _ => 0,
     };
+    let device_label = session
+        .as_ref()
+        .map(|session| session.target().label())
+        .unwrap_or_default();
+    let actions_caption = t("penpot.controls.actions_caption")
+        .replace("{device}", &device_label)
+        .replace("{count}", &Action::ALL.len().to_string());
+    let saved_label = if customized {
+        t("penpot.controls.unsaved")
+    } else {
+        t("penpot.controls.all_saved")
+    };
+    let editing_title = detail
+        .map(|action| t("penpot.controls.editing").replace("{action}", action_label(action)))
+        .unwrap_or_default();
+    let detail_caption = match (session.as_ref(), detail) {
+        (Some(session), Some(action)) => {
+            format!("{} · {}", device_label, binding_summary(session, action))
+        }
+        _ => device_label.clone(),
+    };
 
     rsx! {
         div {
-            style: "display:flex;flex-direction:column;gap:14px;padding:0 32px 40px;max-width:860px;",
+            style: "display:flex;flex-direction:column;gap:16px;box-sizing:border-box;width:100%;padding:16px calc(64px * var(--ui-scale, 1)) 12px;font-family:var(--font-body);color:var(--text);",
 
+            // Intro bar: page title and description on the left, the saved-state
+            // pill on the right, as in the Penpot board.
             div {
-                style: "display:flex;flex-direction:column;gap:6px;",
-                span {
-                    style: "font-size:16px;font-weight:600;color:#ffffff;",
-                    {t("controls.title")}
+                style: "display:flex;align-items:center;justify-content:space-between;gap:32px;flex-wrap:wrap;",
+                div {
+                    style: "display:flex;flex-direction:column;gap:8px;min-width:0;flex:1 1 480px;",
+                    h2 {
+                        style: "margin:0;font-family:var(--font-display);font-size:var(--text-title);font-weight:600;line-height:1.1;letter-spacing:-0.6px;color:var(--text);",
+                        {t("controls.title")}
+                    }
+                    p {
+                        style: "margin:0;font-size:var(--text-body);font-weight:500;line-height:1.5;color:var(--text-muted);",
+                        {t("controls.description")}
+                    }
                 }
                 span {
-                    style: "font-size:12px;color:#78788a;line-height:1.5;",
-                    {t("controls.description")}
+                    style: "{saved_pill_style(customized)}",
+                    "{saved_label}"
                 }
             }
 
             if let Some(message) = permission_line.clone() {
                 div {
-                    style: "padding:10px 14px;border-radius:8px;background:#2a2a1e;color:#e8d8a0;font-size:13px;line-height:1.5;",
+                    style: "padding:10px 14px;border-radius:8px;border:1px solid var(--warning);background:var(--raised);color:var(--warning);font-size:var(--text-caption);line-height:1.5;",
                     "{message}"
                 }
             }
 
             if let Some(session) = session.as_ref() {
-                // Target chips: the keyboard, then each connected pad.
+                // Workspace: the action list on the left, the edit card and the
+                // global actions on the right. On a narrow window the columns
+                // wrap instead of clipping.
                 div {
-                    style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                    span {
-                        style: "font-size:12px;color:#9a9aac;",
-                        {t("controls.device")}
-                    }
-                    for (index, target) in target_list.iter().enumerate() {
-                        button {
-                            key: "{target.device()}",
-                            onclick: move |_| select_target(index, pads, maps, remap, screen_focus),
-                            style: "{chip_style(session.target() == target)}{focus::ring_style(focused == Some(index))}",
-                            "{target.label()}"
-                        }
-                    }
-                }
+                    style: "display:flex;align-items:flex-start;gap:24px;flex-wrap:wrap;",
 
-                if capture {
-                    div {
-                        style: "padding:10px 14px;border-radius:8px;background:#2a2a1e;color:#e8d8a0;font-size:13px;font-weight:600;",
-                        {t("controls.capture_prompt")}
-                    }
-                }
-
-                if let Some(message) = message.clone() {
-                    div {
-                        style: if message_error { "padding:8px 12px;border-radius:8px;background:#3a1e1e;color:#e8a0a0;font-size:12px;" } else { "padding:8px 12px;border-radius:8px;background:#1e2430;color:#9ab0d8;font-size:12px;" },
-                        "{message}"
-                    }
-                }
-
-                if detail.is_none() {
-                    for (row, action) in Action::ALL.into_iter().enumerate() {
-                        button {
-                            key: "{action.as_str()}",
-                            onclick: move |_| {
-                                editing.set(Some(action));
-                                screen_focus.set(None);
-                                status.set(String::new());
-                            },
-                            style: "{row_style()}{focus::ring_style(focused == Some(target_count + row))}",
-                            span {
-                                style: "min-width:150px;text-align:left;font-weight:600;",
-                                "{action_label(action)}"
-                            }
-                            span {
-                                style: "color:#a8a8b8;",
-                                "{binding_summary(session, action)}"
-                            }
-                        }
-                    }
-
-                    div {
-                        style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                        button {
-                            onclick: move |_| {
-                                if let Some(session) = remap.write().as_mut() {
-                                    session.reset_all();
-                                }
-                            },
-                            style: "{action_style()}{focus::ring_style(focused == Some(list.len() - 3))}",
-                            {t("controls.reset_all")}
-                        }
-                        button {
-                            onclick: move |_| save(maps, remap, reload(), status, status_error),
-                            style: "{primary_style()}{focus::ring_style(focused == Some(list.len() - 2))}",
-                            {t("action.save")}
-                        }
-                        button {
-                            disabled: !customized,
-                            onclick: move |_| {
-                                discard(maps, remap);
-                                status.set(String::new());
-                            },
-                            style: "{action_style()}{focus::ring_style(focused == Some(list.len() - 1))}",
-                            {t("controls.discard")}
-                        }
-                    }
-                } else if let Some(action) = detail {
-                    // The action's detail: one rebind/remove pair per binding.
-                    div {
-                        style: "display:flex;align-items:center;gap:10px;",
-                        button {
-                            onclick: move |_| {
-                                editing.set(None);
-                                screen_focus.set(None);
-                            },
-                            style: "{action_style()}{focus::ring_style(focused == Some(back_cell))}",
-                            {t("action.back")}
-                        }
-                        span {
-                            style: "font-size:14px;font-weight:600;color:#ffffff;",
-                            "{action_label(action)}"
-                        }
-                    }
-
-                    for (index, binding) in session.bindings(action).iter().enumerate() {
+                    // Left card: device switcher, actions heading, two-column grid.
+                    section {
+                        style: "flex:2 1 720px;min-width:0;box-sizing:border-box;min-height:calc(450px * var(--ui-scale, 1));padding:24px;border-radius:24px;border:1px solid var(--border);background:var(--card);display:flex;flex-direction:column;gap:12px;",
                         div {
-                            key: "{index}",
-                            style: "display:flex;align-items:center;gap:8px;",
-                            button {
-                                onclick: move |_| begin_capture(remap, CaptureSlot::Replace { action, index }),
-                                style: "{row_style()}{focus::ring_style(focused == Some(index * 2))}",
-                                span {
-                                    style: "min-width:120px;text-align:left;font-weight:600;",
-                                    "{binding_text(binding)}"
-                                }
-                                span {
-                                    style: "color:#a8a8b8;font-size:12px;",
-                                    {t("controls.press_to_rebind")}
+                            style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;",
+                            span {
+                                style: "font-size:var(--text-caption);font-weight:600;color:var(--text-muted);",
+                                {t("controls.device")}
+                            }
+                            for (index, target) in target_list.iter().enumerate() {
+                                button {
+                                    key: "{target.device()}",
+                                    onclick: move |_| select_target(index, pads, maps, remap, screen_focus),
+                                    style: "{chip_style(session.target() == target)}{focus::ring_style(list_focused(detail, focused, index))}",
+                                    "{target.label()}"
                                 }
                             }
-                            button {
-                                onclick: move |_| {
-                                    if let Some(session) = remap.write().as_mut() {
-                                        session.remove_binding(action, index);
+                        }
+
+                        div {
+                            style: "display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-top:8px;",
+                            h3 {
+                                style: "margin:0;font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);",
+                                {t("penpot.controls.actions")}
+                            }
+                            span {
+                                style: "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);",
+                                "{actions_caption}"
+                            }
+                        }
+
+                        div {
+                            style: "display:grid;grid-auto-flow:column;grid-template-rows:repeat(6, auto);grid-auto-columns:minmax(0, 1fr);gap:8px 16px;",
+                            for (row, action) in Action::ALL.into_iter().enumerate() {
+                                button {
+                                    key: "{action.as_str()}",
+                                    onclick: move |_| {
+                                        if let Some(session) = remap.write().as_mut() {
+                                            session.cancel_capture();
+                                        }
+                                        editing.set(Some(action));
+                                        screen_focus.set(None);
+                                        status.set(String::new());
+                                    },
+                                    style: "{action_row_style(action_row_highlighted(detail, action, focused, target_count, row))}{focus::ring_style(action_row_focused(detail, focused, target_count, row))}",
+                                    span {
+                                        style: "flex:1;min-width:0;text-align:left;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+                                        "{action_label(action)}"
                                     }
-                                },
-                                style: "{action_style()}{focus::ring_style(focused == Some(index * 2 + 1))}",
-                                {t("action.remove")}
+                                    span {
+                                        style: "display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;flex:none;",
+                                        if session.bindings(action).is_empty() {
+                                            span {
+                                                style: "{unbound_chip_style()}",
+                                                {t("controls.unbound")}
+                                            }
+                                        } else {
+                                            for (index, binding) in session.bindings(action).iter().enumerate() {
+                                                span {
+                                                    key: "{index}",
+                                                    style: "{key_chip_style()}",
+                                                    "{binding_text(binding)}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
 
+                    // Right column: the edit card over the global actions.
                     div {
-                        style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                        button {
-                            onclick: move |_| begin_capture(remap, CaptureSlot::Add { action }),
-                            style: "{action_style()}{focus::ring_style(focused == Some(back_cell - 2))}",
-                            {t("controls.add_binding")}
-                        }
-                        button {
-                            onclick: move |_| {
-                                if let Some(session) = remap.write().as_mut() {
-                                    session.reset_action(action);
+                        style: "flex:1 1 460px;min-width:0;display:flex;flex-direction:column;gap:16px;",
+                        section {
+                            style: "box-sizing:border-box;min-height:calc(440px * var(--ui-scale, 1));padding:24px;border-radius:24px;border:1px solid var(--border);background:var(--card);display:flex;flex-direction:column;gap:12px;",
+                            div {
+                                style: "display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap;",
+                                if detail.is_some() {
+                                    h3 {
+                                        style: "margin:0;font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);",
+                                        "{editing_title}"
+                                    }
+                                    span {
+                                        style: "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);",
+                                        "{detail_caption}"
+                                    }
+                                } else {
+                                    h3 {
+                                        style: "margin:0;font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);",
+                                        {t("penpot.controls.bindings")}
+                                    }
+                                    span {
+                                        style: "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);",
+                                        "{device_label}"
+                                    }
                                 }
-                            },
-                            style: "{action_style()}{focus::ring_style(focused == Some(back_cell - 1))}",
-                            {t("controls.reset_action")}
+                            }
+
+                            if capture {
+                                div {
+                                    style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 16px;border-radius:12px;border:1px solid var(--accent);background:var(--raised);",
+                                    span {
+                                        style: "font-size:var(--text-body);font-weight:600;line-height:1.3;color:var(--accent);",
+                                        {t("controls.capture_prompt")}
+                                    }
+                                    span {
+                                        style: "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);",
+                                        {t("penpot.controls.capture_hint")}
+                                    }
+                                }
+                            }
+
+                            if let Some(message) = message.clone() {
+                                div {
+                                    style: if message_error { "padding:8px 12px;border-radius:8px;background:var(--raised);color:var(--accent);font-size:var(--text-caption);line-height:1.5;" } else { "padding:8px 12px;border-radius:8px;background:var(--raised);color:var(--text-secondary);font-size:var(--text-caption);line-height:1.5;" },
+                                    "{message}"
+                                }
+                            }
+
+                            if let Some(action) = detail {
+                                // The action's detail: one key chip and a
+                                // rebind/remove pair per binding.
+                                div {
+                                    style: "display:flex;flex-direction:column;gap:8px;",
+                                    for (index, binding) in session.bindings(action).iter().enumerate() {
+                                        div {
+                                            key: "{index}",
+                                            style: "{binding_slot_style(slot_focused(focused, index))}",
+                                            span {
+                                                style: "{slot_key_style()}",
+                                                "{binding_text(binding)}"
+                                            }
+                                            div {
+                                                style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto;",
+                                                button {
+                                                    "aria-label": format!("{} {}", binding_text(binding), t("penpot.controls.rebind")),
+                                                    title: t("controls.press_to_rebind"),
+                                                    onclick: move |_| begin_capture(remap, CaptureSlot::Replace { action, index }),
+                                                    style: "{cream_pill_style()}{focus::ring_style(focused == Some(index * 2))}",
+                                                    {t("penpot.controls.rebind")}
+                                                }
+                                                button {
+                                                    "aria-label": format!("{} {}", t("action.remove"), binding_text(binding)),
+                                                    onclick: move |_| {
+                                                        if let Some(session) = remap.write().as_mut() {
+                                                            session.remove_binding(action, index);
+                                                        }
+                                                    },
+                                                    style: "{outlined_pill_style(false)}{focus::ring_style(focused == Some(index * 2 + 1))}",
+                                                    {t("action.remove")}
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    div {
+                                        style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;",
+                                        button {
+                                            onclick: move |_| begin_capture(remap, CaptureSlot::Add { action }),
+                                            style: "{outlined_pill_style(false)}{focus::ring_style(focused == Some(back_cell - 2))}",
+                                            {t("controls.add_binding")}
+                                        }
+                                        button {
+                                            onclick: move |_| {
+                                                if let Some(session) = remap.write().as_mut() {
+                                                    session.reset_action(action);
+                                                }
+                                            },
+                                            style: "{outlined_pill_style(false)}{focus::ring_style(focused == Some(back_cell - 1))}",
+                                            {t("controls.reset_action")}
+                                        }
+                                        button {
+                                            onclick: move |_| {
+                                                editing.set(None);
+                                                screen_focus.set(None);
+                                            },
+                                            style: "{outlined_pill_style(false)}{focus::ring_style(focused == Some(back_cell))}",
+                                            {t("action.back")}
+                                        }
+                                    }
+                                }
+                            } else {
+                                div {
+                                    style: "display:flex;flex-direction:column;gap:4px;",
+                                    p {
+                                        style: "margin:0;font-size:var(--text-body);font-weight:500;line-height:1.5;color:var(--text-muted);",
+                                        {t("penpot.controls.select_action")}
+                                    }
+                                }
+                            }
+
+                            // Divider between the bindings and the feel numbers.
+                            div {
+                                style: "height:1px;background:var(--border);margin:4px 0;",
+                            }
+                            div {
+                                style: "display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap;",
+                                h3 {
+                                    style: "margin:0;font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);",
+                                    {t("penpot.controls.feel")}
+                                }
+                                span {
+                                    style: "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);",
+                                    {t("penpot.controls.saved_per_device")}
+                                }
+                            }
+
+                            // The feel numbers. Pointer-only for now: they are free text.
+                            TuningField {
+                                label: t("controls.deadzone"),
+                                hint: t("penpot.controls.deadzone_hint"),
+                                unit: "",
+                                field: Tuning::Deadzone,
+                                value: session.map().deadzone.to_string(),
+                                remap,
+                                session: nav,
+                            }
+                            TuningField {
+                                label: t("controls.repeat_delay"),
+                                hint: t("penpot.controls.repeat_delay_hint"),
+                                unit: "ms",
+                                field: Tuning::RepeatDelay,
+                                value: session.map().repeat_delay_ms.to_string(),
+                                remap,
+                                session: nav,
+                            }
+                            TuningField {
+                                label: t("controls.repeat_every"),
+                                hint: t("penpot.controls.repeat_every_hint"),
+                                unit: "ms",
+                                field: Tuning::RepeatInterval,
+                                value: session.map().repeat_interval_ms.to_string(),
+                                remap,
+                                session: nav,
+                            }
+                        }
+
+                        // Bottom bar: global actions, saved note, path hint.
+                        div {
+                            style: "display:flex;flex-direction:column;gap:4px;",
+                            div {
+                                style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;",
+                                button {
+                                    onclick: move |_| {
+                                        if let Some(session) = remap.write().as_mut() {
+                                            session.reset_all();
+                                        }
+                                    },
+                                    style: "{outlined_pill_style(false)}{focus::ring_style(list_focused(detail, focused, list.len() - 3))}",
+                                    {t("controls.reset_all")}
+                                }
+                                button {
+                                    onclick: move |_| save(maps, remap, reload(), status, status_error),
+                                    style: "{primary_pill_style()}{focus::ring_style(list_focused(detail, focused, list.len() - 2))}",
+                                    {t("action.save")}
+                                }
+                                button {
+                                    disabled: !customized,
+                                    onclick: move |_| {
+                                        discard(maps, remap);
+                                        status.set(String::new());
+                                    },
+                                    style: "{outlined_pill_style(!customized)}{focus::ring_style(list_focused(detail, focused, list.len() - 1))}",
+                                    {t("controls.discard")}
+                                }
+                            }
+                            if !save_status.is_empty() {
+                                div {
+                                    style: if save_error { "font-size:var(--text-caption);font-weight:600;line-height:1.4;color:var(--accent);" } else { "font-size:var(--text-caption);font-weight:600;line-height:1.4;color:var(--text);" },
+                                    "{save_status}"
+                                }
+                            }
+                            span {
+                                style: "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);",
+                                {t("controls.save_hint").replace("{path}", &maps_path)}
+                            }
                         }
                     }
-                }
-
-                // The feel numbers. Pointer-only for now: they are free text.
-                div {
-                    style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-top:8px;border-top:1px solid #26262f;",
-                    TuningField {
-                        label: t("controls.deadzone"),
-                        field: Tuning::Deadzone,
-                        value: session.map().deadzone.to_string(),
-                        remap,
-                        session: nav,
-                    }
-                    TuningField {
-                        label: t("controls.repeat_delay"),
-                        field: Tuning::RepeatDelay,
-                        value: session.map().repeat_delay_ms.to_string(),
-                        remap,
-                        session: nav,
-                    }
-                    TuningField {
-                        label: t("controls.repeat_every"),
-                        field: Tuning::RepeatInterval,
-                        value: session.map().repeat_interval_ms.to_string(),
-                        remap,
-                        session: nav,
-                    }
-                }
-
-                span {
-                    style: "font-size:11px;color:#78788a;line-height:1.5;",
-                    {t("controls.save_hint").replace("{path}", &maps_path)}
                 }
             } else {
                 div {
-                    style: "padding:40px 0;color:#78788a;font-size:13px;",
+                    style: "padding:24px;border-radius:24px;border:1px solid var(--border);background:var(--card);color:var(--text-muted);font-size:var(--text-body);",
                     {t("controls.preparing")}
                 }
             }
 
-            if !save_status.is_empty() {
+            if !save_status.is_empty() && session.is_none() {
                 div {
-                    style: if save_error { "padding:8px 12px;border-radius:8px;background:#3a1e1e;color:#e8a0a0;font-size:12px;" } else { "padding:8px 12px;border-radius:8px;background:#1e2a24;color:#b8dcc4;font-size:12px;" },
+                    style: if save_error { "font-size:var(--text-caption);font-weight:600;line-height:1.4;color:var(--accent);" } else { "font-size:var(--text-caption);font-weight:600;line-height:1.4;color:var(--text);" },
                     "{save_status}"
                 }
             }
@@ -498,49 +682,74 @@ enum Tuning {
 #[derive(Props, Clone, PartialEq)]
 struct TuningFieldProps {
     label: &'static str,
+    hint: &'static str,
+    unit: &'static str,
     field: Tuning,
     value: String,
     remap: Signal<Option<RemapSession>>,
     session: Signal<crate::session::Session>,
 }
 
-/// One number field for the feel tuning.
+/// One number field for the feel tuning: label and hint on the left, a dark
+/// value box on the right (the Penpot "Feel" row).
 ///
 /// Not a focus-graph cell: a pad cannot type a number, so the tuning stays a
 /// pointer affordance until the on-screen keyboard slice lands.
 #[allow(non_snake_case)]
 fn TuningField(props: TuningFieldProps) -> Element {
     let label = props.label;
+    let hint = props.hint;
+    let unit = props.unit;
     let field = props.field;
     let value = props.value;
     let mut remap = props.remap;
     let mut session = props.session;
     rsx! {
-        label {
-            style: "display:flex;align-items:center;gap:6px;font-size:12px;color:#9a9aac;",
-            "{label}"
-            input {
-                r#type: "number",
-                value: "{value}",
-                onfocus: move |_| session.write().set_text_focused(true),
-                onblur: move |_| session.write().set_text_focused(false),
-                oninput: move |event| {
-                    if let Ok(parsed) = event.value().parse::<f32>() {
-                        let mut guard = remap.write();
-                        if let Some(session) = guard.as_mut() {
-                            match field {
-                                Tuning::Deadzone => session.set_deadzone(parsed),
-                                Tuning::RepeatDelay => {
-                                    session.set_repeat_delay_ms(parsed.max(0.0) as u32)
-                                }
-                                Tuning::RepeatInterval => {
-                                    session.set_repeat_interval_ms(parsed.max(0.0) as u32)
+        div {
+            style: "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;",
+            div {
+                style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;min-width:0;flex:1 1 220px;",
+                span {
+                    style: "font-size:var(--text-body);font-weight:600;line-height:1.3;color:var(--text);",
+                    "{label}"
+                }
+                span {
+                    style: "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);",
+                    "{hint}"
+                }
+            }
+            span {
+                style: "display:inline-flex;align-items:center;justify-content:flex-end;gap:4px;box-sizing:border-box;flex:none;width:108px;padding:8px 12px;border-radius:8px;border:1px solid var(--border);background:var(--bg);",
+                input {
+                    r#type: "number",
+                    value: "{value}",
+                    "aria-label": "{label}",
+                    onfocus: move |_| session.write().set_text_focused(true),
+                    onblur: move |_| session.write().set_text_focused(false),
+                    oninput: move |event| {
+                        if let Ok(parsed) = event.value().parse::<f32>() {
+                            let mut guard = remap.write();
+                            if let Some(session) = guard.as_mut() {
+                                match field {
+                                    Tuning::Deadzone => session.set_deadzone(parsed),
+                                    Tuning::RepeatDelay => {
+                                        session.set_repeat_delay_ms(parsed.max(0.0) as u32)
+                                    }
+                                    Tuning::RepeatInterval => {
+                                        session.set_repeat_interval_ms(parsed.max(0.0) as u32)
+                                    }
                                 }
                             }
                         }
+                    },
+                    style: "flex:1 1 48px;width:48px;min-width:0;box-sizing:border-box;padding:0;border:none;background:transparent;color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;outline:none;text-align:right;",
+                }
+                if !unit.is_empty() {
+                    span {
+                        style: "font-size:var(--text-caption);font-weight:500;color:var(--text-muted);white-space:nowrap;",
+                        "{unit}"
                     }
-                },
-                style: "width:110px;padding:5px 8px;border-radius:7px;border:1px solid #2c2c38;background:#1e1e28;color:#e8e8ee;font-size:12px;outline:none;",
+                }
             }
         }
     }
@@ -648,24 +857,77 @@ fn handle_action(
     }
 }
 
-fn chip_style(active: bool) -> &'static str {
-    if active {
-        "padding:6px 12px;border-radius:999px;border:1px solid #4a6a9a;background:#2e3a56;color:#ffffff;font-size:12px;cursor:pointer;"
+/// The saved-state pill in the intro bar: cream outline when saved, accent
+/// outline when the session has unsaved edits.
+fn saved_pill_style(unsaved: bool) -> &'static str {
+    if unsaved {
+        "display:inline-flex;align-items:center;box-sizing:border-box;padding:12px 16px;border-radius:999px;border:1px solid var(--accent);background:var(--card);color:var(--accent);font-size:var(--text-caption);font-weight:600;line-height:1.5;white-space:nowrap;"
     } else {
-        "padding:6px 12px;border-radius:999px;border:1px solid #2c2c38;background:#1e1e28;color:#c8c8d4;font-size:12px;cursor:pointer;"
+        "display:inline-flex;align-items:center;box-sizing:border-box;padding:12px 16px;border-radius:999px;border:1px solid var(--border);background:var(--card);color:var(--text);font-size:var(--text-caption);font-weight:600;line-height:1.5;white-space:nowrap;"
     }
 }
 
-fn row_style() -> &'static str {
-    "display:flex;align-items:center;gap:12px;width:100%;padding:9px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:#e8e8ee;font-size:13px;text-align:left;cursor:pointer;"
+/// A device-picker pill: the active target wears the cream sticker fill.
+fn chip_style(active: bool) -> &'static str {
+    if active {
+        "padding:8px 16px;border-radius:999px;border:1px solid var(--sticker);background:var(--sticker);color:var(--bg);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.5;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);box-sizing:border-box;"
+    } else {
+        "padding:8px 16px;border-radius:999px;border:1px solid var(--border);background:var(--raised);color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.5;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);box-sizing:border-box;"
+    }
 }
 
-fn action_style() -> &'static str {
-    "padding:6px 12px;border-radius:7px;border:1px solid #3a3a4c;background:#242432;color:#e8e8ee;font-size:12px;cursor:pointer;"
+/// One row of the two-column action list. The selected or focused row lifts to
+/// the raised surface; the focus ring itself comes from `focus::ring_style`.
+fn action_row_style(highlight: bool) -> &'static str {
+    if highlight {
+        "display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;padding:10px 12px;border:none;border-radius:8px;background:var(--raised);color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.4;text-align:left;cursor:pointer;min-height:var(--hit-min);min-width:0;"
+    } else {
+        "display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;padding:10px 12px;border:none;border-radius:8px;background:transparent;color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.4;text-align:left;cursor:pointer;min-height:var(--hit-min);min-width:0;"
+    }
 }
 
-fn primary_style() -> &'static str {
-    "padding:6px 14px;border-radius:7px;border:1px solid #3a5a48;background:#243a2e;color:#d8efe0;font-size:12px;cursor:pointer;font-weight:600;"
+/// A compact key chip inside an action row.
+fn key_chip_style() -> &'static str {
+    "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:4px 8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:var(--font-body);font-size:var(--text-micro);font-weight:700;line-height:1.3;white-space:nowrap;"
+}
+
+/// The larger key chip inside a binding slot.
+fn slot_key_style() -> &'static str {
+    "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:4px 16px;border-radius:8px;border:1px solid var(--border);background:var(--card);color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:700;line-height:1.3;white-space:nowrap;"
+}
+
+/// The placeholder chip shown for an action with no bindings.
+fn unbound_chip_style() -> &'static str {
+    "display:inline-flex;align-items:center;box-sizing:border-box;padding:4px 8px;border-radius:8px;border:1px dashed var(--border);background:transparent;color:var(--text-muted);font-family:var(--font-body);font-size:var(--text-micro);font-weight:600;line-height:1.3;white-space:nowrap;"
+}
+
+/// One binding slot row in the detail card: dark by default, raised while one
+/// of its two cells holds the screen focus.
+fn binding_slot_style(focused: bool) -> &'static str {
+    if focused {
+        "display:flex;align-items:center;gap:12px;flex-wrap:wrap;box-sizing:border-box;padding:4px 16px;border-radius:8px;border:1px solid var(--border);background:var(--raised);"
+    } else {
+        "display:flex;align-items:center;gap:12px;flex-wrap:wrap;box-sizing:border-box;padding:4px 16px;border-radius:8px;border:1px solid var(--border);background:var(--bg);"
+    }
+}
+
+/// An outlined pill button (Add binding, Reset all, Remove, Discard, Back).
+fn outlined_pill_style(disabled: bool) -> &'static str {
+    if disabled {
+        "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:12px 16px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.5;cursor:not-allowed;opacity:0.5;min-height:var(--hit-min);min-width:var(--hit-min);"
+    } else {
+        "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:12px 16px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.5;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
+    }
+}
+
+/// The cream filled Rebind pill in a binding slot.
+fn cream_pill_style() -> &'static str {
+    "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:12px 16px;border-radius:999px;border:1px solid var(--sticker);background:var(--sticker);color:var(--bg);font-family:var(--font-body);font-size:var(--text-body);font-weight:700;line-height:1.5;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
+}
+
+/// The pink Save pill.
+fn primary_pill_style() -> &'static str {
+    "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:12px 16px;border-radius:999px;border:1px solid var(--accent-strong);background:var(--accent);color:var(--bg);font-family:var(--font-body);font-size:var(--text-body);font-weight:700;line-height:1.5;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
 }
 
 #[cfg(test)]

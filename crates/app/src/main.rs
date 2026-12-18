@@ -35,7 +35,7 @@ use handoff::Handoff;
 use library::{Library, OWNED_METADATA_PER_RUN};
 use overlay::{Overlay, OverlayChoice, OverlayContext, OverlayGame};
 use play::{Play, PlayEvent};
-use splash::{SPLASH_DURATION, Splash};
+use splash::{SPLASH_DURATION, SPLASH_MIN_DURATION, Splash};
 use steam_account::Account;
 use store_installs::{InstallEvent, Installs};
 
@@ -91,6 +91,7 @@ mod settings;
 mod shell;
 mod splash;
 mod splash_view;
+mod splash_wordmark;
 mod steam_account;
 mod storage_section;
 mod store_installs;
@@ -219,6 +220,38 @@ fn run_gui(args: &shell::ShellArgs) {
         config = config.with_icon(icon);
     }
 
+    // Start the art pipeline before the window exists, so the splash's first
+    // frame already has the mascot's loopback URL (no placeholder, no pop-in).
+    // The server runs on its own runtime, kept alive for the whole window; the
+    // async bootstrap reuses the same context.
+    let art_runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => Some(runtime),
+        Err(error) => {
+            eprintln!("[pitagames] art runtime did not start: {error}");
+            None
+        }
+    };
+    let boot_art = match art_runtime.as_ref() {
+        Some(runtime) => match runtime.block_on(art::ArtContext::start()) {
+            Ok(context) => art::BootArt {
+                context: Some(context),
+                error: None,
+            },
+            Err(error) => art::BootArt {
+                context: None,
+                error: Some(error),
+            },
+        },
+        None => art::BootArt {
+            context: None,
+            error: Some("Art is unavailable: the async runtime did not start".to_string()),
+        },
+    };
+
     dioxus::LaunchBuilder::desktop()
         .with_cfg(config)
         .with_context(shell::ShellStart {
@@ -228,6 +261,7 @@ fn run_gui(args: &shell::ShellArgs) {
             ready_path: safe_mode::ready_path(),
             config_path: pitagames_core::paths::config_file(),
         })
+        .with_context(boot_art)
         .launch(App);
 }
 
@@ -322,6 +356,16 @@ fn App() -> Element {
     // read. `main` resolved them from the config and the command line; the app
     // only toggles and remembers.
     let start = use_context::<shell::ShellStart>();
+    let boot_art = use_context::<art::BootArt>();
+    let splash_mascot = use_hook({
+        let boot_art = boot_art.clone();
+        move || {
+            boot_art
+                .context
+                .as_ref()
+                .and_then(|context| context.splash_mascot().map(str::to_owned))
+        }
+    });
     let shell_state = use_hook(|| shell::ShellState::new(&start));
     // Record the live window so the game's worker thread can map it again when
     // a game ends (an unmapped window would freeze this virtualdom).
@@ -345,8 +389,11 @@ fn App() -> Element {
     let mut board = use_signal(Downloads::default);
     let events = use_signal(|| None::<UnboundedSender<DownloadEvent>>);
     let mut notice = use_signal(String::new);
-    // Art is optional: until the cache/server is up, cards show placeholders.
-    let art_state = use_signal(|| None::<std::sync::Arc<art::ArtContext>>);
+    // Art was started before the window (see `BootArt`); cards show
+    // placeholders only when it failed to start.
+    let initial_art = boot_art.context.clone();
+    let art_state = use_signal(move || initial_art);
+    let art_error = boot_art.error.clone();
     // Bumped whenever a new image lands on disk; re-renders the <img> sources.
     let art_revision = use_signal(|| 0u64);
     // Proton builds on this machine; read once, shown on the detail page.
@@ -550,9 +597,10 @@ fn App() -> Element {
         });
     }
 
-    // The splash dismisses itself: the library landing (in the effect below) or
-    // the cap, whichever comes first. A suppressed run never draws it, so no
-    // timer is armed and the suppression is reported once for the smoke run.
+    // The splash's two timers: it stays up at least SPLASH_MIN_DURATION so a
+    // fast scan cannot flash it away, and the cap SPLASH_DURATION dismisses a
+    // slow scan. A suppressed run never draws it, so no timer is armed and the
+    // suppression is reported once for the smoke run.
     {
         use_future(move || {
             let mut splash = splash;
@@ -561,19 +609,35 @@ fn App() -> Element {
                     eprintln!("[pitagames] splash suppressed (safe mode / reduced animations)");
                     return;
                 }
+                tokio::time::sleep(SPLASH_MIN_DURATION).await;
+                splash.write().note_min_elapsed();
+            }
+        });
+    }
+    {
+        use_future(move || {
+            let mut splash = splash;
+            async move {
+                if splash.read().suppressed() {
+                    return;
+                }
                 tokio::time::sleep(SPLASH_DURATION).await;
                 splash.write().dismiss();
             }
         });
     }
 
-    // The library landing is the splash's reason to exist, so it is dismissed
-    // the moment the first paint is ready rather than waiting out the cap. The
-    // `visible` guard stops the write from re-triggering this effect.
+    // The library landing only hides the splash once the minimum has elapsed:
+    // a fast scan is held for the greeting instead of flashing it away. The
+    // `library_landed` guard stops the write from re-triggering this effect
+    // while the minimum is still running.
     use_effect(move || {
         let mut splash = splash;
-        if library_state.read().is_some() && splash.read().visible() {
-            splash.write().dismiss();
+        if library_state.read().is_some()
+            && splash.read().visible()
+            && !splash.read().library_landed()
+        {
+            splash.write().note_library_ready();
         }
     });
 
@@ -747,6 +811,7 @@ fn App() -> Element {
         db_state,
         account_state,
         metadata_queue,
+        art_error,
         art_state,
         events,
         install_events,
@@ -820,6 +885,43 @@ fn App() -> Element {
         && store_active.is_empty()
         && store_finished.is_empty();
     let has_finished = !finished_downloads.is_empty();
+    // The Penpot Downloads board splits the store queue the same way its cards
+    // read: running jobs under In progress, queued jobs under Next in line,
+    // failed/cancelled jobs under Needs attention and done ones under Finished.
+    // Each row keeps its original active/finished position so the focus graph's
+    // cell indices and `handle_downloads_action` stay unchanged.
+    let waiting_count = store_active
+        .iter()
+        .filter(|(_, job)| job.state == JobState::Queued)
+        .count();
+    let active_rows = active_count.saturating_sub(waiting_count);
+    type IndexedStoreJob = (usize, (usize, InstallJob));
+    let (store_running, store_queued): (Vec<IndexedStoreJob>, Vec<IndexedStoreJob>) = store_active
+        .into_iter()
+        .enumerate()
+        .partition(|(_, (_, job))| job.state == JobState::Running);
+    let (store_attention, store_done): (Vec<IndexedStoreJob>, Vec<IndexedStoreJob>) =
+        store_finished
+            .into_iter()
+            .enumerate()
+            .partition(|(_, (_, job))| {
+                matches!(&job.state, JobState::Failed { .. } | JobState::Cancelled)
+            });
+    let has_attention = !store_attention.is_empty();
+    let has_store_done = !store_done.is_empty();
+    let has_store_finished = has_attention || has_store_done;
+    let has_any_finished = has_finished || has_store_done;
+    let has_queue = !store_queued.is_empty();
+    let has_in_progress = !active_downloads.is_empty() || !store_running.is_empty() || has_queue;
+    let active_pill_label =
+        t("penpot.downloads.active").replace("{count}", &active_rows.to_string());
+    let in_progress_caption = if waiting_count > 0 {
+        t("penpot.downloads.in_progress_caption")
+            .replace("{active}", &active_rows.to_string())
+            .replace("{waiting}", &waiting_count.to_string())
+    } else {
+        t("penpot.downloads.in_progress_caption_only").replace("{active}", &active_rows.to_string())
+    };
     let current_view = session.read().view();
     let db_handle = (*db_state.read()).clone();
     let owned_summary = snapshot
@@ -890,7 +992,6 @@ fn App() -> Element {
         root_style.push_str("cursor:none;");
     }
     let header_style = shell::header_style(shell_state.shell(), &shell_state.display);
-    let shell_label = shell_state.shell().label();
     // The desktop shell is frameless, so its header is the titlebar: dragging it
     // moves the window. The console shell has no header controls.
     let desktop_shell = !shell_state.shell().is_console();
@@ -950,305 +1051,625 @@ fn App() -> Element {
 
     let downloads_body = rsx! {
         div {
-            style: "display:flex;flex-direction:column;gap:10px;padding:0 32px 40px;",
+            style: "{DOWNLOAD_PAGE}",
+
+            div {
+                style: "{DOWNLOAD_HEADER}",
+                div {
+                    style: "display:flex;flex-direction:column;gap:8px;min-width:0;flex:1 1 320px;",
+                    h1 {
+                        style: "{DOWNLOAD_TITLE}",
+                        {t("nav.downloads")}
+                    }
+                    span {
+                        style: "{DOWNLOAD_SUBTITLE}",
+                        {t("penpot.downloads.subtitle")}
+                    }
+                }
+                div {
+                    style: "{DOWNLOAD_ACTIVE_PILL}",
+                    "{active_pill_label}"
+                }
+            }
 
             if nothing_tracked {
                 div {
-                    style: "padding:40px 0;color:var(--text-muted);",
+                    style: "{DOWNLOAD_EMPTY_CARD}",
                     {t("downloads.nothing")}
                 }
-            }
-
-            if !store_active.is_empty() || !store_finished.is_empty() {
+            } else {
                 div {
-                    style: "display:flex;align-items:center;gap:12px;margin-top:8px;",
-                    span {
-                        style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--text-muted);",
-                        {t("downloads.store_installs")}
-                    }
-                    if !store_finished.is_empty() {
-                        {
-                            let focused = downloads_focus.index() == Some(0);
-                            let ring = focus::ring_style(focused);
-                            rsx! {
-                                button {
-                                    onclick: move |_| {
-                                        installs.write().clear_finished();
-                                        pumps::persist_queue(db_state, installs);
-                                    },
-                                    style: "margin-left:auto;padding:6px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-caption);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{ring}",
-                                    {t("action.clear_finished")}
-                                }
-                            }
-                        }
-                    }
-                }
+                    style: "{DOWNLOAD_WORKSPACE}",
 
-                for (position, (index, job)) in store_active.into_iter().enumerate() {
-                    {
-                        let title = job.title.clone();
-                        let store = job.id.store.as_str();
-                        let store_id = job.id.store_id.clone();
-                        let cancelling = install_snapshot.is_cancelling(&job.id);
-                        let state = if cancelling {
-                            t("store_installs.cancelling")
-                        } else {
-                            job.state.label()
-                        };
-                        let percent = job.progress.percent;
-                        let width = percent.unwrap_or(0.0);
-                        let percent_label = percent
-                            .map(|percent| format!("{percent:.0}%"))
-                            .unwrap_or_default();
-                        let stage = job.progress.stage.clone().unwrap_or_default();
-                        let target = job.target.display().to_string();
-                        // A queued job has no process yet; a running one is
-                        // stopped through the token its worker registered.
-                        let cancellable = job.state == JobState::Queued
-                            || (job.state == JobState::Running && !cancelling);
-                        let focused = downloads_focus.index()
-                            == Some(downloads_active_start + position);
-                        let ring = focus::ring_style(focused);
+                    div {
+                        style: "{DOWNLOAD_MAIN}",
 
-                        rsx! {
-                            div {
-                                key: "store-active-{index}",
-                                style: "display:flex;flex-direction:column;gap:8px;padding:14px;border-radius:12px;background:#1e1e28;border:1px solid #2c2c38;{ring}",
-
-                                div {
-                                    style: "display:flex;align-items:baseline;gap:12px;",
-                                    span {
-                                        style: "font-size:var(--text-body);font-weight:600;color:#ffffff;",
-                                        "{title}"
-                                    }
-                                    span {
-                                        style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--accent);",
-                                        "{state}"
-                                    }
-                                    span {
-                                        style: "margin-left:auto;font-size:var(--text-micro);color:var(--text-muted);",
-                                        "{percent_label}"
-                                    }
-                                }
-
-                                div {
-                                    style: "height:6px;border-radius:3px;background:#2c2c38;overflow:hidden;",
-                                    div {
-                                        style: "height:100%;width:{width}%;background:#5a7ad6;",
-                                    }
-                                }
-
-                                div {
-                                    style: "display:flex;align-items:baseline;gap:10px;font-size:var(--text-micro);color:var(--text-muted);",
-                                    span { "{store} · {store_id}" }
-                                    if !stage.is_empty() {
-                                        span {
-                                            style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
-                                            "{stage}"
-                                        }
-                                    }
-                                    if cancellable {
-                                        button {
-                                            onclick: move |_| {
-                                                installs.write().cancel(index);
-                                                pumps::persist_queue(db_state, installs);
-                                            },
-                                            style: "margin-left:auto;padding:5px 10px;border-radius:7px;border:1px solid #4a2c2c;background:#2a1e1e;color:#e0a0a0;font-size:var(--text-micro);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
-                                            {t("action.cancel")}
-                                        }
-                                    }
-                                }
-
-                                span {
-                                    style: "font-size:var(--text-micro);color:var(--text-disabled);overflow-wrap:anywhere;",
-                                    "{target}"
-                                }
-                            }
-                        }
-                    }
-                }
-
-                for (position, (index, job)) in store_finished.into_iter().enumerate() {
-                    {
-                        let title = job.title.clone();
-                        let meta = format!(
-                            "{} · {} · {}",
-                            job.id.store,
-                            job.id.store_id,
-                            job.state.label()
-                        );
-                        let message = match &job.state {
-                            JobState::Failed { message } => message.clone(),
-                            _ => String::new(),
-                        };
-                        let retry = matches!(
-                            job.state,
-                            JobState::Failed { .. } | JobState::Cancelled
-                        );
-                        let focused = downloads_focus.index()
-                            == Some(downloads_finished_start + position);
-                        let ring = focus::ring_style(focused);
-
-                        rsx! {
-                            div {
-                                key: "store-done-{index}",
-                                style: "display:flex;flex-direction:column;gap:4px;padding:12px 14px;border-radius:12px;background:#1a1a22;border:1px solid #26262f;{ring}",
-                                div {
-                                    style: "display:flex;align-items:center;gap:12px;",
-                                    span {
-                                        style: "font-size:var(--text-body);color:var(--text-secondary);",
-                                        "{title}"
-                                    }
-                                    span {
-                                        style: "font-size:var(--text-micro);color:var(--text-muted);",
-                                        "{meta}"
-                                    }
-                                    if retry {
-                                        button {
-                                            onclick: move |_| {
-                                                if installs.write().retry(index) {
-                                                    pumps::persist_queue(db_state, installs);
-                                                    launch_start::pump_installs(installs, install_events, notice);
-                                                }
-                                            },
-                                            style: "margin-left:auto;padding:6px 12px;border-radius:8px;border:1px solid #3a3a4c;background:#2e3a56;color:#ffffff;font-size:var(--text-caption);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
-                                            {t("action.retry")}
-                                        }
-                                        button {
-                                            onclick: move |_| {
-                                                // The store's own check over what an
-                                                // interrupted install left, with no
-                                                // second download and no deletion.
-                                                if installs.write().verify(index) {
-                                                    pumps::persist_queue(db_state, installs);
-                                                    launch_start::pump_installs(installs, install_events, notice);
-                                                }
-                                            },
-                                            style: "padding:6px 12px;border-radius:8px;border:1px solid #3a3a4c;background:#243024;color:#d8e8d0;font-size:var(--text-caption);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
-                                            {t("action.verify")}
-                                        }
-                                    }
-                                    button {
-                                        onclick: move |_| {
-                                            installs.write().remove(index);
-                                            pumps::persist_queue(db_state, installs);
-                                        },
-                                        style: "padding:6px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-caption);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);margin-left:auto;",
-                                        {t("action.remove")}
-                                    }
-                                }
-                                if !message.is_empty() {
-                                    span {
-                                        style: "font-size:var(--text-micro);color:var(--danger);overflow-wrap:anywhere;",
-                                        "{message}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            for row in active_downloads {
-                {
-                    let app_id = row.app_id.clone();
-                    let title = row.title.clone();
-                    let state = row.state.label();
-                    let width = row.percent().unwrap_or(0);
-                    let percent_label = row
-                        .percent()
-                        .map(|percent| format!("{percent}%"))
-                        .unwrap_or_default();
-                    let bytes = match (row.downloaded, row.total) {
-                        (Some(downloaded), Some(total)) => format!(
-                            "{} / {}",
-                            format::human_bytes(downloaded),
-                            format::human_bytes(total)
-                        ),
-                        (Some(downloaded), None) => format::human_bytes(downloaded),
-                        _ => String::new(),
-                    };
-
-                    rsx! {
                         div {
-                            key: "active-{app_id}",
-                            style: "display:flex;flex-direction:column;gap:8px;padding:14px;border-radius:12px;background:#1e1e28;border:1px solid #2c2c38;",
-
+                            style: "{DOWNLOAD_CARD}",
                             div {
-                                style: "display:flex;align-items:baseline;gap:12px;",
-                                span {
-                                    style: "font-size:var(--text-body);font-weight:600;color:#ffffff;",
-                                    "{title}"
+                                style: "{DOWNLOAD_CARD_HEAD}",
+                                h2 {
+                                    style: "{DOWNLOAD_CARD_TITLE}",
+                                    {t("penpot.downloads.in_progress")}
                                 }
                                 span {
-                                    style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--accent);",
-                                    "{state}"
-                                }
-                                span {
-                                    style: "margin-left:auto;font-size:var(--text-micro);color:var(--text-muted);",
-                                    "{percent_label}"
+                                    style: "{DOWNLOAD_CAPTION}",
+                                    "{in_progress_caption}"
                                 }
                             }
 
-                            div {
-                                style: "height:6px;border-radius:3px;background:#2c2c38;overflow:hidden;",
+                            if !has_in_progress {
                                 div {
-                                    style: "height:100%;width:{width}%;background:#5a7ad6;",
+                                    style: "{DOWNLOAD_EMPTY}",
+                                    {t("downloads.nothing")}
                                 }
                             }
 
+                            for row in active_downloads {
+                                {
+                                    let app_id = row.app_id.clone();
+                                    let title = row.title.clone();
+                                    let state = row.state.label();
+                                    let store_label = downloads_store_label(Store::Steam);
+                                    let badge = format!("{store_label} · {}", downloads_capitalize(state));
+                                    let percent = row.percent();
+                                    let width = percent.unwrap_or(0);
+                                    let percent_label = percent
+                                        .map(|percent| format!("{percent}%"))
+                                        .unwrap_or_default();
+                                    let bytes = match (row.downloaded, row.total) {
+                                        (Some(downloaded), Some(total)) => {
+                                            t("penpot.downloads.bytes_of")
+                                                .replace(
+                                                    "{downloaded}",
+                                                    &format::human_bytes(downloaded),
+                                                )
+                                                .replace("{total}", &format::human_bytes(total))
+                                        }
+                                        (Some(downloaded), None) => format::human_bytes(downloaded),
+                                        _ => String::new(),
+                                    };
+                                    let mut meta_parts: Vec<String> = Vec::new();
+                                    if !bytes.is_empty() {
+                                        meta_parts.push(bytes);
+                                    }
+                                    if !percent_label.is_empty() {
+                                        meta_parts.push(percent_label.clone());
+                                    }
+                                    meta_parts.push(
+                                        t("downloads.steam_appid").replace("{id}", &app_id),
+                                    );
+                                    let meta_line = meta_parts.join(" · ");
+                                    let eta_label = if !percent_label.is_empty() {
+                                        percent_label.clone()
+                                    } else {
+                                        state.to_string()
+                                    };
+                                    let art_url = download_art_url(
+                                        snapshot.as_ref(),
+                                        art_context.as_deref(),
+                                        Store::Steam,
+                                        &app_id,
+                                    );
+                                    let initial = downloads_initial(&title);
+
+                                    rsx! {
+                                        div {
+                                            key: "active-{app_id}",
+                                            style: "{DOWNLOAD_ROW}",
+
+                                            div {
+                                                style: "{DOWNLOAD_ART_BOX}",
+                                                if let Some(url) = art_url {
+                                                    img {
+                                                        src: "{url}",
+                                                        alt: "",
+                                                        draggable: "false",
+                                                        style: "{DOWNLOAD_ART_IMG}",
+                                                    }
+                                                } else {
+                                                    div {
+                                                        style: "{DOWNLOAD_ART_INITIAL}",
+                                                        "{initial}"
+                                                    }
+                                                }
+                                            }
+
+                                            div {
+                                                style: "{DOWNLOAD_BODY}",
+                                                div {
+                                                    style: "{DOWNLOAD_TOP}",
+                                                    div {
+                                                        style: "{DOWNLOAD_TITLE_WRAP}",
+                                                        span {
+                                                            style: "{DOWNLOAD_ROW_TITLE}",
+                                                            "{title}"
+                                                        }
+                                                        span {
+                                                            style: "{DOWNLOAD_BADGE}",
+                                                            "{badge}"
+                                                        }
+                                                    }
+                                                    span {
+                                                        style: "{DOWNLOAD_NOTE}",
+                                                        "{eta_label}"
+                                                    }
+                                                }
+                                                span {
+                                                    style: "{DOWNLOAD_META}",
+                                                    "{meta_line}"
+                                                }
+                                                div {
+                                                    style: "{DOWNLOAD_PROGRESS}",
+                                                    div {
+                                                        style: "{DOWNLOAD_PROGRESS_FILL}width:{width}%;",
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            for (position, (index, job)) in store_running {
+                                {
+                                    let title = job.title.clone();
+                                    let store_label = downloads_store_label(job.id.store);
+                                    let store_id = job.id.store_id.clone();
+                                    let cancelling = install_snapshot.is_cancelling(&job.id);
+                                    let state = if cancelling {
+                                        t("store_installs.cancelling")
+                                    } else {
+                                        job.state.label()
+                                    };
+                                    let badge = format!("{store_label} · {}", downloads_capitalize(state));
+                                    let percent = job.progress.percent;
+                                    let width = percent.unwrap_or(0.0);
+                                    let percent_label = percent
+                                        .map(|percent| format!("{percent:.0}%"))
+                                        .unwrap_or_default();
+                                    let stage = job.progress.stage.clone().unwrap_or_default();
+                                    let target = job.target.display().to_string();
+                                    let kind_label = downloads_capitalize(job.kind.label());
+                                    let size_label = job.size.map(format::human_bytes);
+                                    let mut meta_parts =
+                                        vec![kind_label, format!("{store_label} · {store_id}")];
+                                    if let Some(size) = size_label {
+                                        meta_parts.push(size);
+                                    }
+                                    if !percent_label.is_empty() {
+                                        meta_parts.push(percent_label.clone());
+                                    }
+                                    let meta_line = meta_parts.join(" · ");
+                                    let note = if !stage.is_empty() {
+                                        stage.clone()
+                                    } else if !percent_label.is_empty() {
+                                        percent_label.clone()
+                                    } else {
+                                        downloads_capitalize(state)
+                                    };
+                                    // A queued job has no process yet; a running one is
+                                    // stopped through the token its worker registered.
+                                    let cancellable = job.state == JobState::Queued
+                                        || (job.state == JobState::Running && !cancelling);
+                                    let focused = downloads_focus.index()
+                                        == Some(downloads_active_start + position);
+                                    let ring = focus::ring_style(focused);
+                                    let art_url = download_art_url(
+                                        snapshot.as_ref(),
+                                        art_context.as_deref(),
+                                        job.id.store,
+                                        &store_id,
+                                    );
+                                    let initial = downloads_initial(&title);
+
+                                    rsx! {
+                                        div {
+                                            key: "store-active-{index}",
+                                            style: "{DOWNLOAD_ROW}{ring}",
+
+                                            div {
+                                                style: "{DOWNLOAD_ART_BOX}",
+                                                if let Some(url) = art_url {
+                                                    img {
+                                                        src: "{url}",
+                                                        alt: "",
+                                                        draggable: "false",
+                                                        style: "{DOWNLOAD_ART_IMG}",
+                                                    }
+                                                } else {
+                                                    div {
+                                                        style: "{DOWNLOAD_ART_INITIAL}",
+                                                        "{initial}"
+                                                    }
+                                                }
+                                            }
+
+                                            div {
+                                                style: "{DOWNLOAD_BODY}",
+                                                div {
+                                                    style: "{DOWNLOAD_TOP}",
+                                                    div {
+                                                        style: "{DOWNLOAD_TITLE_WRAP}",
+                                                        span {
+                                                            style: "{DOWNLOAD_ROW_TITLE}",
+                                                            "{title}"
+                                                        }
+                                                        span {
+                                                            style: "{DOWNLOAD_BADGE}",
+                                                            "{badge}"
+                                                        }
+                                                    }
+                                                    span {
+                                                        style: "{DOWNLOAD_NOTE}",
+                                                        "{note}"
+                                                    }
+                                                }
+                                                span {
+                                                    style: "{DOWNLOAD_META}",
+                                                    "{meta_line}"
+                                                }
+                                                div {
+                                                    style: "{DOWNLOAD_PROGRESS}",
+                                                    div {
+                                                        style: "{DOWNLOAD_PROGRESS_FILL}width:{width}%;",
+                                                    }
+                                                }
+                                                span {
+                                                    style: "{DOWNLOAD_TARGET}",
+                                                    "{target}"
+                                                }
+                                            }
+
+                                            if cancellable {
+                                                button {
+                                                    onclick: move |_| {
+                                                        installs.write().cancel(index);
+                                                        pumps::persist_queue(db_state, installs);
+                                                    },
+                                                    style: "{DOWNLOAD_OUTLINED_PILL}align-self:center;",
+                                                    {t("action.cancel")}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if has_queue {
+                                div {
+                                    style: "{DOWNLOAD_QUEUE_SECTION}",
+                                    span {
+                                        style: "{DOWNLOAD_QUEUE_LABEL}",
+                                        {t("penpot.downloads.next_in_line")}
+                                    }
+
+                                    for (position, (index, job)) in store_queued {
+                                        {
+                                            let title = job.title.clone();
+                                            let store_label = downloads_store_label(job.id.store);
+                                            let store_id = job.id.store_id.clone();
+                                            let state = job.state.label();
+                                            let badge = format!(
+                                                "{store_label} · {}",
+                                                downloads_capitalize(state)
+                                            );
+                                            let kind_label = downloads_capitalize(job.kind.label());
+                                            let size_label = job.size.map(format::human_bytes);
+                                            let mut meta_parts = vec![
+                                                kind_label,
+                                                format!("{store_label} · {store_id}"),
+                                            ];
+                                            if let Some(size) = size_label {
+                                                meta_parts.push(size);
+                                            }
+                                            let meta_line = meta_parts.join(" · ");
+                                            let target = job.target.display().to_string();
+                                            let focused = downloads_focus.index()
+                                                == Some(downloads_active_start + position);
+                                            let ring = focus::ring_style(focused);
+
+                                            rsx! {
+                                                div {
+                                                    key: "store-queued-{index}",
+                                                    style: "{DOWNLOAD_QUEUE_ROW}{ring}",
+
+                                                    div {
+                                                        style: "{DOWNLOAD_QUEUE_INFO}",
+                                                        div {
+                                                            style: "{DOWNLOAD_QUEUE_TITLE_ROW}",
+                                                            span {
+                                                                style: "{DOWNLOAD_ROW_TITLE_SMALL}",
+                                                                "{title}"
+                                                            }
+                                                            span {
+                                                                style: "{DOWNLOAD_BADGE}",
+                                                                "{badge}"
+                                                            }
+                                                        }
+                                                        span {
+                                                            style: "{DOWNLOAD_META}",
+                                                            "{meta_line}"
+                                                        }
+                                                        span {
+                                                            style: "{DOWNLOAD_TARGET}",
+                                                            "{target}"
+                                                        }
+                                                    }
+
+                                                    button {
+                                                        onclick: move |_| {
+                                                            installs.write().cancel(index);
+                                                            pumps::persist_queue(db_state, installs);
+                                                        },
+                                                        style: "{DOWNLOAD_OUTLINED_PILL}",
+                                                        {t("action.cancel")}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if has_attention {
                             div {
-                                style: "display:flex;justify-content:space-between;font-size:var(--text-micro);color:var(--text-muted);",
-                                span { {t("downloads.steam_appid").replace("{id}", &app_id)} }
-                                span { "{bytes}" }
+                                style: "{DOWNLOAD_CARD}",
+                                h2 {
+                                    style: "{DOWNLOAD_ATTENTION_TITLE}",
+                                    {t("penpot.downloads.needs_attention")}
+                                }
+
+                                for (position, (index, job)) in store_attention {
+                                    {
+                                        let title = job.title.clone();
+                                        let state = job.state.label();
+                                        let store_label = downloads_store_label(job.id.store);
+                                        let store_id = job.id.store_id.clone();
+                                        let message = match &job.state {
+                                            JobState::Failed { message } => message.clone(),
+                                            _ => String::new(),
+                                        };
+                                        let heading = match &job.state {
+                                            JobState::Failed { .. } => t(
+                                                "penpot.downloads.failed_title",
+                                            )
+                                            .replace("{title}", &title),
+                                            JobState::Cancelled => t(
+                                                "penpot.downloads.cancelled_title",
+                                            )
+                                            .replace("{title}", &title),
+                                            _ => title.clone(),
+                                        };
+                                        let meta = format!(
+                                            "{store_label} · {store_id} · {}",
+                                            downloads_capitalize(state)
+                                        );
+                                        let retry = matches!(
+                                            &job.state,
+                                            JobState::Failed { .. } | JobState::Cancelled
+                                        );
+                                        let focused = downloads_focus.index()
+                                            == Some(downloads_finished_start + position);
+                                        let ring = focus::ring_style(focused);
+
+                                        rsx! {
+                                            div {
+                                                key: "store-attention-{index}",
+                                                style: "{DOWNLOAD_ATTENTION_ROW}{ring}",
+
+                                                div {
+                                                    style: "{DOWNLOAD_ATTENTION_TEXT}",
+                                                    span {
+                                                        style: "{DOWNLOAD_ROW_TITLE_SMALL}",
+                                                        "{heading}"
+                                                    }
+                                                    if !message.is_empty() {
+                                                        span {
+                                                            style: "{DOWNLOAD_REASON}",
+                                                            "{message}"
+                                                        }
+                                                    }
+                                                    span {
+                                                        style: "{DOWNLOAD_META_SMALL}",
+                                                        "{meta}"
+                                                    }
+                                                }
+
+                                                div {
+                                                    style: "{DOWNLOAD_ATTENTION_ACTIONS}",
+                                                    if retry {
+                                                        button {
+                                                            onclick: move |_| {
+                                                                if installs.write().retry(index) {
+                                                                    pumps::persist_queue(
+                                                                        db_state, installs,
+                                                                    );
+                                                                    launch_start::pump_installs(
+                                                                        installs,
+                                                                        install_events,
+                                                                        notice,
+                                                                    );
+                                                                }
+                                                            },
+                                                            style: "{DOWNLOAD_CREAM_PILL}",
+                                                            {t("action.retry")}
+                                                        }
+                                                        button {
+                                                            onclick: move |_| {
+                                                                if installs.write().verify(index) {
+                                                                    pumps::persist_queue(
+                                                                        db_state, installs,
+                                                                    );
+                                                                    launch_start::pump_installs(
+                                                                        installs,
+                                                                        install_events,
+                                                                        notice,
+                                                                    );
+                                                                }
+                                                            },
+                                                            style: "{DOWNLOAD_OUTLINED_PILL}",
+                                                            {t("action.verify")}
+                                                        }
+                                                    }
+                                                    button {
+                                                        onclick: move |_| {
+                                                            installs.write().remove(index);
+                                                            pumps::persist_queue(db_state, installs);
+                                                        },
+                                                        style: "{DOWNLOAD_OUTLINED_PILL}",
+                                                        {t("action.dismiss")}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                }
-            }
 
-            if has_finished {
-                div {
-                    style: "display:flex;align-items:center;gap:12px;margin-top:8px;",
-                    span {
-                        style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--text-muted);",
-                        {t("downloads.finished")}
-                    }
-                    button {
-                        onclick: move |_| {
-                            board.write().dismiss_finished();
-                        },
-                        style: "margin-left:auto;padding:6px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-caption);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
-                        {t("action.clear")}
-                    }
-                }
+                    div {
+                        style: "{DOWNLOAD_RAIL}",
+                        div {
+                            style: "{DOWNLOAD_CARD}",
 
-                for row in finished_downloads {
-                    {
-                        let app_id = row.app_id.clone();
-                        let title = row.title.clone();
-                        let state = row.state.label();
-                        let dismiss_id = app_id.clone();
-
-                        rsx! {
                             div {
-                                key: "done-{app_id}",
-                                style: "display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:12px;background:#1a1a22;border:1px solid #26262f;",
-                                span {
-                                    style: "font-size:var(--text-body);color:var(--text-secondary);",
-                                    "{title}"
+                                style: "{DOWNLOAD_CARD_HEAD}",
+                                h2 {
+                                    style: "{DOWNLOAD_CARD_TITLE}",
+                                    {t("downloads.finished")}
                                 }
-                                span {
-                                    style: "font-size:var(--text-micro);color:var(--text-muted);",
-                                    {t("downloads.steam_appid_state").replace("{id}", &app_id).replace("{state}", state)}
+                                div {
+                                    style: "display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;",
+                                    if has_store_finished {
+                                        {
+                                            let focused = downloads_focus.index() == Some(0);
+                                            let ring = focus::ring_style(focused);
+                                            rsx! {
+                                                button {
+                                                    onclick: move |_| {
+                                                        installs.write().clear_finished();
+                                                        pumps::persist_queue(db_state, installs);
+                                                    },
+                                                    style: "{DOWNLOAD_OUTLINED_PILL}{ring}",
+                                                    {t("action.clear_finished")}
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if has_finished {
+                                        button {
+                                            onclick: move |_| {
+                                                board.write().dismiss_finished();
+                                            },
+                                            style: "{DOWNLOAD_OUTLINED_PILL}",
+                                            {t("action.clear")}
+                                        }
+                                    }
                                 }
-                                button {
-                                    onclick: move |_| {
-                                        board.write().dismiss(&dismiss_id);
-                                    },
-                                    style: "margin-left:auto;padding:6px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-caption);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
-                                    {t("action.dismiss")}
+                            }
+
+                            if !has_any_finished {
+                                div {
+                                    style: "{DOWNLOAD_EMPTY}",
+                                    {t("penpot.downloads.nothing_finished")}
                                 }
+                            }
+
+                            if has_any_finished {
+                                div {
+                                    style: "{DOWNLOAD_FINISHED_LIST}",
+
+                                    for (position, (index, job)) in store_done {
+                                        {
+                                            let title = job.title.clone();
+                                            let state = job.state.label();
+                                            let store_label = downloads_store_label(job.id.store);
+                                            let meta = format!(
+                                                "{store_label} · {} · {}",
+                                                job.id.store_id,
+                                                downloads_capitalize(state)
+                                            );
+                                            let focused = downloads_focus.index()
+                                                == Some(downloads_finished_start + position);
+                                            let ring = focus::ring_style(focused);
+
+                                            rsx! {
+                                                div {
+                                                    key: "store-done-{index}",
+                                                    style: "{DOWNLOAD_FINISHED_ROW}{ring}",
+
+                                                    div {
+                                                        style: "{DOWNLOAD_FINISHED_INFO}",
+                                                        span {
+                                                            style: "{DOWNLOAD_FINISHED_TITLE}",
+                                                            "{title}"
+                                                        }
+                                                        span {
+                                                            style: "{DOWNLOAD_FINISHED_META}",
+                                                            "{meta}"
+                                                        }
+                                                    }
+
+                                                    button {
+                                                        onclick: move |_| {
+                                                            installs.write().remove(index);
+                                                            pumps::persist_queue(db_state, installs);
+                                                        },
+                                                        style: "{DOWNLOAD_OUTLINED_PILL}",
+                                                        {t("action.remove")}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    for row in finished_downloads {
+                                        {
+                                            let app_id = row.app_id.clone();
+                                            let title = row.title.clone();
+                                            let state = row.state.label();
+                                            let dismiss_id = app_id.clone();
+                                            let meta = t("downloads.steam_appid_state")
+                                                .replace("{id}", &app_id)
+                                                .replace("{state}", state);
+
+                                            rsx! {
+                                                div {
+                                                    key: "done-{app_id}",
+                                                    style: "{DOWNLOAD_FINISHED_ROW}",
+
+                                                    div {
+                                                        style: "{DOWNLOAD_FINISHED_INFO}",
+                                                        span {
+                                                            style: "{DOWNLOAD_FINISHED_TITLE}",
+                                                            "{title}"
+                                                        }
+                                                        span {
+                                                            style: "{DOWNLOAD_FINISHED_META}",
+                                                            "{meta}"
+                                                        }
+                                                    }
+
+                                                    button {
+                                                        onclick: move |_| {
+                                                            board.write().dismiss(&dismiss_id);
+                                                        },
+                                                        style: "{DOWNLOAD_OUTLINED_PILL}",
+                                                        {t("action.dismiss")}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            span {
+                                style: "{DOWNLOAD_FOOTER_NOTE}",
+                                {t("penpot.downloads.finished_note")}
                             }
                         }
                     }
@@ -1287,6 +1708,7 @@ fn App() -> Element {
 
             header {
                 style: "{header_style}",
+                title: "{shell_hint}",
                 // The frameless desktop window is moved by dragging its header.
                 // The console shell has its own window and ignores this.
                 onmousedown: move |_| {
@@ -1294,37 +1716,46 @@ fn App() -> Element {
                         let _ = dioxus::desktop::window().window.drag_window();
                     }
                 },
-                h1 {
-                    style: "font-size:var(--text-title);font-weight:600;margin:0;color:#ffffff;",
-                    {t("app.name")}
-                }
-                span {
-                    style: "font-size:inherit;color:var(--text-muted);",
-                    "{subtitle}"
-                }
-                span {
-                    style: "font-size:inherit;text-transform:uppercase;letter-spacing:0.08em;color:var(--accent);",
-                    title: "{shell_hint}",
-                    "{shell_label}"
-                }
-                if start.safe_mode {
-                    span {
-                        style: "font-size:inherit;text-transform:uppercase;letter-spacing:0.08em;color:var(--warning);border:1px solid #5a4a2a;border-radius:999px;padding:1px 8px;",
-                        title: t("app.safe_mode_title"),
-                        {t("app.safe_mode")}
+                // Brand lockup: the mascot sticker badge and the Fredoka
+                // wordmark, left-aligned exactly as in the Penpot screens.
+                div {
+                    style: "display:flex;align-items:center;gap:16px;min-width:0;",
+                    div {
+                        style: "flex:none;width:56px;height:56px;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:var(--sticker);border:4px solid var(--accent);border-radius:16px;overflow:hidden;",
+                        if let Some(url) = splash_mascot.clone() {
+                            img {
+                                src: "{url}",
+                                alt: "",
+                                draggable: "false",
+                                style: "width:36px;height:44px;object-fit:contain;display:block;pointer-events:none;user-select:none;",
+                            }
+                        } else {
+                            span {
+                                style: "font-family:var(--font-display);font-size:36px;font-weight:700;line-height:1;color:var(--bg);",
+                                "P"
+                            }
+                        }
+                    }
+                    h1 {
+                        style: "margin:0;font-family:var(--font-display);font-size:calc(28px * var(--ui-scale, 1));font-weight:600;letter-spacing:-0.4px;line-height:1.15;color:var(--text);white-space:nowrap;",
+                        title: "{subtitle}",
+                        {t("app.name")}
+                    }
+                    if start.safe_mode {
+                        span {
+                            style: "font-family:var(--font-body);font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.08em;color:var(--warning);border:1px solid #5a4a2a;border-radius:999px;padding:2px 10px;",
+                            title: t("app.safe_mode_title"),
+                            {t("app.safe_mode")}
+                        }
                     }
                 }
                 if shell_state.shell().is_console() {
-                    span {
-                        style: "font-size:inherit;color:var(--text-muted);",
-                        "{shell_hint}"
-                    }
                     // The console top bar: a passive destination strip, in the
                     // desktop pill order. `Tab` cycles it; it is not focusable
                     // and has no hover rule, so it is an indicator rather than a
                     // control. No text field is mounted in the console shell.
                     div {
-                        style: "display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem;margin-left:auto;",
+                        style: "display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:flex-end;",
                         for destination in DESTINATIONS {
                             span {
                                 style: shell::destination_strip_style(current_view == destination),
@@ -1333,115 +1764,105 @@ fn App() -> Element {
                         }
                     }
                 } else {
-                    input {
-                        placeholder: t("osk.search_library"),
-                        value: "{session.read().filter().query}",
-                        oninput: move |event| session.write().filter_mut().query = event.value(),
-                        onfocus: move |_| session.write().set_text_focused(true),
-                        onblur: move |_| session.write().set_text_focused(false),
-                        // The search field is inside the draggable header; a
-                        // press here must focus it, not start a window drag.
-                        onmousedown: move |event| event.stop_propagation(),
-                        style: "margin-left:auto;padding:8px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text);font-size:inherit;outline:none;",
-                    }
-                    // Frameless chrome: the window has no decorations, so
-                    // minimize and close live in the header. Without them a
-                    // frameless window would be impossible to put away.
                     div {
-                        style: "display:flex;align-items:center;gap:6px;margin-left:12px;",
-                        button {
-                            title: "Minimize",
-                            // Icon-only: the glyph is the whole label, so a
-                            // screen reader needs the name spelled out. A
-                            // custom attribute is spelled as a string literal.
-                            "aria-label": t("action.minimize"),
-                            onmousedown: move |event| event.stop_propagation(),
-                            onclick: move |_| dioxus::desktop::window().window.set_minimized(true),
-                            style: shell::window_control_style(),
-                            "–"
+                        style: "display:flex;align-items:center;gap:8px;",
+                        // The desktop pill nav, right-aligned in the header as
+                        // in the Penpot screens. The console shell shows the
+                        // passive strip above instead.
+                        nav {
+                            style: "display:flex;align-items:center;gap:8px;",
+                            button {
+                                onclick: move |_| {
+                                    session.write().go(View::Home);
+                                },
+                                style: nav_style(current_view == View::Home),
+                                "{View::Home.label()}"
+                            }
+                            button {
+                                onclick: move |_| {
+                                    session.write().go(View::Library);
+                                },
+                                style: nav_style(current_view == View::Library),
+                                "{View::Library.label()}"
+                            }
+                            button {
+                                onclick: move |_| {
+                                    session.write().go(View::Downloads);
+                                },
+                                style: nav_style(current_view == View::Downloads),
+                                "{View::Downloads.label()}"
+                                if active_count > 0 {
+                                    " ({active_count})"
+                                }
+                            }
+                            button {
+                                onclick: move |_| {
+                                    session.write().go(View::History);
+                                },
+                                style: nav_style(current_view == View::History),
+                                "{View::History.label()}"
+                            }
+                            button {
+                                onclick: move |_| {
+                                    session.write().go(View::Stores);
+                                },
+                                style: nav_style(current_view == View::Stores),
+                                "{View::Stores.label()}"
+                            }
+                            button {
+                                onclick: move |_| {
+                                    session.write().go(View::Account);
+                                },
+                                style: nav_style(current_view == View::Account),
+                                "{View::Account.label()}"
+                            }
+                            button {
+                                onclick: move |_| {
+                                    session.write().go(View::Controls);
+                                },
+                                style: nav_style(current_view == View::Controls),
+                                "{View::Controls.label()}"
+                            }
+                            button {
+                                onclick: move |_| {
+                                    session.write().go(View::Settings);
+                                },
+                                style: nav_style(current_view == View::Settings),
+                                "{View::Settings.label()}"
+                            }
+                            button {
+                                onclick: move |_| {
+                                    session.write().go(View::Logs);
+                                },
+                                style: nav_style(current_view == View::Logs),
+                                "{View::Logs.label()}"
+                            }
                         }
-                        button {
-                            title: "Close",
-                            "aria-label": t("action.close"),
-                            onmousedown: move |event| event.stop_propagation(),
-                            onclick: move |_| dioxus::desktop::window().close(),
-                            style: shell::window_control_style(),
-                            "✕"
+                        // Frameless chrome: the window has no decorations, so
+                        // minimize and close live in the header. Without them a
+                        // frameless window would be impossible to put away.
+                        div {
+                            style: "display:flex;align-items:center;gap:6px;margin-left:16px;",
+                            button {
+                                title: "Minimize",
+                                // Icon-only: the glyph is the whole label, so a
+                                // screen reader needs the name spelled out. A
+                                // custom attribute is spelled as a string literal.
+                                "aria-label": t("action.minimize"),
+                                onmousedown: move |event| event.stop_propagation(),
+                                onclick: move |_| dioxus::desktop::window().window.set_minimized(true),
+                                style: shell::window_control_style(),
+                                "–"
+                            }
+                            button {
+                                title: "Close",
+                                "aria-label": t("action.close"),
+                                onmousedown: move |event| event.stop_propagation(),
+                                onclick: move |_| dioxus::desktop::window().close(),
+                                style: shell::window_control_style(),
+                                "✕"
+                            }
                         }
-                    }
-                }
-            }
-
-            // The desktop pill nav. The console shell shows the passive strip in
-            // the header instead: destinations stay reachable there through `Tab`.
-            if !shell_state.shell().is_console() {
-                div {
-                    style: "display:flex;gap:8px;padding:0 32px 16px;",
-                    button {
-                        onclick: move |_| {
-                            session.write().go(View::Home);
-                        },
-                        style: nav_style(current_view == View::Home),
-                        "{View::Home.label()}"
-                    }
-                    button {
-                        onclick: move |_| {
-                            session.write().go(View::Library);
-                        },
-                        style: nav_style(current_view == View::Library),
-                        "{View::Library.label()}"
-                    }
-                    button {
-                        onclick: move |_| {
-                            session.write().go(View::Downloads);
-                        },
-                        style: nav_style(current_view == View::Downloads),
-                        "{View::Downloads.label()}"
-                        if active_count > 0 {
-                            " ({active_count})"
-                        }
-                    }
-                    button {
-                        onclick: move |_| {
-                            session.write().go(View::History);
-                        },
-                        style: nav_style(current_view == View::History),
-                        "{View::History.label()}"
-                    }
-                    button {
-                        onclick: move |_| {
-                            session.write().go(View::Stores);
-                        },
-                        style: nav_style(current_view == View::Stores),
-                        "{View::Stores.label()}"
-                    }
-                    button {
-                        onclick: move |_| {
-                            session.write().go(View::Account);
-                        },
-                        style: nav_style(current_view == View::Account),
-                        "{View::Account.label()}"
-                    }
-                    button {
-                        onclick: move |_| {
-                            session.write().go(View::Controls);
-                        },
-                        style: nav_style(current_view == View::Controls),
-                        "{View::Controls.label()}"
-                    }
-                    button {
-                        onclick: move |_| {
-                            session.write().go(View::Settings);
-                        },
-                        style: nav_style(current_view == View::Settings),
-                        "{View::Settings.label()}"
-                    }
-                    button {
-                        onclick: move |_| {
-                            session.write().go(View::Logs);
-                        },
-                        style: nav_style(current_view == View::Logs),
-                        "{View::Logs.label()}"
                     }
                 }
             }
@@ -1620,12 +2041,12 @@ fn App() -> Element {
             // read what the pad does without a pointer. A screen that hides an
             // action (a dialog without Menu) filters `hint_row` before it draws.
             footer {
-                style: "display:flex;flex-wrap:wrap;gap:1.25rem;align-items:center;padding:0.5rem 2rem;border-top:1px solid #26262f;color:var(--text-muted);font-size:var(--text-body);",
+                style: "display:flex;flex-wrap:wrap;gap:20px;align-items:center;flex:none;padding:8px calc(64px * var(--ui-scale, 1));border-top:1px solid var(--border);background:var(--bg);color:var(--text-muted);font-size:var(--text-micro);",
                 for hint in hint_row.iter() {
                     span {
-                        style: "display:inline-flex;align-items:center;gap:0.4rem;",
+                        style: "display:inline-flex;align-items:center;gap:8px;",
                         span {
-                            style: "min-width:1.4rem;padding:0.05rem 0.35rem;border:1px solid #3a3a4a;border-radius:0.3rem;background:#1e1e28;color:#e8e8f0;text-align:center;font-weight:600;",
+                            style: "min-width:24px;padding:2px 8px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--text);text-align:center;font-weight:600;",
                             "{hint.label}"
                         }
                         span { "{hint.name}" }
@@ -1668,10 +2089,132 @@ fn App() -> Element {
             // it is dismissed. The grid is already painted underneath, so the
             // greeting never delays the cold start.
             if splash.read().visible() {
-                splash_view::SplashView {}
+                splash_view::SplashView {
+                    mascot_url: splash_mascot.clone()
+                }
             }
         }
     }
+}
+
+// The Downloads screen's Penpot board: a page header with the live active
+// count, a left column holding In progress (with its Next in line queue) and
+// Needs attention, and a right Finished rail. Styles travel inline because
+// Dioxus/WebKit ignores <style> elements in RSX.
+const DOWNLOAD_PAGE: &str = "display:flex;flex-direction:column;gap:16px;padding:32px calc(64px * var(--ui-scale, 1)) 40px;box-sizing:border-box;font-family:var(--font-body);";
+const DOWNLOAD_HEADER: &str =
+    "display:flex;align-items:flex-end;justify-content:space-between;gap:24px;flex-wrap:wrap;";
+const DOWNLOAD_TITLE: &str = "margin:0;font-family:var(--font-display);font-size:var(--text-title);font-weight:600;line-height:1.1;letter-spacing:-0.6px;color:var(--text);";
+const DOWNLOAD_SUBTITLE: &str = "font-family:var(--font-body);font-size:var(--text-body);font-weight:500;line-height:1.5;color:var(--text-muted);";
+const DOWNLOAD_ACTIVE_PILL: &str = "flex:none;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:12px 16px;border-radius:999px;border:1px solid var(--border);background:var(--card);color:var(--text);font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.5;white-space:nowrap;";
+const DOWNLOAD_WORKSPACE: &str =
+    "display:flex;align-items:flex-start;gap:24px;flex-wrap:wrap;min-width:0;";
+const DOWNLOAD_MAIN: &str =
+    "display:flex;flex-direction:column;gap:16px;flex:1 1 640px;min-width:0;";
+const DOWNLOAD_RAIL: &str = "display:flex;flex-direction:column;gap:16px;flex:0 1 420px;width:420px;max-width:100%;min-width:0;";
+const DOWNLOAD_CARD: &str = "display:flex;flex-direction:column;gap:16px;padding:24px;box-sizing:border-box;border-radius:24px;border:1px solid var(--border);background:var(--card);min-width:0;";
+const DOWNLOAD_CARD_HEAD: &str = "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;min-width:0;";
+const DOWNLOAD_CARD_TITLE: &str = "margin:0;font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);";
+const DOWNLOAD_CAPTION: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);";
+const DOWNLOAD_EMPTY: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.45;color:var(--text-muted);";
+const DOWNLOAD_EMPTY_CARD: &str = "padding:32px;box-sizing:border-box;border-radius:24px;border:1px solid var(--border);background:var(--card);font-family:var(--font-body);font-size:var(--text-body);font-weight:500;line-height:1.45;color:var(--text-muted);";
+
+const DOWNLOAD_ROW: &str = "display:flex;align-items:flex-start;gap:16px;padding:16px;box-sizing:border-box;border-radius:16px;border:1px solid var(--border);background:var(--bg);min-width:0;";
+const DOWNLOAD_ART_BOX: &str =
+    "flex:none;width:176px;height:88px;border-radius:8px;overflow:hidden;background:var(--raised);";
+const DOWNLOAD_ART_IMG: &str = "width:100%;height:100%;object-fit:cover;display:block;";
+const DOWNLOAD_ART_INITIAL: &str = "width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,var(--raised),var(--bg));color:var(--text-disabled);font-family:var(--font-display);font-size:36px;font-weight:600;";
+const DOWNLOAD_BODY: &str = "display:flex;flex-direction:column;gap:8px;flex:1;min-width:0;";
+const DOWNLOAD_TOP: &str = "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;min-width:0;";
+const DOWNLOAD_TITLE_WRAP: &str =
+    "display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0;";
+const DOWNLOAD_ROW_TITLE: &str = "font-family:var(--font-display);font-size:20px;font-weight:600;line-height:1.25;color:var(--text);min-width:0;overflow-wrap:anywhere;";
+const DOWNLOAD_ROW_TITLE_SMALL: &str = "font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.3;color:var(--text);min-width:0;overflow-wrap:anywhere;";
+const DOWNLOAD_BADGE: &str = "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:4px 12px;border-radius:999px;background:var(--raised);color:var(--text);font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.3;white-space:nowrap;";
+const DOWNLOAD_NOTE: &str = "flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);text-align:right;";
+const DOWNLOAD_META: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);overflow-wrap:anywhere;min-width:0;";
+const DOWNLOAD_META_SMALL: &str = "font-family:var(--font-body);font-size:var(--text-micro);font-weight:500;line-height:1.4;color:var(--text-muted);overflow-wrap:anywhere;min-width:0;";
+const DOWNLOAD_TARGET: &str = "font-family:var(--font-body);font-size:var(--text-micro);font-weight:500;line-height:1.4;color:var(--text-disabled);overflow-wrap:anywhere;min-width:0;";
+const DOWNLOAD_PROGRESS: &str =
+    "width:100%;height:8px;border-radius:999px;background:var(--raised);overflow:hidden;";
+const DOWNLOAD_PROGRESS_FILL: &str = "height:100%;border-radius:999px;background:var(--accent);";
+
+const DOWNLOAD_QUEUE_SECTION: &str = "display:flex;flex-direction:column;gap:8px;min-width:0;";
+const DOWNLOAD_QUEUE_LABEL: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.4;color:var(--text-muted);";
+const DOWNLOAD_QUEUE_ROW: &str = "display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:12px 16px;box-sizing:border-box;border-radius:12px;border:1px solid var(--border);background:var(--bg);min-width:0;";
+const DOWNLOAD_QUEUE_INFO: &str =
+    "display:flex;flex-direction:column;gap:4px;flex:1 1 280px;min-width:0;";
+const DOWNLOAD_QUEUE_TITLE_ROW: &str =
+    "display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0;";
+
+const DOWNLOAD_ATTENTION_TITLE: &str = "margin:0;font-family:var(--font-display);font-size:20px;font-weight:600;line-height:1.25;color:var(--accent);";
+const DOWNLOAD_ATTENTION_ROW: &str = "display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:12px 16px;box-sizing:border-box;border-radius:12px;border:1px solid var(--border);background:var(--bg);min-width:0;";
+const DOWNLOAD_ATTENTION_TEXT: &str =
+    "display:flex;flex-direction:column;gap:4px;flex:1 1 320px;min-width:0;";
+const DOWNLOAD_REASON: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);overflow-wrap:anywhere;min-width:0;";
+const DOWNLOAD_ATTENTION_ACTIONS: &str =
+    "display:flex;align-items:center;justify-content:flex-end;gap:12px;flex-wrap:wrap;flex:none;";
+
+const DOWNLOAD_FINISHED_LIST: &str = "display:flex;flex-direction:column;gap:12px;min-width:0;";
+const DOWNLOAD_FINISHED_ROW: &str = "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;box-sizing:border-box;border-radius:16px;border:1px solid var(--border);background:var(--bg);min-width:0;";
+const DOWNLOAD_FINISHED_INFO: &str =
+    "display:flex;flex-direction:column;gap:4px;flex:1 1 160px;min-width:0;";
+const DOWNLOAD_FINISHED_TITLE: &str = "font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.3;color:var(--text);min-width:0;overflow-wrap:anywhere;";
+const DOWNLOAD_FINISHED_META: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);overflow-wrap:anywhere;min-width:0;";
+const DOWNLOAD_FOOTER_NOTE: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);";
+
+const DOWNLOAD_OUTLINED_PILL: &str = "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:10px 20px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text);font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.4;white-space:nowrap;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);";
+const DOWNLOAD_CREAM_PILL: &str = "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:10px 20px;border-radius:999px;border:1px solid transparent;background:var(--sticker);color:var(--bg);font-family:var(--font-body);font-size:var(--text-caption);font-weight:700;line-height:1.4;white-space:nowrap;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);";
+
+/// Store display name for a Downloads row, matching the Stores screen names
+/// where they are longer than the shared short store labels.
+fn downloads_store_label(store: Store) -> &'static str {
+    match store {
+        Store::Epic => t("penpot.stores.epic_name"),
+        Store::Amazon => t("penpot.stores.amazon_name"),
+        other => home::store_label(other),
+    }
+}
+
+/// Capitalize the first letter of a status word for the Penpot badge pills.
+fn downloads_capitalize(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Placeholder initial while a Download row has no cached art.
+fn downloads_initial(title: &str) -> String {
+    title
+        .chars()
+        .next()
+        .map(|first| first.to_uppercase().to_string())
+        .unwrap_or_default()
+}
+
+/// Loopback URL for a Downloads row's art, when the library already has the
+/// image cached. Downloads never points the webview at `file://` or inlines
+/// image bytes.
+fn download_art_url(
+    library: Option<&Library>,
+    art: Option<&art::ArtContext>,
+    store: Store,
+    store_id: &str,
+) -> Option<String> {
+    let entry = library?
+        .games
+        .iter()
+        .find(|entry| entry.store() == store && entry.app_id() == store_id)?;
+    let metadata = entry.store_metadata()?;
+    art?.url_for(
+        &[
+            metadata.capsule_image.as_deref(),
+            metadata.header_image.as_deref(),
+        ],
+        pitagames_art::ArtSize::Grid,
+    )
 }
 
 /// Props for [`LibraryGrid`].
@@ -1791,11 +2334,12 @@ fn LibraryGrid(props: LibraryGridProps) -> Element {
         }
     });
 
+    let h_padding = grid::H_PADDING;
     let library_guard = library.read();
     let Some(state) = library_guard.as_ref() else {
         return rsx! {
             div {
-                style: "padding:32px;color:var(--text-muted);",
+                style: "margin:32px {h_padding}px;padding:32px;border-radius:16px;border:1px solid var(--border);background:var(--card);color:var(--text-muted);font-size:var(--text-body);",
                 {t("library.scanning_steam")}
             }
         };
@@ -1839,34 +2383,66 @@ fn LibraryGrid(props: LibraryGridProps) -> Element {
     let metadata_warning_count = metadata_notes.len();
     let has_games = !state.games.is_empty();
     let filter_snapshot = session.read().filter().clone();
+    let query = filter_snapshot.query.clone();
+    let all_active = !filter_snapshot.narrows();
+    let all_style = chip_style(all_active);
+    // The toolbar summary derives its counts from the loaded library rather
+    // than fixed sample copy: total games, installed files, and rows with an
+    // update or verification waiting (the same set the Updates chip keeps).
+    let total_games = state.games.len();
+    let installed_count = state
+        .games
+        .iter()
+        .filter(|entry| entry.game.installed)
+        .count();
+    let update_count = state
+        .games
+        .iter()
+        .filter(|entry| entry.update_available())
+        .count();
+    let mut library_summary = t("penpot.library.summary")
+        .replace("{games}", &total_games.to_string())
+        .replace("{installed}", &installed_count.to_string())
+        .replace("{updates}", &update_count.to_string());
+    if state.metadata_pending {
+        library_summary.push_str(t("library.subtitle_fetching"));
+    }
     // The chip row and the tiles share one ragged graph; the chips sit above
     // the scroll area, so their width is the scroll container's minus the same
     // padding the grid uses.
-    let chip_row = filter::ChipRow::build(state, viewport_width() - 2.0 * grid::H_PADDING);
-    let chip_columns = chip_row.columns();
+    let chip_row = filter::ChipRow::build(state, viewport_width() - 2.0 * h_padding);
+    let sort_index = chip_row
+        .chips()
+        .iter()
+        .position(|chip| *chip == filter::Chip::Sort);
+    let sort_focused = sort_index.is_some_and(|index| screen_focus.index() == Some(index));
+    let sort_ring = library_ring_style(sort_focused);
+    let sort_value = filter_snapshot.sort.label();
     let focused_id = screen_focus.index();
     let empty_message = filter::empty_message(&filter_snapshot);
+    let now = OffsetDateTime::now_utc();
 
     // Bound as locals so the RSX format strings only interpolate identifiers.
     let columns = geometry.columns;
     let row_gap = grid::ROW_GAP;
     let column_gap = grid::COLUMN_GAP;
-    let h_padding = grid::H_PADDING;
-    let card_height = geometry.art_height() + geometry.chrome;
+    let art_height = geometry.art_height();
+    let card_height = art_height + geometry.chrome;
     let total_height = window.total_height;
     let offset_y = window.offset_y;
+    let hit_floor = shell::HIT_FLOOR;
 
     rsx! {
         if warning_count > 0 {
             div {
-                style: "margin:0 32px 12px;padding:10px 14px;border-radius:8px;background:#2a2420;color:#e0b090;font-size:var(--text-caption);",
+                style: "margin:16px {h_padding}px 0;padding:12px 16px;border-radius:12px;border:1px solid #5a4a2a;background:var(--raised);color:var(--warning);font-size:var(--text-caption);line-height:1.4;",
                 {t("library.scan_warnings").replace("{count}", &warning_count.to_string())}
             }
         }
 
         if metadata_warning_count > 0 {
             div {
-                style: "margin:0 32px 12px;padding:10px 14px;border-radius:8px;background:#1e2430;color:#9ab0d8;font-size:var(--text-caption);display:flex;flex-direction:column;gap:4px;",
+                style: "margin:16px {h_padding}px 0;padding:12px 16px;border-radius:12px;border:1px solid #2a3a56;background:var(--raised);color:#9ab0d8;font-size:var(--text-caption);line-height:1.4;display:flex;flex-direction:column;gap:4px;",
                 for note in metadata_notes.iter().take(2) {
                     span { "{note}" }
                 }
@@ -1876,47 +2452,141 @@ fn LibraryGrid(props: LibraryGridProps) -> Element {
             }
         }
 
-        if !has_games {
+        div {
+            style: "display:flex;flex-direction:column;flex:1;min-height:0;",
+
+            // The Penpot Library toolbar: page title and live summary on the
+            // left, the search pill on the right, then the filter chips on the
+            // left and the sort pill on the right. The toolbar sits above the
+            // scroll area in both shells so the two cannot drift.
             div {
-                style: "flex:1;padding:48px 32px;color:var(--text-muted);",
-                {t("library.empty")}
-            }
-        } else {
-            // The chip row sits above the grid in both shells, so the two shells
-            // cannot drift. It wraps onto more lines on a narrow window.
-            div {
-                style: "display:flex;flex-direction:column;flex:1;min-height:0;",
+                style: "display:flex;flex-direction:column;gap:16px;flex:none;padding:32px {h_padding}px 24px;box-sizing:border-box;",
 
                 div {
-                    style: "display:grid;grid-template-columns:repeat({chip_columns},minmax(0,1fr));gap:8px;padding:0 32px 12px;",
-                    for (index, chip) in chip_row.chips().iter().enumerate() {
-                        {
-                            let chip = *chip;
-                            let label = chip.label(&filter_snapshot);
-                            let active = chip.is_active(&filter_snapshot);
-                            let ring = focus::ring_style(focused_id == Some(index));
-                            let style = chip_style(active);
-                            let mut session = session;
-                            rsx! {
-                                button {
-                                    key: "chip-{index}",
-                                    onclick: move |_| {
-                                        chip.toggle(session.write().filter_mut());
-                                    },
-                                    style: "{style}{ring}",
-                                    "{label}"
+                    style: "display:flex;align-items:flex-end;justify-content:space-between;gap:24px;flex-wrap:wrap;",
+                    div {
+                        style: "display:flex;flex-direction:column;gap:4px;min-width:0;",
+                        h1 {
+                            style: "margin:0;font-family:var(--font-display);font-size:var(--text-title);font-weight:600;line-height:1.1;letter-spacing:-0.8px;color:var(--text);",
+                            {t("nav.library")}
+                        }
+                        span {
+                            style: "font-family:var(--font-body);font-size:var(--text-body);font-weight:500;line-height:1.4;color:var(--text-muted);",
+                            "{library_summary}"
+                        }
+                    }
+                    if !console {
+                        div {
+                            style: "display:flex;align-items:center;gap:12px;box-sizing:border-box;width:320px;max-width:100%;padding:10px 16px;border:1px solid var(--border);border-radius:999px;background:var(--card);color:var(--text-muted);",
+                            svg {
+                                width: "18",
+                                height: "18",
+                                view_box: "0 0 18 18",
+                                fill: "none",
+                                "aria-hidden": "true",
+                                style: "flex:none;display:block;",
+                                circle {
+                                    cx: "8",
+                                    cy: "8",
+                                    r: "5",
+                                    stroke: "#9a93a3",
+                                    stroke_width: "2",
                                 }
+                                path {
+                                    d: "M11.6 11.6 L15 15",
+                                    stroke: "#9a93a3",
+                                    stroke_width: "2",
+                                    stroke_linecap: "round",
+                                }
+                            }
+                            input {
+                                placeholder: t("osk.search_library"),
+                                "aria-label": t("osk.search_library"),
+                                value: "{query}",
+                                oninput: move |event| {
+                                    session.write().filter_mut().query = event.value();
+                                },
+                                onfocus: move |_| session.write().set_text_focused(true),
+                                onblur: move |_| session.write().set_text_focused(false),
+                                style: "flex:1;min-width:0;padding:0;border:none;outline:none;background:transparent;color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:500;line-height:1.3;caret-color:var(--accent);",
                             }
                         }
                     }
                 }
 
-                if window.is_empty() {
+                if has_games {
                     div {
-                        style: "flex:1;padding:48px 32px;color:var(--text-muted);",
-                        "{empty_message}"
+                        style: "display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;",
+                        div {
+                            style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;",
+                            // The "All" pill is the neutral filter: it clears a
+                            // narrowing filter when clicked and reads active when
+                            // nothing narrows the grid. It sits before the model
+                            // chips without shifting their focus ids.
+                            button {
+                                onclick: move |_| {
+                                    let narrows = session.read().filter().narrows();
+                                    if narrows {
+                                        session.write().clear_filter();
+                                    }
+                                },
+                                style: "{all_style}",
+                                {t("penpot.library.all")}
+                            }
+                            for (index, chip) in chip_row.chips().iter().enumerate() {
+                                if *chip != filter::Chip::Sort {
+                                    {
+                                        let chip = *chip;
+                                        let label = chip.label(&filter_snapshot);
+                                        let active = chip.is_active(&filter_snapshot);
+                                        let ring = library_chip_ring_style(focused_id == Some(index), active);
+                                        let style = chip_style(active);
+                                        let mut session = session;
+                                        rsx! {
+                                            button {
+                                                key: "chip-{index}",
+                                                onclick: move |_| {
+                                                    chip.toggle(session.write().filter_mut());
+                                                },
+                                                style: "{style}{ring}",
+                                                "{label}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if sort_index.is_some() {
+                            button {
+                                onclick: move |_| {
+                                    filter::Chip::Sort.toggle(session.write().filter_mut());
+                                },
+                                style: "display:inline-flex;align-items:center;gap:8px;box-sizing:border-box;padding:7px 16px;border:1px solid var(--border);border-radius:999px;background:transparent;font-family:var(--font-body);font-size:var(--text-caption);line-height:1.3;color:var(--text-muted);cursor:pointer;white-space:nowrap;flex:none;margin-left:auto;{sort_ring}{hit_floor}",
+                                span {
+                                    style: "font-weight:500;",
+                                    {t("filter.sort")}
+                                }
+                                span {
+                                    style: "font-weight:600;color:var(--text);",
+                                    "{sort_value}"
+                                }
+                            }
+                        }
                     }
-                } else {
+                }
+            }
+
+            if !has_games {
+                div {
+                    style: "margin:0 {h_padding}px 32px;padding:32px;border-radius:16px;border:1px solid var(--border);background:var(--card);color:var(--text-muted);font-size:var(--text-body);line-height:1.45;",
+                    {t("library.empty")}
+                }
+            } else if window.is_empty() {
+                div {
+                    style: "margin:0 {h_padding}px 32px;padding:32px;border-radius:16px;border:1px solid var(--border);background:var(--card);color:var(--text-muted);font-size:var(--text-body);line-height:1.45;",
+                    "{empty_message}"
+                }
+            } else {
                     // The scroll viewport fills the rest of the wrapper; the page
                     // itself never scrolls, so `onscroll` reports this offset.
                     div {
@@ -1954,7 +2624,7 @@ fn LibraryGrid(props: LibraryGridProps) -> Element {
                     style: "position:relative;height:{total_height}px;",
 
                     div {
-                        style: "position:absolute;left:0;right:0;top:{offset_y}px;display:grid;grid-template-columns:repeat({columns},minmax(0,1fr));gap:{row_gap}px {column_gap}px;padding:0 {h_padding}px;",
+                        style: "position:absolute;left:0;right:0;top:{offset_y}px;display:grid;grid-template-columns:repeat({columns},minmax(0,1fr));gap:{row_gap}px {column_gap}px;padding:0 {h_padding}px;box-sizing:border-box;",
 
                         for (offset, entry) in visible.iter().enumerate() {
                             {
@@ -1963,7 +2633,7 @@ fn LibraryGrid(props: LibraryGridProps) -> Element {
                                 let card_index = window.item_start + offset;
                                 let focus_id = chip_row.tile_id(card_index).get() as usize;
                                 let focused = screen_focus.index() == Some(focus_id);
-                                let ring = focus::ring_style(focused);
+                                let card_ring = library_card_ring_style(focused);
                                 let app_id = entry.app_id().to_string();
                                 let title = entry.title().to_string();
                                 let game_id = entry.game.id.clone();
@@ -1987,13 +2657,38 @@ fn LibraryGrid(props: LibraryGridProps) -> Element {
                                     .map(|first| first.to_uppercase().to_string())
                                     .unwrap_or_default();
                                 let playtime = entry.playtime();
-                                let meta = entry.meta_line();
                                 let status = entry.status_label().unwrap_or_default();
-                                // The console tile names its store and its
-                                // install/update state explicitly; the desktop
-                                // card keeps them inside the meta line.
+                                let console_status = console && !status.is_empty();
+                                // The card's first line is the Penpot
+                                // "Steam · Installed" fact, derived from the
+                                // same store/install state the console tile and
+                                // the action button read.
                                 let store_label = crate::home::store_label(entry.store());
                                 let install_status = entry.install_status();
+                                let is_update = entry.update_available();
+                                let status_meta = format!(
+                                    "{store_label} · {}",
+                                    if is_update {
+                                        t("penpot.library.update_ready")
+                                    } else {
+                                        install_status
+                                    }
+                                );
+                                let meta_color = if is_update {
+                                    "var(--text)"
+                                } else {
+                                    "var(--text-muted)"
+                                };
+                                // Keep the full existing meta fact (appid,
+                                // size, playtime) on the line's tooltip.
+                                let full_meta = entry.meta_line();
+                                let played_line = match entry.game.last_played {
+                                    Some(at) => t("penpot.library.played").replace(
+                                        "{when}",
+                                        &crate::format::last_played(at, now),
+                                    ),
+                                    None => t("penpot.library.never_played").to_string(),
+                                };
                                 let can_play = entry.can_play();
                                 // Steam launches through its own client; every
                                 // other store goes through the umu hand-off,
@@ -2024,8 +2719,14 @@ fn LibraryGrid(props: LibraryGridProps) -> Element {
                                 } else {
                                     install_ready
                                 };
+                                let install_bg = if is_update {
+                                    "var(--accent)"
+                                } else {
+                                    "var(--sticker)"
+                                };
                                 let install_libraries = libraries.clone();
                                 let open_id = game_id.clone();
+                                let details_id = game_id.clone();
 
                                 rsx! {
                                     div {
@@ -2034,120 +2735,158 @@ fn LibraryGrid(props: LibraryGridProps) -> Element {
                                             screen_focus.set(Some(focus_id));
                                             session.write().open_detail(open_id.clone(), View::Library);
                                         },
-                                        style: "display:flex;flex-direction:column;gap:6px;padding:14px;box-sizing:border-box;height:{card_height}px;overflow:hidden;border-radius:12px;background:#1e1e28;border:1px solid #2c2c38;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{ring}",
+                                        style: "display:flex;flex-direction:column;box-sizing:border-box;height:{card_height}px;overflow:hidden;border-radius:16px;background:var(--card);border:1px solid var(--border);font-family:var(--font-body);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{card_ring}",
 
                                         if let Some(url) = art_url {
                                             img {
                                                 src: "{url}",
                                                 alt: "",
-                                                style: "width:100%;aspect-ratio:231/87;object-fit:cover;border-radius:8px;display:block;background:#2c2c38;",
+                                                draggable: "false",
+                                                style: "width:100%;height:{art_height}px;flex:none;object-fit:cover;display:block;background:var(--raised);",
                                             }
                                         } else {
                                             div {
-                                                style: "width:100%;aspect-ratio:231/87;border-radius:8px;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#26263a,#191922);color:#414158;font-size:26px;font-weight:600;",
+                                                style: "width:100%;height:{art_height}px;flex:none;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#262632,#1a1a22);color:#5a5a68;font-size:26px;font-weight:600;",
                                                 "{initial}"
                                             }
                                         }
 
                                         div {
-                                            style: "font-size:var(--text-body);font-weight:600;color:#ffffff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
-                                            title: "{title}",
-                                            "{title}"
-                                        }
+                                            style: "display:flex;flex-direction:column;flex:1;min-height:0;padding:16px;box-sizing:border-box;overflow:hidden;",
 
-                                        if console {
                                             div {
-                                                style: "display:flex;align-items:baseline;gap:10px;font-size:var(--text-micro);",
-                                                span {
-                                                    style: "color:var(--text-secondary);font-weight:600;",
-                                                    "{store_label}"
+                                                style: "display:flex;flex-direction:column;gap:4px;min-width:0;",
+                                                div {
+                                                    style: "font-size:var(--text-heading);font-weight:700;line-height:1.2;letter-spacing:-0.2px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+                                                    title: "{title}",
+                                                    "{title}"
                                                 }
-                                                span {
-                                                    style: "color:var(--warning);",
-                                                    "{install_status}"
+
+                                                if console {
+                                                    div {
+                                                        style: "display:flex;align-items:baseline;gap:10px;font-size:var(--text-micro);line-height:1.3;",
+                                                        span {
+                                                            style: "color:var(--text-secondary);font-weight:600;",
+                                                            "{store_label}"
+                                                        }
+                                                        span {
+                                                            style: "color:var(--warning);font-weight:600;",
+                                                            "{install_status}"
+                                                        }
+                                                    }
+                                                }
+
+                                                if console_status {
+                                                    div {
+                                                        style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--warning);line-height:1.3;",
+                                                        "{status}"
+                                                    }
+                                                }
+
+                                                if console {
+                                                    div {
+                                                        style: "font-size:var(--text-micro);line-height:1.3;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+                                                        title: "{full_meta}",
+                                                        "{full_meta}"
+                                                    }
+                                                } else {
+                                                    div {
+                                                        style: "font-size:var(--text-caption);line-height:1.3;font-weight:500;color:{meta_color};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+                                                        title: "{full_meta}",
+                                                        "{status_meta}"
+                                                    }
+                                                }
+
+                                                div {
+                                                    style: "font-size:var(--text-caption);line-height:1.3;font-weight:500;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+                                                    "{played_line}"
                                                 }
                                             }
-                                        }
 
-                                        if !status.is_empty() {
                                             div {
-                                                style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--warning);",
-                                                "{status}"
-                                            }
-                                        }
+                                                style: "display:flex;align-items:center;gap:12px;margin-top:auto;padding-top:12px;min-height:34px;box-sizing:border-box;",
 
-                                        div {
-                                            style: "font-size:var(--text-micro);color:var(--text-muted);",
-                                            "{meta}"
-                                        }
+                                                div {
+                                                    style: "display:flex;align-items:center;gap:8px;flex:1 1 auto;min-width:0;",
 
-                                        div {
-                                            style: "display:flex;gap:8px;margin-top:auto;padding-top:8px;",
+                                                    if let Some(label) = playing {
+                                                        span {
+                                                            style: "display:inline-flex;align-items:center;box-sizing:border-box;padding:7px 14px;border-radius:999px;border:1px solid var(--border);background:var(--raised);color:var(--success);font-size:var(--text-caption);font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;",
+                                                            "{label}"
+                                                        }
+                                                    } else if show_play {
+                                                        button {
+                                                            disabled: !can_play,
+                                                            onclick: move |event| {
+                                                                // The card itself opens the detail
+                                                                // page; the buttons only do their own
+                                                                // action.
+                                                                event.stop_propagation();
+                                                                launch_start::start_play(
+                                                                    &play_game,
+                                                                    playtime,
+                                                                    play,
+                                                                    play_events,
+                                                                    notice,
+                                                                    play_db.clone(),
+                                                                );
+                                                            },
+                                                            style: button_style(can_play, "var(--accent)", "var(--bg)"),
+                                                            {t("action.play")}
+                                                        }
+                                                    }
 
-                                            if let Some(label) = playing {
-                                                span {
-                                                    style: "flex:1;align-self:center;font-size:var(--text-micro);color:var(--success);",
-                                                    "{label}"
+                                                    if let Some(label) = queued {
+                                                        span {
+                                                            style: "display:inline-flex;align-items:center;box-sizing:border-box;padding:7px 14px;border-radius:999px;border:1px solid var(--border);background:var(--raised);color:var(--accent);font-size:var(--text-caption);font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;",
+                                                            "{label}"
+                                                        }
+                                                    } else if offers_install {
+                                                        button {
+                                                            disabled: !install_enabled,
+                                                            onclick: move |event| {
+                                                                // The card itself opens the detail
+                                                                // page; the buttons only do their own
+                                                                // action.
+                                                                event.stop_propagation();
+                                                                launch_start::start_install(
+                                                                    &install_game,
+                                                                    installs,
+                                                                    install_events,
+                                                                    events,
+                                                                    board,
+                                                                    &install_libraries,
+                                                                    notice,
+                                                                    session,
+                                                                    install_db.clone(),
+                                                                );
+                                                            },
+                                                            style: button_style(install_enabled, install_bg, "var(--bg)"),
+                                                            "{install_label}"
+                                                        }
+                                                    } else if tracked {
+                                                        span {
+                                                            style: "display:inline-flex;align-items:center;box-sizing:border-box;padding:7px 14px;border-radius:999px;border:1px solid var(--border);background:var(--raised);color:var(--accent);font-size:var(--text-caption);font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;",
+                                                            {t("library.in_downloads")}
+                                                        }
+                                                    } else if !show_play {
+                                                        span {
+                                                            style: "display:inline-flex;align-items:center;box-sizing:border-box;padding:7px 14px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text-muted);font-size:var(--text-caption);font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;",
+                                                            "{card_label}"
+                                                        }
+                                                    }
                                                 }
-                                            } else if show_play {
+
                                                 button {
-                                                    disabled: !can_play,
                                                     onclick: move |event| {
-                                                        // The card itself opens the detail
-                                                        // page; the buttons only do their own
-                                                        // action.
+                                                        // The card itself opens the detail page;
+                                                        // this is the explicit Details affordance.
                                                         event.stop_propagation();
-                                                        launch_start::start_play(
-                                                            &play_game,
-                                                            playtime,
-                                                            play,
-                                                            play_events,
-                                                            notice,
-                                                            play_db.clone(),
-                                                        );
+                                                        screen_focus.set(Some(focus_id));
+                                                        session.write().open_detail(details_id.clone(), View::Library);
                                                     },
-                                                    style: button_style(can_play, "#2e3a56", "#ffffff"),
-                                                    {t("action.play")}
-                                                }
-                                            }
-
-                                            if let Some(label) = queued {
-                                                span {
-                                                    style: "flex:1;align-self:center;font-size:var(--text-micro);color:var(--accent);",
-                                                    "{label}"
-                                                }
-                                            } else if offers_install {
-                                                button {
-                                                    disabled: !install_enabled,
-                                                    onclick: move |event| {
-                                                        // The card itself opens the detail
-                                                        // page; the buttons only do their own
-                                                        // action.
-                                                        event.stop_propagation();
-                                                        launch_start::start_install(
-                                                            &install_game,
-                                                            installs,
-                                                            install_events,
-                                                            events,
-                                                            board,
-                                                            &install_libraries,
-                                                            notice,
-                                                            session,
-                                                            install_db.clone(),
-                                                        );
-                                                    },
-                                                    style: button_style(install_enabled, "#243024", "#d8e8d0"),
-                                                    "{install_label}"
-                                                }
-                                            } else if tracked {
-                                                span {
-                                                    style: "flex:1;align-self:center;font-size:var(--text-micro);color:var(--accent);",
-                                                    {t("library.in_downloads")}
-                                                }
-                                            } else if !show_play {
-                                                span {
-                                                    style: "flex:1;align-self:center;font-size:var(--text-micro);color:var(--text-muted);",
-                                                    "{card_label}"
+                                                    style: "margin-left:auto;flex:none;box-sizing:border-box;padding:8px 4px;border:none;border-radius:999px;background:transparent;color:var(--text-muted);font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.3;cursor:pointer;white-space:nowrap;{hit_floor}",
+                                                    {t("action.details")}
                                                 }
                                             }
                                         }
@@ -2158,9 +2897,8 @@ fn LibraryGrid(props: LibraryGridProps) -> Element {
                     }
                 }
             }
-                }
-            }
         }
+    }
 
         // The on-screen keyboard is an overlay, so it sits outside the scroll
         // container: the grid behind it never scrolls while typing.
@@ -2585,38 +3323,86 @@ pub(crate) fn dispatch_action(
     let _ = channel.send(action);
 }
 
-/// Filter chip style. An active chip reads like the active nav pill; an
-/// inactive one is the plain card. The hit floor keeps it pad-reachable.
+/// The Penpot focus ring for the Library toolbar pills (chips and Sort).
+///
+/// Both values name `border-color` and `box-shadow` because Dioxus's style
+/// setter keeps inline properties a new style string omits; the pink ring
+/// matches the focused/selected card and stays visible for keyboard and pad
+/// navigation without shifting layout.
+const LIBRARY_FOCUS_RING: &str = "border-color:var(--accent);box-shadow:0 0 0 2px var(--accent);";
+const LIBRARY_RING_OFF: &str = "border-color:var(--border);box-shadow:none;";
+
+/// Inline focus ring for a Library chip or pill.
+fn library_ring_style(focused: bool) -> &'static str {
+    if focused {
+        LIBRARY_FOCUS_RING
+    } else {
+        LIBRARY_RING_OFF
+    }
+}
+
+/// The chip ring keeps an active cream pill borderless when unfocused so it
+/// reads as a filled pill, while a focused chip still shows the pink ring.
+fn library_chip_ring_style(focused: bool, active: bool) -> &'static str {
+    if focused {
+        LIBRARY_FOCUS_RING
+    } else if active {
+        "border-color:transparent;box-shadow:none;"
+    } else {
+        LIBRARY_RING_OFF
+    }
+}
+
+/// The focused card wears Penpot's pink selected border and raised surface;
+/// the unfocused value names the same properties so a ring always clears.
+fn library_card_ring_style(focused: bool) -> &'static str {
+    if focused {
+        "border-color:var(--accent);box-shadow:inset 0 0 0 2px var(--accent);background:var(--raised);"
+    } else {
+        "border-color:var(--border);box-shadow:none;background:var(--card);"
+    }
+}
+
+/// Filter chip style: the Penpot pill — an active chip is a cream sticker pill
+/// with dark ink, an inactive one is transparent with a hairline border and
+/// muted text. The hit floor keeps it pad-reachable in the console shell.
 fn chip_style(active: bool) -> String {
-    shell::pill_style(
-        active,
-        "calc(5px * var(--ui-scale, 1)) calc(12px * var(--ui-scale, 1))",
-        "cursor:pointer;text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
-        shell::PILL_INACTIVE,
+    let colors = if active {
+        "background:var(--sticker);color:var(--bg);"
+    } else {
+        "background:transparent;color:var(--text-muted);"
+    };
+    format!(
+        "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:7px 16px;border:1px solid transparent;border-radius:999px;{colors}font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.3;cursor:pointer;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;{}",
+        shell::HIT_FLOOR
     )
 }
 
 fn nav_style(active: bool) -> String {
-    // The type is the shell's caption token, so the console shell's navigation
-    // reads from a couch without a second navigation rule.
-    shell::pill_style(
-        active,
-        "calc(6px * var(--ui-scale, 1)) calc(14px * var(--ui-scale, 1))",
-        "cursor:pointer;",
-        shell::PILL_INACTIVE,
+    // The Penpot header pills: the active destination is a cream sticker pill
+    // with dark ink; the rest are quiet muted labels on transparent chrome.
+    let colors = if active {
+        shell::PILL_ACTIVE
+    } else {
+        "border:1px solid transparent;background:transparent;color:var(--text-muted);"
+    };
+    format!(
+        "padding:8px 16px;border-radius:999px;{colors}font-family:var(--font-body);font-size:var(--text-caption);line-height:1.3;white-space:nowrap;cursor:pointer;{}",
+        shell::HIT_FLOOR
     )
 }
 
-/// Card action button. A disabled action must look disabled: the grid relies on
-/// it to show "Steam is busy" without a separate widget.
+/// Card action pill. A disabled action must look disabled: the grid relies on
+/// it to show "Steam is busy" without a separate widget. The enabled branch
+/// takes the state's fill (pink Play/Update, cream Install) and dark ink.
 fn button_style(enabled: bool, background: &str, color: &str) -> String {
     if enabled {
         format!(
-            "flex:1;padding:8px 0;border-radius:8px;border:1px solid #3a3a4c;background:{background};color:{color};font-size:var(--text-body);cursor:pointer;{}",
+            "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:7px 20px;border-radius:999px;border:1px solid transparent;background:{background};color:{color};font-family:var(--font-body);font-size:var(--text-caption);font-weight:700;line-height:1.3;white-space:nowrap;cursor:pointer;{}",
             shell::HIT_FLOOR
         )
     } else {
-        "flex:1;padding:8px 0;border-radius:8px;border:1px solid #26262f;background:#1a1a22;color:var(--text-disabled);font-size:var(--text-body);cursor:default;"
+        "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:7px 20px;border-radius:999px;border:1px solid var(--border);background:var(--raised);color:var(--text-disabled);font-family:var(--font-body);font-size:var(--text-caption);font-weight:700;line-height:1.3;white-space:nowrap;cursor:default;"
             .to_string()
     }
 }

@@ -156,16 +156,16 @@ impl DesignTokens {
     pub fn for_shell(shell: Shell, display: &DisplayConfig) -> Self {
         let base = match shell {
             Shell::Desktop => TypeScale {
-                title: 28.0,
-                heading: 16.0,
-                body: 14.0,
-                caption: 12.0,
-                micro: 11.0,
+                title: 48.0,
+                heading: 24.0,
+                body: 16.0,
+                caption: 14.0,
+                micro: 12.0,
             },
             Shell::Console => TypeScale {
-                title: 40.0,
-                heading: 26.0,
-                body: 20.0,
+                title: 56.0,
+                heading: 32.0,
+                body: 22.0,
                 caption: 18.0,
                 micro: 18.0,
             },
@@ -205,18 +205,39 @@ impl DesignTokens {
 /// The names are the roles; `Rgb::hex` turns them back into CSS. Changing a
 /// value here changes every screen that uses the variable, and the contrast
 /// test fails if a pair drops below AA.
-pub const BACKGROUND: Rgb = Rgb::new(0x14, 0x14, 0x1c);
+/// The app's warm near-black backdrop (Penpot `color.bg.default`).
+pub const BACKGROUND: Rgb = Rgb::new(0x11, 0x0f, 0x16);
 pub const CONSOLE_BACKGROUND: Rgb = Rgb::new(0x0b, 0x0b, 0x10);
+/// A card or panel surface (Penpot `color.bg.surface`).
 pub const CARD: Rgb = Rgb::new(0x1e, 0x1e, 0x28);
+/// A raised surface / hairline border (Penpot `color.bg.raised`).
+pub const RAISED: Rgb = Rgb::new(0x26, 0x26, 0x32);
+/// The startup splash's warm near-black backdrop (Penpot `color.bg.default`).
+pub const SPLASH_BACKGROUND: Rgb = BACKGROUND;
+/// The sticker badge's cream surface (Penpot `color.brand.sticker`).
+pub const BRAND_STICKER: Rgb = Rgb::new(0xfc, 0xf8, 0xf4);
+/// The brand's light accent pink — primary fills and labels
+/// (Penpot `color.brand.accent`).
+pub const ACCENT: Rgb = Rgb::new(0xfd, 0x8b, 0xa4);
+/// The deeper accent pink sampled from the mascot art
+/// (Penpot `color.brand.accent-strong`).
+pub const ACCENT_STRONG: Rgb = Rgb::new(0xf7, 0x8f, 0x9f);
+/// The splash's accent pink — the badge ring, progress fill and heart knob
+/// (Penpot `color.brand.accent`).
+pub const SPLASH_ACCENT: Rgb = ACCENT;
+/// The splash's muted status text (Penpot `color.text.muted`).
+pub const SPLASH_TEXT_MUTED: Rgb = TEXT_MUTED;
+/// The mascot's fur tan (Penpot `color.brand.fur`).
+pub const BRAND_FUR: Rgb = Rgb::new(0xd9, 0xa1, 0x7e);
+/// The mascot's controller slate (Penpot `color.brand.controller`).
+pub const BRAND_CONTROLLER: Rgb = Rgb::new(0xa2, 0xbb, 0xc3);
+/// The mascot's cocoa outline (Penpot `color.brand.outline`).
+pub const BRAND_OUTLINE: Rgb = Rgb::new(0x44, 0x31, 0x26);
 pub const TEXT: Rgb = Rgb::new(0xe8, 0xe8, 0xee);
 pub const TEXT_SECONDARY: Rgb = Rgb::new(0xc8, 0xc8, 0xd4);
-/// The old muted grey (#78788a) failed AA on both backgrounds; this is the
-/// nearest value that passes 4.5:1 on the card.
-pub const TEXT_MUTED: Rgb = Rgb::new(0x9a, 0x9a, 0xac);
+/// Muted text (Penpot `color.text.muted`); clears AA on every surface.
+pub const TEXT_MUTED: Rgb = Rgb::new(0x9a, 0x93, 0xa3);
 pub const TEXT_DISABLED: Rgb = Rgb::new(0x5a, 0x5a, 0x68);
-/// The logo's accent pink (`#f78f9f`), sampled from the mascot art. It replaces
-/// the old steel blue and still clears 4.5:1 on the card (see the contrast test).
-pub const ACCENT: Rgb = Rgb::new(0xf7, 0x8f, 0x9f);
 pub const WARNING: Rgb = Rgb::new(0xd8, 0xb0, 0x70);
 pub const DANGER: Rgb = Rgb::new(0xe8, 0xa0, 0xa0);
 pub const SUCCESS: Rgb = Rgb::new(0xb8, 0xdc, 0xc4);
@@ -232,6 +253,7 @@ mod tests {
         vec![
             ("primary on desktop background", TEXT, BACKGROUND),
             ("primary on console background", TEXT, CONSOLE_BACKGROUND),
+            ("primary on the splash background", TEXT, SPLASH_BACKGROUND),
             ("primary on a card", TEXT, CARD),
             ("secondary on a card", TEXT_SECONDARY, CARD),
             ("muted on desktop background", TEXT_MUTED, BACKGROUND),
@@ -240,8 +262,34 @@ mod tests {
                 TEXT_MUTED,
                 CONSOLE_BACKGROUND,
             ),
+            (
+                "muted on the splash background",
+                TEXT_MUTED,
+                SPLASH_BACKGROUND,
+            ),
+            (
+                "splash status on the splash background",
+                SPLASH_TEXT_MUTED,
+                SPLASH_BACKGROUND,
+            ),
             ("muted on a card", TEXT_MUTED, CARD),
+            ("muted on a raised surface", TEXT_MUTED, RAISED),
+            ("primary on a raised surface", TEXT, RAISED),
+            ("muted on the sticker surface", BACKGROUND, BRAND_STICKER),
             ("accent on a card", ACCENT, CARD),
+            ("accent on a raised surface", ACCENT, RAISED),
+            ("accent-strong on a card", ACCENT_STRONG, CARD),
+            ("accent on the splash background", ACCENT, SPLASH_BACKGROUND),
+            (
+                "splash accent on the splash background",
+                SPLASH_ACCENT,
+                SPLASH_BACKGROUND,
+            ),
+            (
+                "splash accent fill on the progress track",
+                SPLASH_ACCENT,
+                RAISED,
+            ),
             ("warning on a card", WARNING, CARD),
             (
                 "danger on the notice background",
@@ -257,10 +305,22 @@ mod tests {
     }
 
     #[test]
-    fn the_accent_is_the_logo_pink() {
-        // The mascot's accent pink, sampled from the art. Kept as a literal so
-        // changing the brand colour without re-checking AA is a red test.
-        assert_eq!(ACCENT.hex(), "#f78f9f");
+    fn the_accent_is_the_brand_pink() {
+        // The Penpot brand accents. Kept as literals so changing a brand colour
+        // without re-checking AA is a red test.
+        assert_eq!(ACCENT.hex(), "#fd8ba4");
+        assert_eq!(ACCENT_STRONG.hex(), "#f78f9f");
+    }
+
+    #[test]
+    fn the_splash_palette_matches_the_design_tokens() {
+        // The splash tokens from the Penpot design file; kept as literals so a
+        // drift from the approved design is a red test.
+        assert_eq!(SPLASH_BACKGROUND.hex(), "#110f16");
+        assert_eq!(BRAND_STICKER.hex(), "#fcf8f4");
+        assert_eq!(RAISED.hex(), "#262632");
+        assert_eq!(SPLASH_ACCENT.hex(), "#fd8ba4");
+        assert_eq!(SPLASH_TEXT_MUTED.hex(), "#9a93a3");
     }
 
     #[test]
@@ -322,7 +382,7 @@ mod tests {
             ..DisplayConfig::default()
         };
         let tokens = DesignTokens::for_shell(Shell::Console, &display);
-        assert!((tokens.type_scale.body - 30.0).abs() < 1e-6);
+        assert!((tokens.type_scale.body - 33.0).abs() < 1e-6);
         assert!((tokens.type_scale.micro - 27.0).abs() < 1e-6);
     }
 
@@ -366,7 +426,24 @@ mod tests {
 
     #[test]
     fn the_palette_round_trips_through_hex() {
-        for colour in [BACKGROUND, CARD, TEXT, ACCENT, WARNING, DANGER, SUCCESS] {
+        for colour in [
+            BACKGROUND,
+            SPLASH_BACKGROUND,
+            BRAND_STICKER,
+            RAISED,
+            SPLASH_ACCENT,
+            SPLASH_TEXT_MUTED,
+            BRAND_FUR,
+            BRAND_CONTROLLER,
+            BRAND_OUTLINE,
+            CARD,
+            TEXT,
+            ACCENT,
+            ACCENT_STRONG,
+            WARNING,
+            DANGER,
+            SUCCESS,
+        ] {
             let hex = colour.hex();
             assert_eq!(Rgb::from_hex(&hex), Some(colour));
         }

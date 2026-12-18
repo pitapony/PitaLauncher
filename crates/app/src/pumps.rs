@@ -586,7 +586,8 @@ pub(crate) fn bootstrap(
     mut db_state: Signal<Option<pitagames_db::Db>>,
     mut account_state: Signal<Option<crate::steam_account::Account>>,
     mut metadata_queue: Signal<Option<crate::MetadataQueue>>,
-    mut art_state: Signal<Option<std::sync::Arc<crate::art::ArtContext>>>,
+    art_error: Option<String>,
+    art_state: Signal<Option<std::sync::Arc<art::ArtContext>>>,
     mut events: Signal<Option<UnboundedSender<DownloadEvent>>>,
     mut install_events: Signal<Option<UnboundedSender<InstallEvent>>>,
     mut play_events: Signal<Option<UnboundedSender<PlayEvent>>>,
@@ -597,8 +598,12 @@ pub(crate) fn bootstrap(
     use_future(move || {
         let channel = channel.clone();
         let play_channel = play_channel.clone();
+        let art_error = art_error.clone();
         async move {
             let mut library = Library::load();
+            if let Some(error) = art_error {
+                library.metadata_warnings.push(error);
+            }
             let mut metadata_db = None;
             let mut owned_stale = false;
             // Read-only and fast; the detail page needs it as soon as a game opens.
@@ -696,18 +701,11 @@ pub(crate) fn bootstrap(
             );
             library.metadata_pending = !metadata_targets.is_empty();
 
-            // Art is decorative: if the cache, server or HTTP client cannot start,
-            // the library still renders with placeholders.
-            let art_context = match art::ArtContext::start().await {
-                Ok(context) => {
-                    art_state.set(Some(context.clone()));
-                    Some(context)
-                }
-                Err(error) => {
-                    library.metadata_warnings.push(error);
-                    None
-                }
-            };
+            // The art pipeline was started before the window so the splash's
+            // mascot URL is on the first frame; reuse that context. If it
+            // failed, the warning was recorded above and the library renders
+            // with placeholders.
+            let art_context = art_state.read().clone();
 
             // Publish the channels before the library: once the grid is on screen,
             // every button must find a sender.

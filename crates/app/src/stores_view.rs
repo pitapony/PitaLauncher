@@ -10,6 +10,13 @@
 //! terminal panel and lets the person paste the one line it asks for. Nothing on
 //! this screen types an account password or holds a token — the CLI does that,
 //! and this is only the PTY in front of it.
+//!
+//! The layout follows the Penpot "Stores" board: a full-width intro row (page
+//! title and the three workspace actions), then a two-column workspace — the
+//! store list on the left and the pinned "Store support" card on the right.
+//! The controller/keyboard focus graph keeps its original cell order: the three
+//! top actions, the Install store support button (now in the right card), then
+//! one cell per store row.
 
 use std::thread;
 
@@ -96,6 +103,86 @@ fn start_sync(sender: UnboundedSender<SyncReply>) {
     }
 }
 
+/// One row in the Store support card: a pinned tool, its role and whether the
+/// launcher can run it right now.
+#[derive(Clone, PartialEq)]
+struct PinnedToolRow {
+    /// The registry name (`legendary`, `nile`, `gogdl`).
+    tool: String,
+    /// The program name and pinned version as the user reads them.
+    program: String,
+    /// The pinned release tag.
+    tag: String,
+    /// Either the exact pinned copy is on disk under `tools/`, or the status
+    /// probe found the program on `PATH`.
+    installed: bool,
+    /// The store role line ("Epic's client").
+    role: &'static str,
+    /// An optional extra note under the role.
+    note: Option<&'static str>,
+}
+
+/// Snapshot the pinned store tools, in the order the support card shows them
+/// (legendary, gogdl, nile, then any user-added pin).
+///
+/// The registry is the shipped pin file with the user override merged over it;
+/// a malformed user override falls back to the shipped pins so the card still
+/// lists the tools the Install button manages. A tool counts as installed when
+/// its managed copy is on disk or when the latest store probe resolved the
+/// program on `PATH`.
+fn pinned_tool_rows(reports: Option<&[StoreStatusReport]>) -> Vec<PinnedToolRow> {
+    let registry = store_tools::Registry::effective(store_tools::default_user_path().as_deref())
+        .unwrap_or_else(|_| store_tools::Registry::shipped());
+    let states = store_tools::default_dir()
+        .map(|dir| store_tools::status(&dir, &registry))
+        .unwrap_or_default();
+    let reports = reports.unwrap_or(&[]);
+    let mut rows: Vec<PinnedToolRow> = registry
+        .tools
+        .iter()
+        .map(|pin| {
+            let managed = states
+                .iter()
+                .any(|state| state.tool == pin.tool && state.installed);
+            let on_path = reports.iter().any(|report| {
+                report
+                    .tools
+                    .iter()
+                    .any(|tool| tool.program == pin.program && tool.is_ready())
+            });
+            let (role, note) = tool_role(&pin.tool);
+            PinnedToolRow {
+                tool: pin.tool.clone(),
+                program: pin.program.clone(),
+                tag: pin.tag.clone(),
+                installed: managed || on_path,
+                role,
+                note,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|row| match row.tool.as_str() {
+        "legendary" => 0,
+        "gogdl" => 1,
+        "nile" => 2,
+        _ => 3,
+    });
+    rows
+}
+
+/// The user-facing role and optional note for a pinned tool.
+fn tool_role(tool: &str) -> (&'static str, Option<&'static str>) {
+    match tool {
+        "legendary" => (t("penpot.stores.tool_legendary"), None),
+        "gogdl" => (t("penpot.stores.tool_gogdl"), None),
+        "nile" => (
+            t("penpot.stores.tool_nile"),
+            Some(t("penpot.stores.tool_nile_note")),
+        ),
+        _ => ("", None),
+    }
+}
+
 /// Props for the Stores screen.
 #[derive(Props, Clone, PartialEq)]
 pub struct StoresViewProps {
@@ -140,6 +227,10 @@ pub fn StoresView(props: StoresViewProps) -> Element {
     let tools_channel = use_hook(InstallChannel::new);
     let db_state = props.db;
     let mut library_state = props.library;
+
+    // The support card's pinned rows: recomputed when the probe answer changes,
+    // so a newly installed tool flips to `Installed` without a restart.
+    let tool_rows = use_memo(move || pinned_tool_rows(rows().as_deref()));
 
     // The drain future starts the first probe, then renders every reply.
     let drain_probes = probes.clone();
@@ -262,6 +353,7 @@ pub fn StoresView(props: StoresViewProps) -> Element {
     let sync_starter = syncs.clone();
 
     let loaded = rows();
+    let pinned_tools: Vec<PinnedToolRow> = (*tool_rows.read()).clone();
     let is_pending = pending();
     let show_counts = counts();
     let is_syncing = syncing();
@@ -395,190 +487,278 @@ pub fn StoresView(props: StoresViewProps) -> Element {
         .as_ref()
         .is_some_and(|state| state.status() == &InstallStatus::Failed);
     let install_notice = tools_notice();
+    let header_status = if is_syncing {
+        t("stores.syncing")
+    } else if is_pending {
+        t("stores.checking")
+    } else if loaded.is_some() {
+        t("penpot.stores.checked_just_now")
+    } else {
+        t("stores.checking")
+    };
 
     rsx! {
         div {
-            style: "position:relative;display:flex;flex-direction:column;gap:14px;padding:0 32px 40px;max-width:820px;",
+            style: "position:relative;display:flex;flex-direction:column;gap:24px;padding:24px calc(64px * var(--ui-scale, 1)) 40px;box-sizing:border-box;width:100%;",
 
+            // Intro row: page title + subtitle on the left, the three
+            // workspace actions on the right.
             div {
-                style: "display:flex;flex-direction:column;gap:6px;",
-                span {
-                    style: "font-size:var(--text-heading);font-weight:600;color:#ffffff;",
-                    {t("stores.title")}
-                }
-                span {
-                    style: "font-size:var(--text-caption);color:var(--text-muted);line-height:1.5;",
-                    {t("stores.description")}
-                }
-            }
-
-            div {
-                style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                button {
-                    disabled: is_pending,
-                    onclick: move |_| {
-                        pending.set(true);
-                        start_probe(refresh_probes.sender(), show_counts);
-                    },
-                    style: "{action_style(!is_pending)}{refresh_ring}",
-                    {t("action.refresh")}
-                }
-                button {
-                    disabled: is_pending,
-                    onclick: move |_| {
-                        let next = !show_counts;
-                        pending.set(true);
-                        start_probe(counts_probes.sender(), next);
-                    },
-                    style: "{action_style(!is_pending)}{counts_ring}",
-                    {if show_counts { t("stores.hide_counts") } else { t("stores.show_counts") }}
-                }
-                button {
-                    disabled: is_syncing,
-                    onclick: move |_| {
-                        syncing.set(true);
-                        sync_message.set(String::new());
-                        sync_problems.set(Vec::new());
-                        start_sync(sync_starter.sender());
-                    },
-                    style: "{action_style(!is_syncing)}{sync_ring}",
-                    {t("stores.sync")}
-                }
-                button {
-                    disabled: install_running,
-                    onclick: move |_| start_tools_install(tools_state, &install_channel_click, tools_notice),
-                    style: "{action_style(!install_running)}{install_ring}",
-                    {if install_running { t("stores.tools_installing") } else if install_failed { t("stores.tools_retry") } else { t("stores.tools_install") }}
-                }
-                if is_pending {
-                    span {
-                        style: "font-size:var(--text-micro);color:var(--accent);",
-                        {t("stores.checking")}
+                style: "display:flex;align-items:flex-end;justify-content:space-between;gap:24px;flex-wrap:wrap;",
+                div {
+                    style: "display:flex;flex-direction:column;gap:10px;min-width:0;flex:1 1 420px;",
+                    h1 {
+                        style: "margin:0;font-family:var(--font-display);font-size:var(--text-title);font-weight:600;line-height:1.1;letter-spacing:-0.6px;color:var(--text);",
+                        {t("stores.title")}
+                    }
+                    p {
+                        style: "margin:0;font-family:var(--font-body);font-size:var(--text-body);font-weight:500;line-height:1.5;color:var(--text-muted);",
+                        "title": t("stores.description"),
+                        {t("penpot.stores.description")}
                     }
                 }
-                if is_syncing {
-                    span {
-                        style: "font-size:var(--text-micro);color:var(--accent);",
-                        {t("stores.syncing")}
+                div {
+                    style: "display:flex;align-items:center;justify-content:flex-end;gap:12px;flex-wrap:wrap;",
+                    button {
+                        disabled: is_pending,
+                        onclick: move |_| {
+                            pending.set(true);
+                            start_probe(refresh_probes.sender(), show_counts);
+                        },
+                        style: "{outlined_pill(!is_pending)}{refresh_ring}",
+                        {t("action.refresh")}
+                    }
+                    button {
+                        disabled: is_pending,
+                        onclick: move |_| {
+                            let next = !show_counts;
+                            pending.set(true);
+                            start_probe(counts_probes.sender(), next);
+                        },
+                        style: "{outlined_pill(!is_pending)}{counts_ring}",
+                        {if show_counts { t("stores.hide_counts") } else { t("stores.show_counts") }}
+                    }
+                    button {
+                        disabled: is_syncing,
+                        onclick: move |_| {
+                            syncing.set(true);
+                            sync_message.set(String::new());
+                            sync_problems.set(Vec::new());
+                            start_sync(sync_starter.sender());
+                        },
+                        style: "{cream_pill(!is_syncing)}{sync_ring}",
+                        {t("stores.sync")}
                     }
                 }
             }
 
-            span {
-                style: "font-size:var(--text-micro);color:var(--text-muted);line-height:1.5;",
-                {t("stores.tools_hint")}
-            }
+            // Two-column workspace: the store list and the store support card.
+            div {
+                style: "display:flex;align-items:stretch;gap:32px;flex-wrap:wrap;",
 
-            if !install_notice.is_empty() {
+                // Left card: "Your stores".
                 div {
-                    style: "padding:8px 12px;border-radius:8px;background:#2a2420;color:#e0b090;font-size:var(--text-micro);overflow-wrap:anywhere;",
-                    "{install_notice}"
-                }
-            }
-
-            if let Some(install) = install_state {
-                div {
-                    style: "display:flex;flex-direction:column;gap:6px;padding:12px 14px;border-radius:10px;background:#1e1e28;border:1px solid #2c2c38;",
+                    style: "flex:2.4 1 560px;min-width:0;min-height:clamp(420px, 70vh, 740px);box-sizing:border-box;display:flex;flex-direction:column;gap:16px;padding:24px;border-radius:24px;background:var(--card);border:1px solid var(--border);",
                     div {
-                        style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap;",
-                        span {
-                            style: "font-size:var(--text-body);font-weight:600;color:#ffffff;",
-                            {t("stores.tools_title")}
+                        style: "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;",
+                        h2 {
+                            style: "margin:0;font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);",
+                            {t("penpot.stores.your_stores")}
                         }
-                        if let Some(tool) = install.current() {
+                        span {
+                            style: "font-size:var(--text-caption);font-weight:500;line-height:1.3;color:var(--text-muted);",
+                            "{header_status}"
+                        }
+                    }
+
+                    if !message.is_empty() {
+                        div {
+                            style: "display:flex;flex-direction:column;gap:4px;padding:12px 16px;border-radius:16px;background:var(--raised);border:1px solid var(--border);color:var(--text-secondary);font-size:var(--text-caption);line-height:1.5;overflow-wrap:anywhere;",
+                            span { "{message}" }
+                        }
+                    }
+
+                    for problem in problems.iter().take(3) {
+                        div {
+                            key: "{problem}",
+                            style: "padding:10px 14px;border-radius:12px;background:#2a2420;border:1px solid #4a3a2a;color:#e0b090;font-size:var(--text-caption);line-height:1.5;overflow-wrap:anywhere;",
+                            "{problem}"
+                        }
+                    }
+
+                    if let Some(reports) = loaded {
+                        div {
+                            style: "display:flex;flex-direction:column;gap:12px;",
+                            for (row_index, report) in reports.iter().enumerate() {
+                                StoreRow {
+                                    key: "{report.store.as_str()}",
+                                    report: report.clone(),
+                                    focused: screen_focus.index() == Some(4 + row_index),
+                                    focus: screen_focus,
+                                    auth: auth_state,
+                                    auth_inputs,
+                                    auth_store,
+                                    auth_events,
+                                }
+                            }
+                        }
+                        span {
+                            style: "margin-top:auto;padding-top:4px;font-size:var(--text-caption);font-weight:500;line-height:1.5;color:var(--text-muted);",
+                            "title": t("stores.auth_hint"),
+                            {t("penpot.stores.sync_note")}
+                        }
+                    } else {
+                        div {
+                            style: "padding:40px 0;color:var(--text-muted);font-size:var(--text-body);",
+                            {t("stores.checking_clients")}
+                        }
+                    }
+                }
+
+                // Right card: "Store support".
+                div {
+                    style: "flex:1 1 340px;max-width:520px;min-width:0;min-height:clamp(420px, 70vh, 740px);box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;gap:24px;padding:24px;border-radius:24px;background:var(--card);border:1px solid var(--border);",
+                    div {
+                        style: "display:flex;flex-direction:column;gap:16px;min-width:0;",
+                        div {
+                            style: "display:flex;flex-direction:column;gap:4px;",
+                            h2 {
+                                style: "margin:0;font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);",
+                                {t("stores.tools_title")}
+                            }
                             span {
-                                style: "font-size:var(--text-micro);color:var(--accent);",
-                                {t("stores.tools_progress").replace("{tool}", tool)}
+                                style: "font-size:var(--text-body);font-weight:500;line-height:1.5;color:var(--text-muted);",
+                                {t("stores.tools_hint")}
+                            }
+                        }
+
+                        div {
+                            style: "display:flex;flex-direction:column;gap:8px;",
+                            for (index, tool) in pinned_tools.iter().enumerate() {
+                                div {
+                                    key: "{index}",
+                                    style: "display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-radius:16px;background:var(--raised);",
+                                    div {
+                                        style: "display:flex;flex-direction:column;gap:2px;min-width:0;",
+                                        span {
+                                            style: "font-size:var(--text-body);font-weight:600;line-height:1.3;color:var(--text);overflow-wrap:anywhere;",
+                                            "{tool.program} {tool.tag}"
+                                        }
+                                        if !tool.role.is_empty() {
+                                            span {
+                                                style: "font-size:var(--text-caption);font-weight:500;line-height:1.3;color:var(--text-muted);",
+                                                "{tool.role}"
+                                            }
+                                        }
+                                        if let Some(note) = tool.note {
+                                            span {
+                                                style: "font-size:var(--text-caption);font-weight:500;line-height:1.3;color:var(--text-muted);",
+                                                "{note}"
+                                            }
+                                        }
+                                    }
+                                    span {
+                                        style: if tool.installed { "flex:none;font-size:var(--text-caption);font-weight:600;line-height:1.3;white-space:nowrap;color:var(--text-muted);" } else { "flex:none;font-size:var(--text-caption);font-weight:600;line-height:1.3;white-space:nowrap;color:var(--accent);" },
+                                        {if tool.installed { t("penpot.stores.tool_installed") } else { t("penpot.stores.tool_not_installed") }}
+                                    }
+                                }
+                            }
+                        }
+
+                        if !install_notice.is_empty() {
+                            div {
+                                style: "padding:10px 14px;border-radius:12px;background:#2a2420;border:1px solid #4a3a2a;color:#e0b090;font-size:var(--text-caption);line-height:1.5;overflow-wrap:anywhere;",
+                                "{install_notice}"
+                            }
+                        }
+
+                        if let Some(install) = install_state {
+                            div {
+                                style: "display:flex;flex-direction:column;gap:6px;padding:14px 16px;border-radius:16px;background:var(--bg);border:1px solid var(--border);",
+                                div {
+                                    style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap;",
+                                    span {
+                                        style: "font-family:var(--font-display);font-size:var(--text-body);font-weight:600;line-height:1.3;color:var(--text);",
+                                        {t("stores.tools_title")}
+                                    }
+                                    if let Some(tool) = install.current() {
+                                        span {
+                                            style: "font-size:var(--text-caption);color:var(--accent);",
+                                            {t("stores.tools_progress").replace("{tool}", tool)}
+                                        }
+                                    }
+                                }
+                                for (index, (line, ok)) in install.verdicts().iter().map(verdict_line).enumerate() {
+                                    span {
+                                        key: "{index}",
+                                        style: if ok { "font-size:var(--text-caption);color:var(--text-secondary);overflow-wrap:anywhere;" } else { "font-size:var(--text-caption);color:var(--warning);overflow-wrap:anywhere;" },
+                                        "{line}"
+                                    }
+                                }
+                                if let Some(message) = install.error() {
+                                    span {
+                                        style: "font-size:var(--text-caption);color:var(--warning);overflow-wrap:anywhere;",
+                                        "{message}"
+                                    }
+                                } else if !install.running() || !install.planned().is_empty() {
+                                    span {
+                                        style: "font-size:var(--text-caption);color:var(--text-secondary);",
+                                        {install_summary(&install)}
+                                    }
+                                }
+                                if install.status() == &InstallStatus::Failed {
+                                    span {
+                                        style: "font-size:var(--text-caption);color:var(--warning);line-height:1.5;",
+                                        {t("stores.tools_failed_summary")}
+                                    }
+                                }
+                                if let Some(log) = install.log() {
+                                    span {
+                                        style: "font-size:var(--text-micro);color:var(--text-muted);overflow-wrap:anywhere;",
+                                        {t("stores.transcript").replace("{path}", &log.display().to_string())}
+                                    }
+                                }
                             }
                         }
                     }
-                    for (index, (line, ok)) in install.verdicts().iter().map(verdict_line).enumerate() {
-                        span {
-                            key: "{index}",
-                            style: if ok { "font-size:var(--text-caption);color:var(--text-secondary);overflow-wrap:anywhere;" } else { "font-size:var(--text-caption);color:#e0a890;overflow-wrap:anywhere;" },
-                            "{line}"
-                        }
-                    }
-                    if let Some(message) = install.error() {
-                        span {
-                            style: "font-size:var(--text-caption);color:#e0a890;overflow-wrap:anywhere;",
-                            "{message}"
-                        }
-                    } else if !install.running() || !install.planned().is_empty() {
-                        span {
-                            style: "font-size:var(--text-caption);color:var(--text-secondary);",
-                            {install_summary(&install)}
-                        }
-                    }
-                    if install.status() == &InstallStatus::Failed {
-                        span {
-                            style: "font-size:var(--text-caption);color:#e0c090;line-height:1.5;",
-                            {t("stores.tools_failed_summary")}
-                        }
-                    }
-                    if let Some(log) = install.log() {
-                        span {
-                            style: "font-size:var(--text-micro);color:var(--text-muted);overflow-wrap:anywhere;",
-                            {t("stores.transcript").replace("{path}", &log.display().to_string())}
-                        }
-                    }
-                }
-            }
 
-            if !message.is_empty() {
-                div {
-                    style: "display:flex;flex-direction:column;gap:4px;padding:10px 14px;border-radius:8px;background:#1e2430;color:#9ab0d8;font-size:var(--text-caption);",
-                    span { "{message}" }
-                }
-            }
-
-            for problem in problems.iter().take(3) {
-                div {
-                    key: "{problem}",
-                    style: "padding:8px 12px;border-radius:8px;background:#2a2420;color:#e0b090;font-size:var(--text-micro);overflow-wrap:anywhere;",
-                    "{problem}"
-                }
-            }
-
-            if let Some(reports) = loaded {
-                for (row_index, report) in reports.iter().enumerate() {
-                    StoreRow {
-                        key: "{report.store.as_str()}",
-                        report: report.clone(),
-                        focused: screen_focus.index() == Some(4 + row_index),
-                        focus: screen_focus,
-                        auth: auth_state,
-                        auth_inputs,
-                        auth_store,
-                        auth_events,
+                    // Footer: safe-to-repeat note, the primary install action
+                    // (focus cell 3) and the sign-in privacy note.
+                    div {
+                        style: "display:flex;flex-direction:column;gap:12px;",
+                        span {
+                            style: "font-size:var(--text-caption);font-weight:500;line-height:1.45;color:var(--text-muted);",
+                            {t("penpot.stores.install_note")}
+                        }
+                        button {
+                            disabled: install_running,
+                            onclick: move |_| start_tools_install(tools_state, &install_channel_click, tools_notice),
+                            style: "{install_button_style(!install_running)}{install_ring}",
+                            {if install_running { t("stores.tools_installing") } else if install_failed { t("stores.tools_retry") } else { t("stores.tools_install") }}
+                        }
+                        span {
+                            style: "font-size:var(--text-caption);font-weight:500;line-height:1.5;color:var(--text-muted);",
+                            {t("penpot.stores.privacy_note")}
+                        }
                     }
-                }
-                span {
-                    style: "font-size:var(--text-micro);color:var(--text-muted);line-height:1.5;",
-                    {t("stores.auth_hint")}
-                }
-            } else {
-                div {
-                    style: "padding:40px 0;color:var(--text-muted);font-size:var(--text-body);",
-                    {t("stores.checking_clients")}
                 }
             }
 
             if let Some(terminal) = terminal {
                 div {
-                    style: "position:fixed;inset:0;z-index:30;display:flex;align-items:center;justify-content:center;background:rgba(8,8,12,0.72);",
+                    style: "position:fixed;inset:0;z-index:30;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;background:rgba(8,8,12,0.72);",
 
                     div {
-                        style: "width:680px;max-width:92vw;display:flex;flex-direction:column;gap:12px;padding:18px 20px;border-radius:14px;background:#16161e;border:1px solid #2c2c38;box-shadow:0 24px 60px rgba(0,0,0,0.5);",
+                        style: "width:720px;max-width:92vw;max-height:92vh;overflow:auto;display:flex;flex-direction:column;gap:16px;padding:24px;box-sizing:border-box;border-radius:24px;background:var(--card);border:1px solid var(--border);box-shadow:0 24px 60px rgba(0,0,0,0.5);",
 
                         div {
-                            style: "display:flex;align-items:center;gap:10px;",
+                            style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap;",
                             span {
-                                style: "font-size:var(--text-heading);font-weight:600;color:#ffffff;",
+                                style: "font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);",
                                 {t("stores.sign_in_title").replace("{store}", terminal.title())}
                             }
                             span {
-                                style: "padding:2px 8px;border-radius:999px;font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;background:{status_background(terminal.status())};color:var(--text);",
+                                style: "padding:4px 12px;border-radius:999px;font-size:var(--text-caption);font-weight:600;line-height:1.3;text-transform:capitalize;white-space:nowrap;background:{status_background(terminal.status())};color:var(--text);",
                                 "{status_label(terminal.status())}"
                             }
                             button {
@@ -597,13 +777,13 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                                         auth_text.set(String::new());
                                     }
                                 },
-                                style: "margin-left:auto;padding:6px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-micro);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{cancel_ring}",
+                                style: "margin-left:auto;{outlined_pill(true)}{cancel_ring}",
                                 {if terminal.running() { t("action.cancel") } else { t("action.close") }}
                             }
                         }
 
                         div {
-                            style: "height:240px;overflow-y:auto;display:flex;flex-direction:column-reverse;gap:3px;padding:10px 12px;border-radius:8px;background:#0d0d13;border:1px solid #26262f;font-family:monospace;font-size:var(--text-micro);line-height:1.5;color:var(--text-secondary);user-select:text;",
+                            style: "height:240px;overflow-y:auto;display:flex;flex-direction:column-reverse;gap:3px;padding:12px 14px;box-sizing:border-box;border-radius:16px;background:var(--bg);border:1px solid var(--border);font-family:monospace;font-size:var(--text-micro);line-height:1.5;color:var(--text-secondary);user-select:text;",
                             // Newest first inside a reversed column: the last
                             // line sits at the bottom and stays in view.
                             for (index, line) in terminal.lines().iter().rev().enumerate() {
@@ -617,14 +797,14 @@ pub fn StoresView(props: StoresViewProps) -> Element {
 
                         if let Some(hint) = terminal.prompt() {
                             span {
-                                style: "font-size:var(--text-caption);color:#e0c090;line-height:1.5;",
+                                style: "font-size:var(--text-caption);color:var(--warning);line-height:1.5;",
                                 "{hint}"
                             }
                         }
 
                         if terminal.running() {
                             div {
-                                style: "display:flex;align-items:center;gap:8px;",
+                                style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
                                 input {
                                     placeholder: "{placeholder}",
                                     value: "{typed}",
@@ -637,11 +817,11 @@ pub fn StoresView(props: StoresViewProps) -> Element {
                                         }
                                         submit_auth_line(auth_inputs, auth_text);
                                     },
-                                    style: "flex:1;padding:8px 11px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text);font-family:monospace;font-size:var(--text-caption);outline:none;",
+                                    style: "flex:1 1 240px;min-width:0;min-height:var(--hit-min);box-sizing:border-box;padding:8px 14px;border-radius:12px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:monospace;font-size:var(--text-caption);outline:none;",
                                 }
                                 button {
                                     onclick: move |_| submit_auth_line(auth_inputs, auth_text),
-                                    style: "{action_style(true)}{send_ring}",
+                                    style: "{pink_pill(true)}{send_ring}",
                                     {t("stores.send")}
                                 }
                             }
@@ -837,6 +1017,16 @@ fn store_label(store: Store) -> &'static str {
     }
 }
 
+/// The store name the Penpot row title shows: the product name where the
+/// catalog has one, falling back to the generic store label.
+fn store_display_name(store: Store) -> &'static str {
+    match store {
+        Store::Epic => t("penpot.stores.epic_name"),
+        Store::Amazon => t("penpot.stores.amazon_name"),
+        other => store_label(other),
+    }
+}
+
 /// One store's card: tools, session, counts and what it needs.
 #[derive(Props, Clone, PartialEq)]
 struct StoreRowProps {
@@ -869,32 +1059,37 @@ fn StoreRow(props: StoreRowProps) -> Element {
     let auth_events = props.auth_events;
     let ring = focus::ring_style(focused);
     let state = report.state();
-    let (badge, badge_background) = match state {
-        RowState::Ready => (t("stores.ready"), "#2e4a34"),
-        RowState::CliMissing => (t("stores.not_installed"), "#3a2a1e"),
-        RowState::SignedOut => (t("stores.sign_in_required"), "#3a2a1e"),
-        RowState::Unverified => (t("stores.status_unknown"), "#2c2c38"),
+    let (badge, badge_color) = match state {
+        RowState::Ready => (t("stores.ready"), "var(--text)"),
+        RowState::CliMissing => (t("stores.not_installed"), "var(--accent)"),
+        RowState::SignedOut => (t("stores.sign_in_required"), "var(--accent)"),
+        RowState::Unverified => (t("stores.status_unknown"), "var(--text-muted)"),
     };
 
-    let tool_lines: Vec<(String, bool)> = report
+    let client_lines: Vec<String> = report
         .tools
         .iter()
-        .map(|tool| match tool.path() {
-            Some(path) => {
-                let version = tool
-                    .version
-                    .as_deref()
-                    .map(|version| format!(" {version}"))
-                    .unwrap_or_default();
-                (
-                    format!("{}{}  ({})", tool.program, version, path.display()),
-                    true,
-                )
+        .enumerate()
+        .map(|(index, tool)| {
+            let prefix = if index == 0 {
+                t("penpot.stores.client_prefix")
+            } else {
+                ""
+            };
+            match tool.path() {
+                Some(path) => {
+                    let version = tool
+                        .version
+                        .as_deref()
+                        .map(|version| format!(" {version}"))
+                        .unwrap_or_default();
+                    format!("{prefix}{}{version}  ({})", tool.program, path.display())
+                }
+                None => format!(
+                    "{prefix}{}",
+                    t("stores.not_in_path").replace("{program}", &tool.program)
+                ),
             }
-            None => (
-                t("stores.not_in_path").replace("{program}", &tool.program),
-                false,
-            ),
         })
         .collect();
 
@@ -924,6 +1119,11 @@ fn StoreRow(props: StoreRowProps) -> Element {
         (None, None) => None,
     };
 
+    let status_line = match counts_line {
+        Some(counts) => format!("{session_line} · {counts}"),
+        None => session_line,
+    };
+
     let store = report.store;
     // The CLI that owns the login is the store's first program: `legendary`,
     // `nile`, or `lgogdownloader` (never `gogdl`, which is the game runner).
@@ -937,85 +1137,81 @@ fn StoreRow(props: StoreRowProps) -> Element {
 
     rsx! {
         div {
-            style: "display:flex;flex-direction:column;gap:8px;padding:14px 16px;border-radius:12px;background:#1e1e28;border:1px solid #2c2c38;{ring}",
+            style: "display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:16px 20px;box-sizing:border-box;border-radius:16px;background:var(--bg);border:1px solid var(--border);{ring}",
 
             div {
-                style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap;",
-                span {
-                    style: "font-size:var(--text-body);font-weight:600;color:#ffffff;text-transform:capitalize;",
-                    "{report.store.as_str()}"
-                }
-                span {
-                    style: "padding:2px 8px;border-radius:999px;font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;background:{badge_background};color:var(--text);",
-                    "{badge}"
-                }
-                if login_cli_ready {
-                    button {
-                        disabled: signing_in,
-                        onclick: move |_| {
-                            let Some(sender) = (*auth_events.read()).clone() else {
-                                return;
-                            };
-                            let run = terminal::next_run();
-                            let inputs = auth::spawn(run, store, auth_options(), sender);
-                            auth_inputs.set(Some(inputs));
-                            auth_store.set(Some(store));
-                            auth.set(Some(Terminal::new(run, store_label(store))));
-                            // The modal's cells start at Cancel; the ring
-                            // follows so a controller sees where it landed.
-                            focus.set(Some(0));
-                        },
-                        style: action_style(!signing_in),
-                        {if signing_in { t("stores.signing_in") } else { t("stores.sign_in") }}
-                    }
-                }
-            }
+                style: "display:flex;flex-direction:column;gap:8px;flex:1 1 320px;min-width:0;",
 
-            for (index, (line, ok)) in tool_lines.into_iter().enumerate() {
-                span {
-                    key: "{index}",
-                    style: if ok { "font-size:var(--text-caption);color:var(--text-secondary);overflow-wrap:anywhere;" } else { "font-size:var(--text-caption);color:#e0a890;overflow-wrap:anywhere;" },
-                    "{line}"
-                }
-            }
-
-            div {
-                style: "display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;",
-                span {
-                    style: "font-size:var(--text-caption);color:var(--text-secondary);",
-                    "{session_line}"
-                }
-                if let Some(counts) = counts_line {
+                div {
+                    style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;",
                     span {
-                        style: "font-size:var(--text-micro);color:var(--text-muted);",
-                        "{counts}"
+                        style: "font-family:var(--font-display);font-size:calc(var(--text-body) * 1.25);font-weight:600;line-height:1.25;color:var(--text);",
+                        "{store_display_name(store)}"
+                    }
+                    span {
+                        style: "padding:4px 12px;border-radius:999px;font-size:var(--text-caption);font-weight:600;line-height:1.3;text-transform:capitalize;white-space:nowrap;background:var(--raised);color:{badge_color};",
+                        "{badge}"
                     }
                 }
-            }
 
-            if let Some(hint) = install_hint {
                 span {
-                    style: "font-size:var(--text-caption);color:#e0c090;line-height:1.5;",
-                    "{hint}"
+                    style: "font-size:var(--text-body);font-weight:500;line-height:1.45;color:var(--text);overflow-wrap:anywhere;",
+                    "{status_line}"
                 }
-            }
 
-            if state == RowState::SignedOut && login_cli_ready {
-                div {
-                    style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                    code {
-                        style: "padding:5px 8px;border-radius:7px;background:#14141b;border:1px solid #26262f;color:var(--text-secondary);font-size:var(--text-micro);overflow-wrap:anywhere;user-select:text;",
-                        "pitagames-cli {report.store.as_str()} auth"
+                if let Some(hint) = install_hint {
+                    span {
+                        style: "font-size:var(--text-caption);font-weight:500;color:var(--warning);line-height:1.5;overflow-wrap:anywhere;",
+                        "{hint}"
                     }
-                    CopyButton { text: format!("pitagames-cli {} auth", report.store.as_str()) }
+                }
+
+                for (index, line) in client_lines.into_iter().enumerate() {
+                    span {
+                        key: "{index}",
+                        style: "font-size:var(--text-caption);font-weight:500;line-height:1.45;color:var(--text-muted);overflow-wrap:anywhere;",
+                        "{line}"
+                    }
+                }
+
+                if state == RowState::SignedOut && login_cli_ready {
+                    div {
+                        style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
+                        code {
+                            style: "padding:6px 12px;border-radius:999px;background:var(--card);border:1px solid var(--border);color:var(--text-secondary);font-size:var(--text-micro);overflow-wrap:anywhere;user-select:text;",
+                            "pitagames-cli {report.store.as_str()} auth"
+                        }
+                        CopyButton { text: format!("pitagames-cli {} auth", report.store.as_str()) }
+                    }
+                }
+
+                for problem in report.problems.clone() {
+                    div {
+                        key: "{problem}",
+                        style: "padding:8px 12px;border-radius:12px;background:#2a2420;border:1px solid #4a3a2a;color:#e0b090;font-size:var(--text-micro);overflow-wrap:anywhere;",
+                        "{problem}"
+                    }
                 }
             }
 
-            for problem in report.problems.clone() {
-                div {
-                    key: "{problem}",
-                    style: "padding:8px 12px;border-radius:8px;background:#2a2420;color:#e0b090;font-size:var(--text-micro);overflow-wrap:anywhere;",
-                    "{problem}"
+            if login_cli_ready {
+                button {
+                    disabled: signing_in,
+                    onclick: move |_| {
+                        let Some(sender) = (*auth_events.read()).clone() else {
+                            return;
+                        };
+                        let run = terminal::next_run();
+                        let inputs = auth::spawn(run, store, auth_options(), sender);
+                        auth_inputs.set(Some(inputs));
+                        auth_store.set(Some(store));
+                        auth.set(Some(Terminal::new(run, store_label(store))));
+                        // The modal's cells start at Cancel; the ring
+                        // follows so a controller sees where it landed.
+                        focus.set(Some(0));
+                    },
+                    style: "{outlined_pill(!signing_in)}",
+                    {if signing_in { t("stores.signing_in") } else { t("stores.sign_in") }}
                 }
             }
         }
@@ -1032,10 +1228,46 @@ fn install_hint(store: Store) -> String {
     }
 }
 
-fn action_style(enabled: bool) -> &'static str {
+/// An outlined pill action (Refresh, Show counts, Sign in, modal Cancel/Close).
+fn outlined_pill(enabled: bool) -> &'static str {
     if enabled {
-        "padding:6px 12px;border-radius:7px;border:1px solid #3a3a4c;background:#2e3a56;color:#ffffff;font-size:var(--text-micro);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
+        "display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 22px;height:44px;min-height:var(--hit-min);min-width:var(--hit-min);box-sizing:border-box;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;cursor:pointer;"
     } else {
-        "padding:6px 12px;border-radius:7px;border:1px solid #26262f;background:#1a1a22;color:var(--text-disabled);font-size:var(--text-micro);cursor:default;"
+        "display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 22px;height:44px;min-height:var(--hit-min);min-width:var(--hit-min);box-sizing:border-box;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text-disabled);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;cursor:default;"
+    }
+}
+
+/// The cream filled pill action (Sync libraries).
+fn cream_pill(enabled: bool) -> &'static str {
+    if enabled {
+        "display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 22px;height:44px;min-height:var(--hit-min);min-width:var(--hit-min);box-sizing:border-box;border-radius:999px;border:1px solid transparent;background:var(--sticker);color:var(--bg);font-family:var(--font-body);font-size:var(--text-body);font-weight:700;cursor:pointer;"
+    } else {
+        "display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 22px;height:44px;min-height:var(--hit-min);min-width:var(--hit-min);box-sizing:border-box;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text-disabled);font-family:var(--font-body);font-size:var(--text-body);font-weight:700;cursor:default;"
+    }
+}
+
+/// The accent pink pill (the modal's Send action).
+fn pink_pill(enabled: bool) -> &'static str {
+    if enabled {
+        "display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 22px;height:44px;min-height:var(--hit-min);min-width:var(--hit-min);box-sizing:border-box;border-radius:999px;border:1px solid transparent;background:var(--accent);color:var(--bg);font-family:var(--font-body);font-size:var(--text-body);font-weight:700;cursor:pointer;"
+    } else {
+        "display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 22px;height:44px;min-height:var(--hit-min);min-width:var(--hit-min);box-sizing:border-box;border-radius:999px;border:1px solid var(--border);background:var(--raised);color:var(--text-disabled);font-family:var(--font-body);font-size:var(--text-body);font-weight:700;cursor:default;"
+    }
+}
+
+/// The full-width pink primary action in the Store support card.
+///
+/// Penpot gives it a cream 3 px inner ring; disabled while a run is in flight
+/// so the label reads `Installing store support…`.
+fn install_button_style(enabled: bool) -> String {
+    let base = "display:flex;align-items:center;justify-content:center;width:100%;height:48px;min-height:var(--hit-min);min-width:var(--hit-min);box-sizing:border-box;padding:0 24px;border-radius:999px;font-family:var(--font-body);font-size:var(--text-body);font-weight:700;";
+    if enabled {
+        format!(
+            "{base}border:3px solid var(--sticker);background:var(--accent);color:var(--bg);cursor:pointer;"
+        )
+    } else {
+        format!(
+            "{base}border:1px solid var(--border);background:var(--raised);color:var(--text-disabled);cursor:default;"
+        )
     }
 }

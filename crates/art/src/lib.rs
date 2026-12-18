@@ -15,6 +15,7 @@
 //! from reading the cache. The server only accepts `GET` and only serves files
 //! whose path component matches a valid cache key.
 
+pub mod brand;
 pub mod cache;
 pub mod fetch;
 pub mod server;
@@ -32,6 +33,9 @@ pub enum ArtSize {
     Grid,
     /// Steam's `header_image` (460×215), rendered at 2× on HiDPI.
     Hero,
+    /// The splash's full-body mascot (289×350), prepared at 2× from the
+    /// embedded portrait; never fetched or cover-cropped.
+    Brand,
 }
 
 /// One image to fetch: a source URL and the size it is prepared for.
@@ -56,6 +60,7 @@ impl ArtSize {
         match self {
             Self::Grid => 462,
             Self::Hero => 920,
+            Self::Brand => 578,
         }
     }
 
@@ -64,6 +69,7 @@ impl ArtSize {
         match self {
             Self::Grid => 174,
             Self::Hero => 430,
+            Self::Brand => 700,
         }
     }
 
@@ -72,6 +78,7 @@ impl ArtSize {
         match self {
             Self::Grid => "grid",
             Self::Hero => "hero",
+            Self::Brand => "brand",
         }
     }
 }

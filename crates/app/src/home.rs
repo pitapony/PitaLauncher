@@ -23,7 +23,10 @@ use pitagames_input::{Band, FocusGraph, FocusId};
 use crate::library::Library;
 
 /// The width of one shelf tile, before the UI scale, in CSS pixels.
-pub const SHELF_TILE_WIDTH: f64 = 240.0;
+///
+/// The Penpot Home board's 340px cards; the shelf scroll arithmetic and the
+/// card CSS both read this constant so they stay in agreement.
+pub const SHELF_TILE_WIDTH: f64 = 340.0;
 /// The gap between two shelf tiles.
 pub const SHELF_GAP: f64 = 16.0;
 /// How many tiles are drawn on either side of a shelf's viewport.

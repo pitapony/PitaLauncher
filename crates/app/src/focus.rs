@@ -39,12 +39,12 @@ use pitagames_input::{Action, FocusGraph, FocusId, Key as InputKey};
 /// `border-color` recolours the card's existing border and `box-shadow`
 /// thickens it; neither changes layout, so focus never shifts the grid. The
 /// unfocused value must name the same properties (see [`ring_style`]).
-pub const FOCUS_RING: &str = "border-color:#7a9ad6;box-shadow:0 0 0 2px #7a9ad6;";
+pub const FOCUS_RING: &str = "border-color:#fd8ba4;box-shadow:0 0 0 2px #fd8ba4;";
 
 /// The unfocused counterpart. It is not empty on purpose: Dioxus's style
 /// setter preserves any inline property the new string omits, so a ring left
 /// behind by an empty string would never be cleared.
-pub const RING_OFF: &str = "border-color:#2c2c38;box-shadow:none;";
+pub const RING_OFF: &str = "border-color:#262632;box-shadow:none;";
 
 /// Inline style fragment for a focusable card.
 pub fn ring_style(focused: bool) -> &'static str {

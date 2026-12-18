@@ -2,9 +2,11 @@
 //!
 //! The layout itself is [`crate::home`] — framework-free and unit-tested. This
 //! module is the Dioxus seam: it draws that layout, walks its focus graph and
-//! starts a game. The hero is a full-bleed Continue card for the last played
-//! game; under it, one horizontally-scrolled shelf per group (Recently played,
-//! Installed, then one per store).
+//! starts a game. The layout follows the Penpot "Home" board (1920×1080 dark
+//! theme): a rounded Continue card with the last played game's art bleeding
+//! off its right edge, then one horizontally-scrolled shelf per group
+//! (Recently played, Installed, then one per store) of wide cards with the
+//! artwork on top and the title/meta line below.
 //!
 //! Two things make this more than a static list:
 //!
@@ -42,7 +44,59 @@ use crate::store_installs::{InstallEvent, Installs};
 
 /// How wide a shelf is assumed to be before its first resize measurement, so
 /// the first paint draws a sensible window instead of only the overscan tiles.
-const DEFAULT_SHELF_VIEWPORT: f64 = 1_280.0;
+/// The Penpot Home board's content width (1920 minus two 64px gutters).
+const DEFAULT_SHELF_VIEWPORT: f64 = 1_792.0;
+
+/// The shelf card's top artwork ratio: Steam's 460×215 header image, so a
+/// 340px card's art is ~159px tall, matching the Penpot board.
+const TILE_ART_RATIO: f64 = 215.0 / 460.0;
+
+/// The horizontal gutter the shared header uses, so the home lines up with it.
+const GUTTER: &str = "calc(64px * var(--ui-scale, 1))";
+
+/// The root vertical scroller.
+const PAGE: &str = "flex:1;min-height:0;overflow-y:auto;box-sizing:border-box;padding:16px 0 24px;font-family:var(--font-body);";
+
+/// The Continue hero card: surface, hairline border, 16px radius, with the
+/// artwork clipped to the card's right corners.
+const HERO_CARD: &str = "position:relative;display:flex;align-items:stretch;box-sizing:border-box;min-height:max(var(--hit-min), calc(264px * var(--ui-scale, 1)));overflow:hidden;border-radius:16px;border:1px solid var(--border);background:var(--surface);cursor:pointer;min-width:var(--hit-min);";
+const HERO_INFO: &str = "position:relative;z-index:1;display:flex;flex-direction:column;justify-content:center;gap:8px;flex:1;min-width:0;padding:calc(32px * var(--ui-scale, 1));box-sizing:border-box;";
+const HERO_EYEBROW: &str = "font-family:var(--font-body);font-size:var(--text-micro);font-weight:700;line-height:1.4;letter-spacing:0.08em;text-transform:uppercase;color:var(--accent);";
+const HERO_TITLE: &str = "margin:0;font-family:var(--font-display);font-size:var(--text-title);font-weight:600;line-height:1.1;letter-spacing:-0.6px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;";
+const HERO_META_ROW: &str = "display:flex;align-items:baseline;flex-wrap:wrap;gap:12px;min-width:0;font-family:var(--font-body);font-size:var(--text-body);font-weight:500;line-height:1.375;color:var(--text-muted);";
+const HERO_META_TEXT: &str =
+    "min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+const HERO_STATUS: &str = "font-size:var(--text-micro);font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--warning);";
+const HERO_ACTIONS: &str = "display:flex;align-items:center;flex-wrap:wrap;gap:12px;";
+const HERO_ART: &str = "position:relative;flex:none;width:560px;max-width:36%;min-width:160px;overflow:hidden;background:linear-gradient(135deg,var(--raised),var(--surface));";
+const HERO_ART_IMG: &str =
+    "position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;";
+const HERO_ART_INITIAL: &str = "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--text-disabled);font-family:var(--font-display);font-size:72px;font-weight:600;";
+
+/// Geometry + type shared by the hero's passive status pills.
+const HERO_STATUS_PILL: &str = "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:calc(12px * var(--ui-scale, 1)) calc(24px * var(--ui-scale, 1));border-radius:999px;font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.375;white-space:nowrap;";
+
+/// The shelf block, its heading row and the horizontal scroller.
+const SHELF: &str = "display:flex;flex-direction:column;gap:12px;padding:0 calc(64px * var(--ui-scale, 1)) 16px;box-sizing:border-box;min-width:0;";
+const SHELF_HEAD: &str =
+    "display:flex;align-items:baseline;justify-content:space-between;gap:16px;min-width:0;";
+const SHELF_TITLE: &str = "margin:0;font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);";
+const SHELF_CAPTION: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);white-space:nowrap;";
+const SHELF_SCROLLER: &str = "overflow-x:auto;overflow-y:hidden;padding-bottom:4px;min-width:0;";
+
+/// A shelf card: surface, hairline border, clipped 16px corners, 16:9-ish art
+/// on top and the title/meta column underneath.
+const TILE_ART: &str =
+    "width:100%;aspect-ratio:460 / 215;object-fit:cover;display:block;background:var(--raised);";
+const TILE_PLACEHOLDER: &str = "width:100%;aspect-ratio:460 / 215;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,var(--raised),var(--surface));color:var(--text-disabled);font-family:var(--font-display);font-size:40px;font-weight:600;";
+const TILE_BODY: &str = "display:flex;flex-direction:column;gap:4px;padding:16px;min-width:0;";
+const TILE_TITLE: &str = "font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.375;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+const TILE_META: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.2857;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+
+/// The scanning and empty states: a quiet surface card in the same language as
+/// the shelves.
+const MESSAGE_WRAP: &str = "flex:1;display:flex;align-items:center;justify-content:center;box-sizing:border-box;padding:32px calc(64px * var(--ui-scale, 1));";
+const MESSAGE_CARD: &str = "max-width:640px;padding:24px 32px;border-radius:16px;border:1px solid var(--border);background:var(--surface);color:var(--text-muted);font-family:var(--font-body);font-size:var(--text-body);line-height:1.5;text-align:center;";
 
 /// Props for [`HomeView`].
 #[derive(Props, Clone, PartialEq)]
@@ -83,14 +137,24 @@ fn tile_width() -> f64 {
     home::SHELF_TILE_WIDTH
 }
 
-fn hero_button_style(enabled: bool, background: &str, color: &str) -> String {
-    if enabled {
+/// The hero's pill buttons: the accent-pink primary CTA (Play/Install) with
+/// the sticker ring, and the outlined Details pill. Disabled buttons drop to a
+/// quiet raised pill with no pointer affordance.
+fn hero_button_style(enabled: bool, primary: bool) -> String {
+    let base = "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;border-radius:999px;font-family:var(--font-body);font-size:var(--text-body);line-height:1.375;white-space:nowrap;";
+    if !enabled {
+        return format!(
+            "{base}padding:calc(12px * var(--ui-scale, 1)) calc(24px * var(--ui-scale, 1));border:1px solid var(--border);background:var(--raised);color:var(--text-disabled);font-weight:600;cursor:default;"
+        );
+    }
+    if primary {
         format!(
-            "padding:10px 22px;border-radius:8px;border:1px solid #3a3a4c;background:{background};color:{color};font-size:var(--text-body);font-weight:600;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
+            "{base}padding:calc(10px * var(--ui-scale, 1)) calc(24px * var(--ui-scale, 1));border:3px solid var(--sticker);background:var(--accent);color:var(--bg);font-weight:700;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
         )
     } else {
-        "padding:10px 22px;border-radius:8px;border:1px solid #26262f;background:#1a1a22;color:var(--text-disabled);font-size:var(--text-body);font-weight:600;cursor:default;"
-            .to_string()
+        format!(
+            "{base}padding:calc(12px * var(--ui-scale, 1)) calc(24px * var(--ui-scale, 1));border:1px solid var(--border);background:var(--bg);color:var(--text);font-weight:600;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
+        )
     }
 }
 
@@ -189,8 +253,11 @@ pub fn HomeView(props: HomeViewProps) -> Element {
     let Some(state) = library_guard.as_ref() else {
         return rsx! {
             div {
-                style: "flex:1;padding:32px;color:var(--text-muted);",
-                {t("library.scanning")}
+                style: MESSAGE_WRAP,
+                div {
+                    style: MESSAGE_CARD,
+                    {t("library.scanning")}
+                }
             }
         };
     };
@@ -198,8 +265,11 @@ pub fn HomeView(props: HomeViewProps) -> Element {
     if model.is_empty() {
         return rsx! {
             div {
-                style: "flex:1;padding:48px 32px;color:var(--text-muted);",
-                {t("home.empty")}
+                style: MESSAGE_WRAP,
+                div {
+                    style: MESSAGE_CARD,
+                    {t("home.empty")}
+                }
             }
         };
     }
@@ -242,7 +312,24 @@ pub fn HomeView(props: HomeViewProps) -> Element {
             .map(|first| first.to_uppercase().to_string())
             .unwrap_or_default();
         let title = entry.title().to_string();
-        let meta = entry.meta_line();
+        // Hero meta: store · playtime played · last played when, from real
+        // values. A game never played yet keeps the library row's own line.
+        let mut parts = vec![home::store_label(entry.store()).to_string()];
+        let playtime = entry.playtime();
+        if !playtime.is_zero() {
+            parts.push(
+                t("penpot.home.played").replace("{time}", &crate::format::playtime(playtime)),
+            );
+        }
+        if let Some(at) = entry.game.last_played {
+            let when = crate::format::last_played(at, time::OffsetDateTime::now_utc());
+            parts.push(t("penpot.home.last_played").replace("{when}", &when));
+        }
+        let meta = if parts.len() > 1 {
+            parts.join(t("library.meta_separator"))
+        } else {
+            entry.meta_line()
+        };
         let status = entry.status_label().unwrap_or_default();
         let playing = play_snapshot.label(&entry.game.id);
         let queued = installs_snapshot.active_label(&entry.game.id);
@@ -250,9 +337,20 @@ pub fn HomeView(props: HomeViewProps) -> Element {
         let can_install = entry.can_install();
         let install_label = entry.install_action();
         let primary = crate::game_page::primary_action(entry);
-        let play_style = hero_button_style(can_play, "#2e3a56", "#ffffff");
-        let install_style = hero_button_style(install_ready, "#243024", "#d8e8d0");
+        let play_style = hero_button_style(can_play, true);
+        let install_style = hero_button_style(install_ready, true);
+        let details_style = hero_button_style(true, false);
+        let playing_style = format!(
+            "{HERO_STATUS_PILL}border:1px solid var(--success);background:var(--raised);color:var(--success);"
+        );
+        let queued_style = format!(
+            "{HERO_STATUS_PILL}border:1px solid var(--border);background:var(--raised);color:var(--text-secondary);"
+        );
+        let open_style = format!(
+            "{HERO_STATUS_PILL}border:1px solid var(--border);background:var(--bg);color:var(--text-muted);"
+        );
         let ring = focus::ring_style(focused == Some(0));
+        let card_style = format!("{HERO_CARD}margin:0 {GUTTER} 16px;{ring}");
         let open_id = entry.game.id.clone();
         let play_game = entry.game.clone();
         let play_time = entry.playtime();
@@ -266,61 +364,47 @@ pub fn HomeView(props: HomeViewProps) -> Element {
 
         rsx! {
             div {
-                style: "position:relative;height:44vh;min-height:260px;margin-bottom:22px;overflow:hidden;background:#1e1e28;border:1px solid #2c2c38;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{ring}",
+                style: "{card_style}",
                 onclick: move |_| {
                     screen_focus.set(Some(0));
                     session.write().open_detail(open_id.clone(), View::Home);
                 },
 
-                if let Some(url) = url {
-                    img {
-                        src: "{url}",
-                        alt: "",
-                        style: "position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;",
-                    }
-                } else {
-                    div {
-                        style: "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#26263a,#191922);color:#414158;font-size:72px;font-weight:600;",
-                        "{initial}"
-                    }
-                }
-
                 div {
-                    style: "position:absolute;inset:0;background:linear-gradient(90deg, rgba(12,12,18,0.94) 0%, rgba(12,12,18,0.62) 50%, rgba(12,12,18,0.12) 100%);",
-                }
-
-                div {
-                    style: "position:absolute;left:0;right:0;bottom:0;display:flex;flex-direction:column;gap:10px;padding:28px 40px;",
+                    style: HERO_INFO,
 
                     span {
-                        style: "font-size:var(--text-caption);font-weight:600;text-transform:uppercase;letter-spacing:0.14em;color:#8fb0e8;",
+                        style: HERO_EYEBROW,
                         {t("home.continue")}
                     }
                     h2 {
-                        style: "margin:0;font-size:var(--text-title);font-weight:700;color:#ffffff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+                        style: HERO_TITLE,
                         "{title}"
                     }
                     div {
-                        style: "display:flex;align-items:baseline;gap:12px;font-size:var(--text-body);color:var(--text-secondary);",
-                        span { "{meta}" }
+                        style: HERO_META_ROW,
+                        span {
+                            style: HERO_META_TEXT,
+                            "{meta}"
+                        }
                         if !status.is_empty() {
                             span {
-                                style: "font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;color:var(--warning);",
+                                style: HERO_STATUS,
                                 "{status}"
                             }
                         }
                     }
                     div {
-                        style: "display:flex;gap:10px;margin-top:6px;max-width:460px;",
+                        style: HERO_ACTIONS,
 
                         if let Some(label) = playing {
                             span {
-                                style: "padding:10px 16px;border-radius:8px;border:1px solid #3a5a48;background:#243a2e;color:var(--success);font-size:var(--text-body);",
+                                style: "{playing_style}",
                                 "{label}"
                             }
                         } else if let Some(label) = queued {
                             span {
-                                style: "padding:10px 16px;border-radius:8px;border:1px solid #3a3a4c;background:#1e1e28;color:#9ab0e8;font-size:var(--text-body);",
+                                style: "{queued_style}",
                                 "{label}"
                             }
                         } else if is_play {
@@ -362,7 +446,7 @@ pub fn HomeView(props: HomeViewProps) -> Element {
                             }
                         } else {
                             span {
-                                style: "padding:10px 16px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text-muted);font-size:var(--text-body);",
+                                style: "{open_style}",
                                 {t("home.installed_open_details")}
                             }
                         }
@@ -372,8 +456,24 @@ pub fn HomeView(props: HomeViewProps) -> Element {
                                 event.stop_propagation();
                                 session.write().open_detail(detail_id.clone(), View::Home);
                             },
-                            style: "padding:10px 16px;border-radius:8px;border:1px solid #3a3a4c;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-body);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
+                            style: "{details_style}",
                             {t("action.details")}
+                        }
+                    }
+                }
+
+                div {
+                    style: HERO_ART,
+                    if let Some(url) = url {
+                        img {
+                            src: "{url}",
+                            alt: "",
+                            style: HERO_ART_IMG,
+                        }
+                    } else {
+                        div {
+                            style: HERO_ART_INITIAL,
+                            "{initial}"
                         }
                     }
                 }
@@ -383,7 +483,7 @@ pub fn HomeView(props: HomeViewProps) -> Element {
 
     rsx! {
         div {
-            style: "flex:1;min-height:0;overflow-y:auto;padding-bottom:24px;",
+            style: PAGE,
 
             if let Some(hero) = hero {
                 {hero}
@@ -404,7 +504,22 @@ pub fn HomeView(props: HomeViewProps) -> Element {
                     let total_width = window.total_width;
                     let offset_x = window.offset_x;
                     let tile_w = tile_width();
-                    let art_height = tile_w * 9.0 / 16.0;
+                    let art_height = tile_w * TILE_ART_RATIO;
+                    // The cards' non-art height: the 2px border, 16px body
+                    // padding top/bottom, 4px body gap, and the title/meta line
+                    // boxes scaled by --ui-scale (22px + 18px at 1×). The row
+                    // sizer must leave room for a console-shell card too, or the
+                    // horizontal scroller clips its bottom.
+                    let sizer_height =
+                        format!("calc({art_height}px + 38px + 40px * var(--ui-scale, 1))");
+                    // The caption names the real count, and adds the scroll hint
+                    // only when the shelf is wider than its measured viewport.
+                    let count = shelf.games.len();
+                    let caption = if total_width > width + 0.5 {
+                        t("penpot.home.games_scroll").replace("{count}", &count.to_string())
+                    } else {
+                        t("penpot.home.games_count").replace("{count}", &count.to_string())
+                    };
                     let row_slot = Rc::clone(&rows);
                     let scroller_slot = Rc::clone(&scrollers);
                     let mut width_signal = viewport_width;
@@ -413,11 +528,18 @@ pub fn HomeView(props: HomeViewProps) -> Element {
                         div {
                             key: "shelf-{shelf_index}",
                             onmounted: move |event| store_slot(&row_slot, shelf_index, event.data()),
-                            style: "display:flex;flex-direction:column;gap:10px;padding:0 32px 22px;",
+                            style: SHELF,
 
-                            h3 {
-                                style: "margin:0;font-size:var(--text-body);font-weight:600;text-transform:uppercase;letter-spacing:0.08em;color:var(--text-muted);",
-                                "{title}"
+                            div {
+                                style: SHELF_HEAD,
+                                h3 {
+                                    style: SHELF_TITLE,
+                                    "{title}"
+                                }
+                                span {
+                                    style: SHELF_CAPTION,
+                                    "{caption}"
+                                }
                             }
 
                             div {
@@ -444,10 +566,10 @@ pub fn HomeView(props: HomeViewProps) -> Element {
                                         shelf_scroll.set(offsets);
                                     }
                                 },
-                                style: "overflow-x:auto;overflow-y:hidden;padding-bottom:4px;",
+                                style: SHELF_SCROLLER,
 
                                 div {
-                                    style: "position:relative;width:{total_width}px;height:{art_height + 58.0}px;",
+                                    style: "position:relative;width:{total_width}px;height:{sizer_height};",
 
                                     div {
                                         style: "position:absolute;left:{offset_x}px;top:0;display:flex;gap:{home::SHELF_GAP}px;",
@@ -466,24 +588,46 @@ pub fn HomeView(props: HomeViewProps) -> Element {
                                                 let card_focused = focused == card_id;
                                                 let ring = focus::ring_style(card_focused);
                                                 let card_title = entry.title().to_string();
-                                                let meta = home::store_label(entry.store()).to_string();
+                                                let meta = format!(
+                                                    "{}{}{}",
+                                                    home::store_label(entry.store()),
+                                                    t("library.meta_separator"),
+                                                    entry.install_status()
+                                                );
                                                 let initial = card_title
                                                     .chars()
                                                     .next()
                                                     .map(|first| first.to_uppercase().to_string())
                                                     .unwrap_or_default();
+                                                // Prefer the wide header art (2.14:1,
+                                                // shaped like the card top) at its
+                                                // warmed Hero size, then the grid
+                                                // capsule as a fallback.
                                                 let url = art_context.as_ref().and_then(|context| {
                                                     let metadata = entry.store_metadata();
-                                                    context.url_for(
-                                                        &[
-                                                            metadata.and_then(|metadata| metadata.capsule_image.as_deref()),
-                                                            metadata.and_then(|metadata| metadata.header_image.as_deref()),
-                                                        ],
-                                                        pitagames_art::ArtSize::Grid,
-                                                    )
+                                                    context
+                                                        .url_for(
+                                                            &[
+                                                                metadata.and_then(|metadata| metadata.header_image.as_deref()),
+                                                                metadata.and_then(|metadata| metadata.background.as_deref()),
+                                                            ],
+                                                            pitagames_art::ArtSize::Hero,
+                                                        )
+                                                        .or_else(|| {
+                                                            context.url_for(
+                                                                &[
+                                                                    metadata.and_then(|metadata| metadata.capsule_image.as_deref()),
+                                                                    metadata.and_then(|metadata| metadata.header_image.as_deref()),
+                                                                ],
+                                                                pitagames_art::ArtSize::Grid,
+                                                            )
+                                                        })
                                                 });
                                                 let open_id = entry.game.id.clone();
                                                 let card_key = format!("{}-{}", entry.store().as_str(), entry.app_id());
+                                                let card_style = format!(
+                                                    "width:{tile_w}px;flex:0 0 auto;display:flex;flex-direction:column;box-sizing:border-box;overflow:hidden;border-radius:16px;background:var(--surface);border:1px solid var(--border);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{ring}"
+                                                );
 
                                                 rsx! {
                                                     div {
@@ -492,28 +636,31 @@ pub fn HomeView(props: HomeViewProps) -> Element {
                                                             screen_focus.set(card_id);
                                                             session.write().open_detail(open_id.clone(), View::Home);
                                                         },
-                                                        style: "width:{tile_w}px;flex:0 0 auto;display:flex;flex-direction:column;gap:6px;padding:10px;box-sizing:border-box;border-radius:12px;background:#1e1e28;border:1px solid #2c2c38;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);{ring}",
+                                                        style: "{card_style}",
 
                                                         if let Some(url) = url {
                                                             img {
                                                                 src: "{url}",
                                                                 alt: "",
-                                                                style: "width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:8px;display:block;background:#2c2c38;",
+                                                                style: TILE_ART,
                                                             }
                                                         } else {
                                                             div {
-                                                                style: "width:100%;aspect-ratio:16/9;border-radius:8px;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#26263a,#191922);color:#414158;font-size:30px;font-weight:600;",
+                                                                style: TILE_PLACEHOLDER,
                                                                 "{initial}"
                                                             }
                                                         }
                                                         div {
-                                                            style: "font-size:var(--text-body);font-weight:600;color:#ffffff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
-                                                            title: "{card_title}",
-                                                            "{card_title}"
-                                                        }
-                                                        div {
-                                                            style: "font-size:var(--text-micro);color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
-                                                            "{meta}"
+                                                            style: TILE_BODY,
+                                                            div {
+                                                                style: TILE_TITLE,
+                                                                title: "{card_title}",
+                                                                "{card_title}"
+                                                            }
+                                                            div {
+                                                                style: TILE_META,
+                                                                "{meta}"
+                                                            }
                                                         }
                                                     }
                                                 }

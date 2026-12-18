@@ -7,6 +7,13 @@
 //!
 //! Read-only apart from **Clear history**, which deletes these rows only (the
 //! library and profiles are untouched) and is two clicks on purpose.
+//!
+//! The layout follows the Penpot History board: a Fredoka title and muted
+//! description with the sessions summary pill, a toolbar with the summary and
+//! the clear/refresh actions, an inline confirmation strip, and a surface card
+//! holding the footer-aligned session table. Every colour and type step comes
+//! from the root design tokens, so the console shell's scale and hit floor
+//! apply without a separate branch.
 
 use dioxus::prelude::*;
 use pitagames_core::i18n::t;
@@ -21,6 +28,69 @@ use crate::persist;
 /// Sessions the screen asks for. More than a person scrolls through; the CLI
 /// can page further with `history --limit`.
 const HISTORY_LIMIT: usize = 200;
+
+// Page layout: 64 px gutters on the 1920 board, scaled with the shell's UI
+// scale so the console shell keeps its 10-foot spacing.
+const PAGE_STYLE: &str = "display:flex;flex-direction:column;gap:16px;padding:16px calc(64px * var(--ui-scale, 1)) 40px;min-height:0;";
+
+// Intro bar: title + description on the left, raised summary pill on the
+// right, aligned to the bottom of the copy.
+const INTRO_STYLE: &str =
+    "display:flex;align-items:flex-end;justify-content:space-between;gap:32px;flex-wrap:wrap;";
+const INTRO_COPY_STYLE: &str = "display:flex;flex-direction:column;gap:8px;min-width:0;flex:1;";
+const TITLE_STYLE: &str = "margin:0;font-family:var(--font-display);font-size:var(--text-title);font-weight:600;line-height:1.1;letter-spacing:-0.6px;color:var(--text);";
+const DESCRIPTION_STYLE: &str = "margin:0;font-family:var(--font-body);font-size:var(--text-body);font-weight:500;line-height:1.5;color:var(--text-muted);";
+const SUMMARY_PILL_STYLE: &str = "display:inline-flex;align-items:center;justify-content:center;flex:none;padding:12px 16px;border-radius:999px;border:1px solid var(--border);background:var(--card);color:var(--text);font-size:var(--text-caption);font-weight:600;line-height:1.5;";
+
+// Toolbar: muted session summary on the left, pill actions on the right.
+const TOOLBAR_STYLE: &str =
+    "display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;";
+const TOOLBAR_SUMMARY_STYLE: &str =
+    "font-size:var(--text-body);font-weight:500;line-height:1.4;color:var(--text-muted);";
+const TOOLBAR_ACTIONS_STYLE: &str =
+    "display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-left:auto;";
+
+// Pill buttons: outlined pink for destructive actions, cream for the primary
+// action, all carrying the shell's hit floor.
+const CLEAR_BUTTON_STYLE: &str = "display:inline-flex;align-items:center;justify-content:center;padding:12px 24px;border-radius:999px;border:1px solid var(--accent);background:var(--card);color:var(--accent);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.4;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);";
+const CLEAR_BUTTON_DISABLED_STYLE: &str = "display:inline-flex;align-items:center;justify-content:center;padding:12px 24px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text-disabled);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.4;cursor:default;min-height:var(--hit-min);min-width:var(--hit-min);";
+const REFRESH_BUTTON_STYLE: &str = "display:inline-flex;align-items:center;justify-content:center;padding:12px 24px;border-radius:999px;border:1px solid var(--border);background:var(--sticker);color:var(--bg);font-family:var(--font-body);font-size:var(--text-body);font-weight:700;line-height:1.4;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);";
+const CONFIRM_BUTTON_STYLE: &str = "display:inline-flex;align-items:center;justify-content:center;padding:8px 16px;border-radius:999px;border:1px solid var(--accent);background:var(--bg);color:var(--accent);font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.4;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);";
+const KEEP_BUTTON_STYLE: &str = "display:inline-flex;align-items:center;justify-content:center;padding:8px 16px;border-radius:999px;border:1px solid var(--border);background:var(--sticker);color:var(--bg);font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.4;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);";
+
+// Inline clear-confirmation strip: title + explanation on the left, the two
+// decisions on the right.
+const CONFIRM_STRIP_STYLE: &str = "display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:12px 24px;border-radius:16px;border:1px solid var(--accent);background:var(--card);";
+const CONFIRM_TEXT_STYLE: &str = "display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;";
+const CONFIRM_TITLE_STYLE: &str =
+    "font-size:var(--text-body);font-weight:600;line-height:1.3;color:var(--text);";
+const CONFIRM_HINT_STYLE: &str =
+    "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);";
+const CONFIRM_ACTIONS_STYLE: &str =
+    "display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-left:auto;";
+
+// Error and empty states use the same surface card as the table so the screen
+// never drops to a bare box.
+const ERROR_STYLE: &str = "padding:12px 16px;border-radius:16px;border:1px solid var(--danger);background:var(--card);color:var(--danger);font-size:var(--text-caption);line-height:1.4;overflow-wrap:anywhere;";
+const EMPTY_STYLE: &str = "padding:24px;border-radius:24px;border:1px solid var(--border);background:var(--card);color:var(--text-muted);font-size:var(--text-body);line-height:1.5;";
+
+// History table: one surface card with an uppercase header row and nested
+// dark rows. The grid columns are shared by the head and every row so the
+// values line up under their headings.
+const TABLE_STYLE: &str = "display:flex;flex-direction:column;gap:8px;padding:24px;border-radius:24px;border:1px solid var(--border);background:var(--card);min-width:0;";
+const TABLE_HEAD_STYLE: &str = "display:grid;grid-template-columns:160px minmax(0,1fr) 110px minmax(180px,340px) 150px;gap:16px;align-items:center;padding:4px 16px;";
+const COL_HEAD_STYLE: &str = "font-size:var(--text-micro);font-weight:600;line-height:1.4;letter-spacing:0.08em;text-transform:uppercase;color:var(--text-muted);";
+const ROW_STYLE: &str = "display:grid;grid-template-columns:160px minmax(0,1fr) 110px minmax(180px,340px) 150px;gap:16px;align-items:center;padding:14px 16px;border-radius:12px;background:var(--bg);border:1px solid var(--border);min-width:0;";
+const WHEN_STYLE: &str = "font-size:var(--text-caption);font-weight:600;line-height:1.4;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+const GAME_STYLE: &str = "display:flex;flex-direction:column;gap:4px;min-width:0;";
+const GAME_TITLE_STYLE: &str = "font-size:var(--text-body);font-weight:600;line-height:1.3;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+const GAME_KEY_STYLE: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+const MODE_STYLE: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.4;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+const OUTCOME_STYLE: &str = "font-size:var(--text-caption);font-weight:600;line-height:1.4;color:var(--text);overflow-wrap:anywhere;min-width:0;";
+const OUTCOME_FAILURE_STYLE: &str = "font-size:var(--text-caption);font-weight:600;line-height:1.4;color:var(--accent);overflow-wrap:anywhere;min-width:0;";
+const TRANSCRIPT_STYLE: &str = "display:flex;align-items:center;min-width:0;";
+const NO_TRANSCRIPT_STYLE: &str =
+    "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);";
 
 #[derive(Props, Clone, PartialEq)]
 pub struct HistoryViewProps {
@@ -107,129 +177,209 @@ pub fn HistoryView(props: HistoryViewProps) -> Element {
             .replace("{total}", &total.to_string())
             .replace("{failures}", &failures.to_string())
     };
+    let summary_pill = summary.clone();
 
     rsx! {
         div {
-            style: "display:flex;flex-direction:column;gap:12px;padding:0 32px 40px;min-height:0;",
+            style: PAGE_STYLE,
 
+            // Title, description and the raised session summary pill.
             div {
-                style: "display:flex;flex-direction:column;gap:4px;",
-                span {
-                    style: "font-size:16px;font-weight:600;color:#ffffff;",
-                    {t("history.title")}
+                style: INTRO_STYLE,
+                div {
+                    style: INTRO_COPY_STYLE,
+                    h1 {
+                        style: TITLE_STYLE,
+                        {t("history.title")}
+                    }
+                    p {
+                        style: DESCRIPTION_STYLE,
+                        {t("history.description")}
+                    }
                 }
-                span {
-                    style: "font-size:12px;color:#78788a;line-height:1.5;",
-                    {t("history.description")}
+                div {
+                    style: SUMMARY_PILL_STYLE,
+                    "{summary_pill}"
                 }
             }
 
+            // Summary text and the two top-level actions.
             div {
-                style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;",
+                style: TOOLBAR_STYLE,
                 span {
-                    style: "font-size:12px;color:#a8a8b8;",
+                    style: TOOLBAR_SUMMARY_STYLE,
                     "{summary}"
                 }
-                button {
-                    onclick: move |_| {
-                        let db = refresh_db.clone();
-                        spawn(async move {
-                            reload(db, stored, error).await;
-                        });
-                    },
-                    style: "margin-left:auto;padding:6px 12px;border-radius:8px;border:1px solid #3a3a4c;background:#2e3a56;color:#ffffff;font-size:12px;cursor:pointer;",
-                    {t("action.refresh")}
-                }
-                if confirming_clear {
-                    button {
-                        onclick: move |_| {
-                            let db = clear_db.clone();
-                            spawn(async move {
-                                let Some(db) = db else {
-                                    error.set(t("history.needs_db").to_string());
-                                    return;
-                                };
-                                match db.clear_launches(None).await {
-                                    Ok(removed) => {
-                                        eprintln!("[pitagames] cleared {removed} history row(s)");
-                                        confirming.set(false);
-                                        revision.set(revision() + 1);
-                                        reload(Some(db), stored, error).await;
-                                    }
-                                    Err(message) => error.set(
-                                        t("history.clear_error").replace("{error}", &message.to_string()),
-                                    ),
-                                }
-                            });
-                        },
-                        style: "padding:6px 12px;border-radius:8px;border:1px solid #5a2c2c;background:#3a1e1e;color:#f0b0b0;font-size:12px;cursor:pointer;",
-                        {t("history.confirm_clear")}
-                    }
-                    button {
-                        onclick: move |_| confirming.set(false),
-                        style: "padding:6px 12px;border-radius:8px;border:1px solid #2c2c38;background:#14141c;color:#78788a;font-size:12px;cursor:pointer;",
-                        {t("history.keep")}
-                    }
-                } else {
+                div {
+                    style: TOOLBAR_ACTIONS_STYLE,
                     button {
                         disabled: total == 0,
                         onclick: move |_| confirming.set(true),
                         style: if total == 0 {
-                            "padding:6px 12px;border-radius:8px;border:1px solid #26262f;background:#1a1a22;color:#5a5a68;font-size:12px;cursor:default;"
+                            CLEAR_BUTTON_DISABLED_STYLE
                         } else {
-                            "padding:6px 12px;border-radius:8px;border:1px solid #4a2c2c;background:#2a1e1e;color:#e0a0a0;font-size:12px;cursor:pointer;"
+                            CLEAR_BUTTON_STYLE
                         },
                         {t("history.clear")}
+                    }
+                    button {
+                        onclick: move |_| {
+                            let db = refresh_db.clone();
+                            spawn(async move {
+                                reload(db, stored, error).await;
+                            });
+                        },
+                        style: REFRESH_BUTTON_STYLE,
+                        {t("action.refresh")}
+                    }
+                }
+            }
+
+            // Two-click clear confirmation, inline between the toolbar and the
+            // table so the destructive choice never hides the data it affects.
+            if confirming_clear {
+                div {
+                    style: CONFIRM_STRIP_STYLE,
+                    div {
+                        style: CONFIRM_TEXT_STYLE,
+                        span {
+                            style: CONFIRM_TITLE_STYLE,
+                            {t("penpot.history.confirm_title")}
+                        }
+                        span {
+                            style: CONFIRM_HINT_STYLE,
+                            {t("penpot.history.confirm_hint")}
+                        }
+                    }
+                    div {
+                        style: CONFIRM_ACTIONS_STYLE,
+                        button {
+                            onclick: move |_| {
+                                let db = clear_db.clone();
+                                spawn(async move {
+                                    let Some(db) = db else {
+                                        error.set(t("history.needs_db").to_string());
+                                        return;
+                                    };
+                                    match db.clear_launches(None).await {
+                                        Ok(removed) => {
+                                            eprintln!("[pitagames] cleared {removed} history row(s)");
+                                            confirming.set(false);
+                                            revision.set(revision() + 1);
+                                            reload(Some(db), stored, error).await;
+                                        }
+                                        Err(message) => error.set(
+                                            t("history.clear_error").replace("{error}", &message.to_string()),
+                                        ),
+                                    }
+                                });
+                            },
+                            style: CONFIRM_BUTTON_STYLE,
+                            {t("history.confirm_clear")}
+                        }
+                        button {
+                            onclick: move |_| confirming.set(false),
+                            style: KEEP_BUTTON_STYLE,
+                            {t("history.keep")}
+                        }
                     }
                 }
             }
 
             if !error_text.is_empty() {
                 div {
-                    style: "padding:10px 14px;border-radius:8px;background:#3a1e1e;color:#e8a0a0;font-size:12px;",
+                    role: "alert",
+                    style: ERROR_STYLE,
                     "{error_text}"
                 }
             }
 
             if rows.is_empty() {
                 div {
-                    style: "padding:16px;border-radius:10px;background:#1a1a22;border:1px solid #26262f;color:#78788a;font-size:12px;",
+                    style: EMPTY_STYLE,
                     {t("history.empty_hint")}
                 }
             } else {
-                for row in rows {
+                div {
+                    role: "table",
+                    style: TABLE_STYLE,
                     div {
-                        key: "{row.key}",
-                        style: "display:flex;align-items:center;gap:12px;padding:10px 14px;border-radius:10px;background:#1a1a22;border:1px solid #26262f;",
+                        role: "row",
+                        style: TABLE_HEAD_STYLE,
                         span {
-                            style: "font-size:12px;color:#a8a8b8;min-width:88px;",
-                            "{row.when}"
+                            role: "columnheader",
+                            style: COL_HEAD_STYLE,
+                            {t("penpot.history.col_when")}
                         }
+                        span {
+                            role: "columnheader",
+                            style: COL_HEAD_STYLE,
+                            {t("penpot.history.col_game")}
+                        }
+                        span {
+                            role: "columnheader",
+                            style: COL_HEAD_STYLE,
+                            {t("penpot.history.col_mode")}
+                        }
+                        span {
+                            role: "columnheader",
+                            style: COL_HEAD_STYLE,
+                            {t("penpot.history.col_outcome")}
+                        }
+                        span {
+                            role: "columnheader",
+                            style: COL_HEAD_STYLE,
+                            {t("penpot.history.col_transcript")}
+                        }
+                    }
+                    for row in rows {
                         div {
-                            style: "display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;",
+                            key: "{row.key}",
+                            role: "row",
+                            style: ROW_STYLE,
                             span {
-                                style: "font-size:13px;color:#e8e8ee;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
-                                "{row.title}"
+                                role: "cell",
+                                style: WHEN_STYLE,
+                                "{row.when}"
+                            }
+                            div {
+                                role: "cell",
+                                style: GAME_STYLE,
+                                span {
+                                    style: GAME_TITLE_STYLE,
+                                    "{row.title}"
+                                }
+                                span {
+                                    style: GAME_KEY_STYLE,
+                                    "{row.game_key}"
+                                }
                             }
                             span {
-                                style: "font-family:monospace;font-size:10px;color:#5a5a68;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
-                                "{row.game_key}"
+                                role: "cell",
+                                style: MODE_STYLE,
+                                "{row.mode}"
                             }
-                        }
-                        span {
-                            style: "font-family:monospace;font-size:11px;color:#7a9ad6;min-width:76px;",
-                            "{row.mode}"
-                        }
-                        span {
-                            style: if row.ok {
-                                "font-size:12px;color:#b8dcc4;min-width:180px;"
-                            } else {
-                                "font-size:12px;color:#e8c890;min-width:180px;"
-                            },
-                            "{row.verdict}"
-                        }
-                        if let Some(log) = row.log.clone() {
-                            CopyButton { text: log, label: t("history.copy_log_path").to_string() }
+                            span {
+                                role: "cell",
+                                style: if row.ok {
+                                    OUTCOME_STYLE
+                                } else {
+                                    OUTCOME_FAILURE_STYLE
+                                },
+                                "{row.verdict}"
+                            }
+                            div {
+                                role: "cell",
+                                style: TRANSCRIPT_STYLE,
+                                if let Some(log) = row.log.clone() {
+                                    CopyButton { text: log, label: t("history.copy_log_path").to_string() }
+                                } else {
+                                    span {
+                                        style: NO_TRANSCRIPT_STYLE,
+                                        {t("penpot.history.no_transcript")}
+                                    }
+                                }
+                            }
                         }
                     }
                 }

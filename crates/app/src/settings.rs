@@ -13,6 +13,13 @@
 //! [`Intent`] the component carries out (switch the live shell, run a sync,
 //! restore Steam, open Controls). A headless test asserts every control writes
 //! the field it names and that the built [`FocusGraph`] is trap-free.
+//!
+//! The visual layer follows the Penpot "Settings" board: an intro bar with the
+//! title, description and saved-state pill, then a two-column workspace of
+//! cards (Look & feel and Behaviour on the left; Compatibility & Steam and
+//! Storage & maintenance on the right) with the read-only Runtime paths in a
+//! full-width card below. Every control keeps its own row, segmented option,
+//! toggle, stepper or pill so the focus graph still reaches every action.
 
 use dioxus::prelude::*;
 use pitagames_core::GameId;
@@ -117,19 +124,24 @@ pub enum Intent {
 /// row and Up/Down walk the sections. The grouping is the single source of the
 /// cell order, so [`cells`] and [`bands`] cannot disagree.
 fn rows(storage: &pitagames_core::storage::StorageConfig) -> Vec<Vec<Control>> {
+    // Reading order follows the two-column Penpot workspace: the left cards
+    // first (Look & feel, then Behaviour), then the right cards (Compatibility
+    // & Steam, then Storage & maintenance). Each row is still one band, so the
+    // d-pad walks the same controls in the same grouping, just without jumping
+    // back up to a control in the card above.
     let mut rows = vec![
         vec![
             Control::Shell(Shell::Desktop),
             Control::Shell(Shell::Console),
         ],
+        vec![Control::UiScale(-1), Control::UiScale(1)],
+        vec![Control::SafeArea(-1), Control::SafeArea(1)],
+        vec![Control::Cursor(-1), Control::Cursor(1)],
         vec![
             Control::StartMode(StartMode::Desktop),
             Control::StartMode(StartMode::Console),
             Control::StartMode(StartMode::Remember),
         ],
-        vec![Control::UiScale(-1), Control::UiScale(1)],
-        vec![Control::SafeArea(-1), Control::SafeArea(1)],
-        vec![Control::Cursor(-1), Control::Cursor(1)],
         vec![
             Control::ReduceAnimations,
             Control::ConsoleFullscreen,
@@ -372,23 +384,7 @@ pub struct SettingsProps {
     pub proton: Option<DiscoveryReport>,
 }
 
-/// A section's small uppercase label.
-#[derive(Props, Clone, PartialEq)]
-struct SectionLabelProps {
-    label: &'static str,
-}
-
-#[allow(non_snake_case)]
-fn SectionLabel(props: SectionLabelProps) -> Element {
-    rsx! {
-        span {
-            style: "font-size:var(--text-caption);text-transform:uppercase;letter-spacing:0.06em;color:var(--text-muted);",
-            "{props.label}"
-        }
-    }
-}
-
-/// A read-only label/path line.
+/// A read-only label/path line inside a card.
 #[derive(Props, Clone, PartialEq)]
 struct PathLineProps {
     label: &'static str,
@@ -399,13 +395,13 @@ struct PathLineProps {
 fn PathLine(props: PathLineProps) -> Element {
     rsx! {
         div {
-            style: "display:flex;gap:10px;font-size:var(--text-caption);",
+            style: "display:flex;gap:4px 12px;flex-wrap:wrap;font-size:var(--text-caption);min-width:0;",
             span {
-                style: "min-width:9rem;color:var(--text-muted);",
+                style: "min-width:8rem;color:var(--text-muted);font-weight:600;",
                 "{props.label}"
             }
             span {
-                style: "color:var(--text-secondary);overflow-wrap:anywhere;font-family:monospace;",
+                style: "color:var(--text-secondary);overflow-wrap:anywhere;font-family:monospace;flex:1;min-width:0;",
                 "{props.path}"
             }
         }
@@ -513,411 +509,618 @@ pub fn SettingsView(props: SettingsProps) -> Element {
     // render call site below reading the same list the action drain walks.
     let index_of = |control: Control| index_of(&current.storage, control);
 
+    let saved_label = if status_text.is_empty() {
+        t("penpot.settings.all_saved").to_string()
+    } else {
+        status_text.clone()
+    };
+
     rsx! {
         div {
-            style: "display:flex;flex-direction:column;gap:18px;padding:0 32px 40px;max-width:900px;",
+            style: "display:flex;flex-direction:column;gap:24px;box-sizing:border-box;width:100%;padding:24px calc(64px * var(--ui-scale, 1)) 40px;font-family:var(--font-body);color:var(--text);",
 
+            // Intro bar: page title and description on the left, the saved-state
+            // pill on the right, as in the Penpot board.
             div {
-                style: "display:flex;flex-direction:column;gap:6px;",
-                span {
-                    style: "font-size:var(--text-heading);font-weight:600;color:var(--text);",
-                    {t("settings.title")}
+                style: "display:flex;align-items:center;justify-content:space-between;gap:32px;flex-wrap:wrap;",
+                div {
+                    style: "display:flex;flex-direction:column;gap:8px;min-width:0;flex:1 1 480px;",
+                    h2 {
+                        style: "{page_title_style()}",
+                        {t("settings.title")}
+                    }
+                    p {
+                        style: "{page_description_style()}",
+                        {t("settings.description")}
+                    }
                 }
                 span {
-                    style: "font-size:var(--text-caption);color:var(--text-muted);line-height:1.5;",
-                    {t("settings.description")}
+                    role: "status",
+                    "aria-live": "polite",
+                    style: "{status_pill_style(status_bad)}",
+                    "{saved_label}"
                 }
             }
 
-            // -- Theme (the live shell) -----------------------------------
+            // Two-column workspace: Look & feel over Behaviour on the left,
+            // Compatibility & Steam over Storage & maintenance on the right.
             div {
-                style: "display:flex;flex-direction:column;gap:8px;",
-                SectionLabel { label: t("settings.theme") }
+                style: "display:flex;align-items:flex-start;gap:24px;flex-wrap:wrap;",
+
+                // -- Left column ------------------------------------------
                 div {
-                    style: "display:flex;flex-wrap:wrap;gap:8px;",
-                    for shell_choice in [Shell::Desktop, Shell::Console] {
-                        button {
-                            key: "theme-{shell_choice.as_str()}",
-                            onclick: move |_| activate(Control::Shell(shell_choice), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                            style: "{chip_style(selected(Control::Shell(shell_choice), &current, live_shell))}{focus::ring_style(focused == Some(index_of(Control::Shell(shell_choice))))}",
-                            "{shell_choice.label()}"
+                    style: "flex:2.14 1 720px;min-width:0;display:flex;flex-direction:column;gap:16px;",
+
+                    // Look & feel
+                    section {
+                        style: "{card_style()}",
+                        h3 {
+                            style: "{card_title_style()}",
+                            {t("penpot.settings.look_feel")}
                         }
-                    }
-                }
-                span {
-                    style: "{hint_style()}",
-                    {t("settings.theme_hint")}
-                }
-            }
 
-            // -- Start mode -----------------------------------------------
-            div {
-                style: "display:flex;flex-direction:column;gap:8px;",
-                SectionLabel { label: t("settings.start_mode") }
-                div {
-                    style: "display:flex;flex-wrap:wrap;gap:8px;",
-                    for mode in [StartMode::Desktop, StartMode::Console, StartMode::Remember] {
-                        button {
-                            key: "start-{mode.as_str()}",
-                            onclick: move |_| activate(Control::StartMode(mode), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                            style: "{chip_style(selected(Control::StartMode(mode), &current, live_shell))}{focus::ring_style(focused == Some(index_of(Control::StartMode(mode))))}",
-                            "{mode.label()}"
-                        }
-                    }
-                }
-            }
-
-            // -- Display numbers ------------------------------------------
-            div {
-                style: "display:flex;flex-direction:column;gap:10px;",
-                SectionLabel { label: t("settings.display") }
-                div {
-                    style: "{stepper_style()}",
-                    span {
-                        style: "{stepper_label_style()}",
-                        {t("settings.ui_scale")}
-                    }
-                    button {
-                        onclick: move |_| activate(Control::UiScale(-1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        "aria-label": t("settings.ui_scale_down"),
-                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::UiScale(-1))))}",
-                        "−"
-                    }
-                    span {
-                        style: "{stepper_value_style()}",
-                        "{current.ui.display.ui_scale:.2}×"
-                    }
-                    button {
-                        onclick: move |_| activate(Control::UiScale(1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        "aria-label": t("settings.ui_scale_up"),
-                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::UiScale(1))))}",
-                        "+"
-                    }
-                }
-                div {
-                    style: "{stepper_style()}",
-                    span {
-                        style: "{stepper_label_style()}",
-                        {t("settings.safe_area")}
-                    }
-                    button {
-                        onclick: move |_| activate(Control::SafeArea(-1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        "aria-label": t("settings.safe_area_down"),
-                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::SafeArea(-1))))}",
-                        "−"
-                    }
-                    span {
-                        style: "{stepper_value_style()}",
-                        "{current.ui.display.safe_area_pct}%"
-                    }
-                    button {
-                        onclick: move |_| activate(Control::SafeArea(1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        "aria-label": t("settings.safe_area_up"),
-                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::SafeArea(1))))}",
-                        "+"
-                    }
-                }
-                div {
-                    style: "{stepper_style()}",
-                    span {
-                        style: "{stepper_label_style()}",
-                        {t("settings.cursor")}
-                    }
-                    button {
-                        onclick: move |_| activate(Control::Cursor(-1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        "aria-label": t("settings.cursor_down"),
-                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::Cursor(-1))))}",
-                        "−"
-                    }
-                    span {
-                        style: "{stepper_value_style()}",
-                        "{cursor_label(current.ui.display.hide_cursor_ms)}"
-                    }
-                    button {
-                        onclick: move |_| activate(Control::Cursor(1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        "aria-label": t("settings.cursor_up"),
-                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::Cursor(1))))}",
-                        "+"
-                    }
-                }
-            }
-
-            // -- Motion, window and safe mode -----------------------------
-            div {
-                style: "display:flex;flex-direction:column;gap:8px;",
-                SectionLabel { label: t("settings.behaviour") }
-                div {
-                    style: "display:flex;flex-wrap:wrap;gap:8px;",
-                    button {
-                        onclick: move |_| activate(Control::ReduceAnimations, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{toggle_style(is_on(Control::ReduceAnimations, &current))}{focus::ring_style(focused == Some(index_of(Control::ReduceAnimations)))}",
-                        span { style: "font-weight:600;", {t("settings.reduce_animations")} }
-                        span { style: "opacity:0.8;", {on_off(is_on(Control::ReduceAnimations, &current))} }
-                    }
-                    button {
-                        onclick: move |_| activate(Control::ConsoleFullscreen, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{toggle_style(is_on(Control::ConsoleFullscreen, &current))}{focus::ring_style(focused == Some(index_of(Control::ConsoleFullscreen)))}",
-                        span { style: "font-weight:600;", {t("settings.console_fullscreen")} }
-                        span { style: "opacity:0.8;", {on_off(is_on(Control::ConsoleFullscreen, &current))} }
-                    }
-                    button {
-                        onclick: move |_| activate(Control::SafeMode, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{toggle_style(is_on(Control::SafeMode, &current))}{focus::ring_style(focused == Some(index_of(Control::SafeMode)))}",
-                        span { style: "font-weight:600;", {t("settings.safe_mode")} }
-                        span { style: "opacity:0.8;", {on_off(is_on(Control::SafeMode, &current))} }
-                    }
-                }
-                span {
-                    style: "{hint_style()}",
-                    {t("settings.safe_mode_hint")}
-                }
-            }
-
-            // -- Wrapper defaults -----------------------------------------
-            div {
-                style: "display:flex;flex-direction:column;gap:8px;",
-                SectionLabel { label: t("settings.wrappers") }
-                div {
-                    style: "display:flex;flex-wrap:wrap;gap:8px;",
-                    button {
-                        onclick: move |_| activate(Control::WrapperGamemode, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{toggle_style(is_on(Control::WrapperGamemode, &current))}{focus::ring_style(focused == Some(index_of(Control::WrapperGamemode)))}",
-                        span { style: "font-weight:600;", {t("settings.wrapper_gamemode")} }
-                        span { style: "opacity:0.8;", {on_off(is_on(Control::WrapperGamemode, &current))} }
-                    }
-                    button {
-                        onclick: move |_| activate(Control::WrapperMangohud, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{toggle_style(is_on(Control::WrapperMangohud, &current))}{focus::ring_style(focused == Some(index_of(Control::WrapperMangohud)))}",
-                        span { style: "font-weight:600;", {t("settings.wrapper_mangohud")} }
-                        span { style: "opacity:0.8;", {on_off(is_on(Control::WrapperMangohud, &current))} }
-                    }
-                    button {
-                        onclick: move |_| activate(Control::WrapperGamescope, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{toggle_style(is_on(Control::WrapperGamescope, &current))}{focus::ring_style(focused == Some(index_of(Control::WrapperGamescope)))}",
-                        span { style: "font-weight:600;", {t("settings.wrapper_gamescope")} }
-                        span { style: "opacity:0.8;", {on_off(is_on(Control::WrapperGamescope, &current))} }
-                    }
-                }
-                span {
-                    style: "{hint_style()}",
-                    {t("settings.wrappers_hint")}
-                }
-            }
-
-            // -- Compat database ------------------------------------------
-            div {
-                style: "display:flex;flex-direction:column;gap:8px;",
-                SectionLabel { label: t("settings.compat") }
-                div {
-                    style: "display:flex;flex-wrap:wrap;gap:8px;",
-                    button {
-                        onclick: move |_| activate(Control::CompatSync, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{toggle_style(is_on(Control::CompatSync, &current))}{focus::ring_style(focused == Some(index_of(Control::CompatSync)))}",
-                        span { style: "font-weight:600;", {t("settings.compat_sync")} }
-                        span { style: "opacity:0.8;", {on_off(is_on(Control::CompatSync, &current))} }
-                    }
-                    button {
-                        onclick: move |_| activate(Control::CompatSyncNow, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::CompatSyncNow)))}",
-                        {t("settings.sync_now")}
-                    }
-                }
-                span {
-                    style: "{hint_style()}",
-                    {t("settings.compat_sync_hint")}
-                }
-                if let Some(target) = compat_target.clone() {
-                    PathLine {
-                        label: t("settings.compat_target"),
-                        path: target.display().to_string(),
-                    }
-                }
-            }
-
-            // -- Games storage --------------------------------------------
-            div {
-                style: "display:flex;flex-direction:column;gap:10px;",
-                SectionLabel { label: t("settings.storage") }
-                span {
-                    style: "{hint_style()}",
-                    {t("settings.storage_hint")}
-                }
-                for target in StorageTarget::ALL {
-                    div {
-                        style: "{storage_row_style()}",
+                        // Theme (the live shell)
                         div {
-                            style: "display:flex;flex-direction:column;gap:3px;min-width:0;flex:1;",
-                            span {
-                                style: "font-size:var(--text-caption);font-weight:600;color:var(--text-secondary);",
-                                {target.label()}
+                            style: "{row_style()}",
+                            div {
+                                style: "{row_label_col_style()}",
+                                span {
+                                    style: "{row_label_style()}",
+                                    {t("settings.theme")}
+                                }
+                                span {
+                                    style: "{row_hint_style()}",
+                                    {t("settings.theme_hint")}
+                                }
                             }
-                            span {
-                                style: "font-family:monospace;font-size:var(--text-caption);color:var(--text);overflow-wrap:anywhere;",
-                                {target.display_value(&current.storage)}
-                            }
-                            span {
-                                style: "{verdict_style(validations_snapshot.get(target))}",
-                                {target.verdict_message(&validations_snapshot, &current.storage)}
+                            div {
+                                style: "{segment_style()}",
+                                for shell_choice in [Shell::Desktop, Shell::Console] {
+                                    button {
+                                        key: "theme-{shell_choice.as_str()}",
+                                        "aria-pressed": format!("{}", selected(Control::Shell(shell_choice), &current, live_shell)),
+                                        onclick: move |_| activate(Control::Shell(shell_choice), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                        style: "{segment_option_style(selected(Control::Shell(shell_choice), &current, live_shell))}{focus::ring_style(focused == Some(index_of(Control::Shell(shell_choice))))}",
+                                        "{shell_choice.label()}"
+                                    }
+                                }
                             }
                         }
+
+                        // Display numbers
                         div {
-                            style: "display:flex;gap:8px;flex-shrink:0;",
-                            button {
-                                onclick: move |_| activate(Control::Storage(StorageAction::Edit(target)), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                                style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::Edit(target)))))}",
-                                {t("settings.storage.choose")}
+                            role: "group",
+                            "aria-label": t("settings.display"),
+                            style: "display:flex;flex-direction:column;gap:12px;min-width:0;",
+
+                            // UI scale
+                            div {
+                                style: "{row_style()}",
+                                div {
+                                    style: "{row_label_col_style()}",
+                                    span {
+                                        style: "{row_label_style()}",
+                                        {t("settings.ui_scale")}
+                                    }
+                                    span {
+                                        style: "{row_hint_style()}",
+                                        {t("penpot.settings.ui_scale_hint")}
+                                    }
+                                }
+                                div {
+                                    style: "{stepper_style()}",
+                                    button {
+                                        "aria-label": t("settings.ui_scale_down"),
+                                        onclick: move |_| activate(Control::UiScale(-1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::UiScale(-1))))}",
+                                        "−"
+                                    }
+                                    span {
+                                        style: "{stepper_value_style()}",
+                                        "{current.ui.display.ui_scale:.2}×"
+                                    }
+                                    button {
+                                        "aria-label": t("settings.ui_scale_up"),
+                                        onclick: move |_| activate(Control::UiScale(1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::UiScale(1))))}",
+                                        "+"
+                                    }
+                                }
+                            }
+
+                            // Overscan margin
+                            div {
+                                style: "{row_style()}",
+                                div {
+                                    style: "{row_label_col_style()}",
+                                    span {
+                                        style: "{row_label_style()}",
+                                        {t("settings.safe_area")}
+                                    }
+                                    span {
+                                        style: "{row_hint_style()}",
+                                        {t("penpot.settings.overscan_hint")}
+                                    }
+                                }
+                                div {
+                                    style: "{stepper_style()}",
+                                    button {
+                                        "aria-label": t("settings.safe_area_down"),
+                                        onclick: move |_| activate(Control::SafeArea(-1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::SafeArea(-1))))}",
+                                        "−"
+                                    }
+                                    span {
+                                        style: "{stepper_value_style()}",
+                                        "{current.ui.display.safe_area_pct}%"
+                                    }
+                                    button {
+                                        "aria-label": t("settings.safe_area_up"),
+                                        onclick: move |_| activate(Control::SafeArea(1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::SafeArea(1))))}",
+                                        "+"
+                                    }
+                                }
+                            }
+
+                            // Cursor hide delay
+                            div {
+                                style: "{row_style()}",
+                                div {
+                                    style: "{row_label_col_style()}",
+                                    span {
+                                        style: "{row_label_style()}",
+                                        {t("settings.cursor")}
+                                    }
+                                    span {
+                                        style: "{row_hint_style()}",
+                                        {t("penpot.settings.cursor_hint")}
+                                    }
+                                }
+                                div {
+                                    style: "{stepper_style()}",
+                                    button {
+                                        "aria-label": t("settings.cursor_down"),
+                                        onclick: move |_| activate(Control::Cursor(-1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::Cursor(-1))))}",
+                                        "−"
+                                    }
+                                    span {
+                                        style: "{stepper_value_style()}",
+                                        "{cursor_label(current.ui.display.hide_cursor_ms)}"
+                                    }
+                                    button {
+                                        "aria-label": t("settings.cursor_up"),
+                                        onclick: move |_| activate(Control::Cursor(1), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                        style: "{step_style()}{focus::ring_style(focused == Some(index_of(Control::Cursor(1))))}",
+                                        "+"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Behaviour
+                    section {
+                        style: "{card_style()}",
+                        h3 {
+                            style: "{card_title_style()}",
+                            {t("settings.behaviour")}
+                        }
+
+                        // Start mode
+                        div {
+                            style: "{row_style()}",
+                            div {
+                                style: "{row_label_col_style()}",
+                                span {
+                                    style: "{row_label_style()}",
+                                    {t("settings.start_mode")}
+                                }
+                                span {
+                                    style: "{row_hint_style()}",
+                                    {t("penpot.settings.start_mode_hint")}
+                                }
+                            }
+                            div {
+                                style: "{segment_style()}",
+                                for mode in [StartMode::Desktop, StartMode::Console, StartMode::Remember] {
+                                    button {
+                                        key: "start-{mode.as_str()}",
+                                        "aria-pressed": format!("{}", selected(Control::StartMode(mode), &current, live_shell)),
+                                        onclick: move |_| activate(Control::StartMode(mode), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                        style: "{segment_option_style(selected(Control::StartMode(mode), &current, live_shell))}{focus::ring_style(focused == Some(index_of(Control::StartMode(mode))))}",
+                                        "{mode.label()}"
+                                    }
+                                }
+                            }
+                        }
+
+                        // Motion
+                        div {
+                            style: "{row_style()}",
+                            div {
+                                style: "{row_label_col_style()}",
+                                span {
+                                    style: "{row_label_style()}",
+                                    {t("settings.reduce_animations")}
+                                }
+                                span {
+                                    style: "{row_hint_style()}",
+                                    {t("penpot.settings.reduce_motion_hint")}
+                                }
                             }
                             button {
-                                onclick: move |_| activate(Control::Storage(StorageAction::Clear(target)), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                                style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::Clear(target)))))}",
-                                {t("settings.storage.clear")}
+                                "aria-label": format!("{}: {}", t("settings.reduce_animations"), on_off(is_on(Control::ReduceAnimations, &current))),
+                                "aria-pressed": format!("{}", is_on(Control::ReduceAnimations, &current)),
+                                onclick: move |_| activate(Control::ReduceAnimations, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                style: "{toggle_track_style(is_on(Control::ReduceAnimations, &current))}{focus::ring_style(focused == Some(index_of(Control::ReduceAnimations)))}",
+                                span { style: "{toggle_knob_style(is_on(Control::ReduceAnimations, &current))}" }
                             }
                         }
-                    }
-                }
 
-                // Extra library roots: folders the launcher scans for local and
-                // imported games, the same way it scans its own locations.
-                div {
-                    style: "display:flex;flex-direction:column;gap:8px;margin-top:8px;",
-                    span {
-                        style: "font-size:var(--text-caption);font-weight:600;color:var(--text-secondary);",
-                        {t("settings.storage.roots")}
-                    }
-                    // Add sits above the list so its focus cell id is stable
-                    // as roots come and go; each root then gets its Remove row.
-                    button {
-                        onclick: move |_| activate(Control::Storage(StorageAction::AddRoot), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::AddRoot))))}",
-                        {t("settings.storage.add_root")}
-                    }
-                    for (index, root) in current.storage.library_roots().iter().enumerate() {
+                        // Console fullscreen
                         div {
-                            key: "root-{index}",
-                            style: "{storage_row_style()}",
-                            span {
-                                style: "font-family:monospace;font-size:var(--text-caption);color:var(--text);overflow-wrap:anywhere;flex:1;min-width:0;",
-                                {root.display().to_string()}
+                            style: "{row_style()}",
+                            div {
+                                style: "{row_label_col_style()}",
+                                span {
+                                    style: "{row_label_style()}",
+                                    {t("settings.console_fullscreen")}
+                                }
+                                span {
+                                    style: "{row_hint_style()}",
+                                    {t("penpot.settings.console_fullscreen_hint")}
+                                }
                             }
                             button {
-                                onclick: move |_| activate(Control::Storage(StorageAction::RemoveRoot(index)), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                                style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::RemoveRoot(index)))))}",
-                                {t("settings.storage.remove")}
+                                "aria-label": format!("{}: {}", t("settings.console_fullscreen"), on_off(is_on(Control::ConsoleFullscreen, &current))),
+                                "aria-pressed": format!("{}", is_on(Control::ConsoleFullscreen, &current)),
+                                onclick: move |_| activate(Control::ConsoleFullscreen, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                style: "{toggle_track_style(is_on(Control::ConsoleFullscreen, &current))}{focus::ring_style(focused == Some(index_of(Control::ConsoleFullscreen)))}",
+                                span { style: "{toggle_knob_style(is_on(Control::ConsoleFullscreen, &current))}" }
+                            }
+                        }
+
+                        // Safe mode
+                        div {
+                            style: "{row_style()}",
+                            div {
+                                style: "{row_label_col_style()}",
+                                span {
+                                    style: "{row_label_style()}",
+                                    {t("settings.safe_mode")}
+                                }
+                                span {
+                                    style: "{row_hint_style()}",
+                                    {t("settings.safe_mode_hint")}
+                                }
+                            }
+                            button {
+                                "aria-label": format!("{}: {}", t("settings.safe_mode"), on_off(is_on(Control::SafeMode, &current))),
+                                "aria-pressed": format!("{}", is_on(Control::SafeMode, &current)),
+                                onclick: move |_| activate(Control::SafeMode, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                style: "{toggle_track_style(is_on(Control::SafeMode, &current))}{focus::ring_style(focused == Some(index_of(Control::SafeMode)))}",
+                                span { style: "{toggle_knob_style(is_on(Control::SafeMode, &current))}" }
+                            }
+                        }
+
+                        // Wrapper defaults
+                        div {
+                            style: "{row_style()}",
+                            div {
+                                style: "{row_label_col_style()}",
+                                span {
+                                    style: "{row_label_style()}",
+                                    {t("settings.wrappers")}
+                                }
+                                span {
+                                    style: "{row_hint_style()}",
+                                    {t("settings.wrappers_hint")}
+                                }
+                            }
+                            div {
+                                style: "display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;",
+                                button {
+                                    "aria-pressed": format!("{}", is_on(Control::WrapperGamemode, &current)),
+                                    onclick: move |_| activate(Control::WrapperGamemode, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                    style: "{wrapper_chip_style(is_on(Control::WrapperGamemode, &current))}{focus::ring_style(focused == Some(index_of(Control::WrapperGamemode)))}",
+                                    {format!("{} {}", t("settings.wrapper_gamemode"), on_off(is_on(Control::WrapperGamemode, &current)))}
+                                }
+                                button {
+                                    "aria-pressed": format!("{}", is_on(Control::WrapperMangohud, &current)),
+                                    onclick: move |_| activate(Control::WrapperMangohud, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                    style: "{wrapper_chip_style(is_on(Control::WrapperMangohud, &current))}{focus::ring_style(focused == Some(index_of(Control::WrapperMangohud)))}",
+                                    {format!("{} {}", t("settings.wrapper_mangohud"), on_off(is_on(Control::WrapperMangohud, &current)))}
+                                }
+                                button {
+                                    "aria-pressed": format!("{}", is_on(Control::WrapperGamescope, &current)),
+                                    onclick: move |_| activate(Control::WrapperGamescope, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                    style: "{wrapper_chip_style(is_on(Control::WrapperGamescope, &current))}{focus::ring_style(focused == Some(index_of(Control::WrapperGamescope)))}",
+                                    {format!("{} {}", t("settings.wrapper_gamescope"), on_off(is_on(Control::WrapperGamescope, &current)))}
+                                }
                             }
                         }
                     }
-                    span {
-                        style: "{hint_style()}",
-                        {t("settings.storage.roots_hint")}
+                }
+
+                // -- Right column -----------------------------------------
+                div {
+                    style: "flex:1 1 360px;min-width:0;display:flex;flex-direction:column;gap:16px;",
+
+                    // Compatibility & Steam
+                    section {
+                        style: "{card_style()}",
+                        h3 {
+                            style: "{card_title_style()}",
+                            {t("penpot.settings.compatibility_steam")}
+                        }
+
+                        // Compatibility database
+                        div {
+                            role: "group",
+                            "aria-label": t("settings.compat"),
+                            style: "display:flex;flex-direction:column;gap:12px;min-width:0;",
+                            div {
+                                style: "{row_style()}",
+                                div {
+                                    style: "{row_label_col_style()}",
+                                    span {
+                                        style: "{row_label_style()}",
+                                        {t("settings.compat_sync")}
+                                    }
+                                    span {
+                                        style: "{row_hint_style()}",
+                                        {t("settings.compat_sync_hint")}
+                                    }
+                                }
+                                button {
+                                    "aria-label": format!("{}: {}", t("settings.compat_sync"), on_off(is_on(Control::CompatSync, &current))),
+                                    "aria-pressed": format!("{}", is_on(Control::CompatSync, &current)),
+                                    onclick: move |_| activate(Control::CompatSync, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                    style: "{toggle_track_style(is_on(Control::CompatSync, &current))}{focus::ring_style(focused == Some(index_of(Control::CompatSync)))}",
+                                    span { style: "{toggle_knob_style(is_on(Control::CompatSync, &current))}" }
+                                }
+                            }
+                            div {
+                                style: "display:flex;align-items:center;gap:12px;flex-wrap:wrap;",
+                                button {
+                                    onclick: move |_| activate(Control::CompatSyncNow, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                    style: "{primary_button_style()}{focus::ring_style(focused == Some(index_of(Control::CompatSyncNow)))}",
+                                    {t("settings.sync_now")}
+                                }
+                            }
+                            if let Some(target) = compat_target.clone() {
+                                PathLine {
+                                    label: t("settings.compat_target"),
+                                    path: target.display().to_string(),
+                                }
+                            }
+                        }
+
+                        // Steam configuration
+                        div {
+                            role: "group",
+                            "aria-label": t("settings.steam"),
+                            style: "display:flex;flex-direction:column;gap:12px;min-width:0;",
+                            div {
+                                style: "{row_style()}",
+                                div {
+                                    style: "{row_label_col_style()}",
+                                    span {
+                                        style: "{row_label_style()}",
+                                        {t("settings.restore_steam")}
+                                    }
+                                    span {
+                                        style: "{row_hint_style()}",
+                                        {t("settings.restore_steam_hint")}
+                                    }
+                                }
+                                button {
+                                    onclick: move |_| activate(Control::RestoreSteam, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                    style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::RestoreSteam)))}",
+                                    {t("penpot.settings.restore")}
+                                }
+                            }
+                            if let Some(dir) = backup_dir.clone() {
+                                PathLine {
+                                    label: t("settings.backup_dir"),
+                                    path: dir.display().to_string(),
+                                }
+                            }
+                        }
                     }
-                    span {
-                        style: "{hint_style()}",
-                        {t("settings.storage.roots_limitation")}
+
+                    // Storage & maintenance
+                    section {
+                        style: "{card_style()}",
+                        h3 {
+                            style: "{card_title_style()}",
+                            {t("penpot.settings.storage_maintenance")}
+                        }
+
+                        // Games storage
+                        div {
+                            style: "{row_style()}",
+                            div {
+                                style: "{row_label_col_style()}",
+                                span {
+                                    style: "{row_label_style()}",
+                                    {t("settings.storage")}
+                                }
+                                span {
+                                    style: "{row_hint_style()}",
+                                    {t("settings.storage_hint")}
+                                }
+                            }
+                        }
+                        for target in StorageTarget::ALL {
+                            div {
+                                key: "storage-{target.label()}",
+                                style: "{storage_row_style()}",
+                                div {
+                                    style: "{row_label_col_style()}",
+                                    span {
+                                        style: "font-size:var(--text-caption);font-weight:600;color:var(--text-secondary);",
+                                        {target.label()}
+                                    }
+                                    span {
+                                        style: "font-family:monospace;font-size:var(--text-caption);color:var(--text);overflow-wrap:anywhere;",
+                                        {target.display_value(&current.storage)}
+                                    }
+                                    span {
+                                        style: "{verdict_style(validations_snapshot.get(target))}",
+                                        {target.verdict_message(&validations_snapshot, &current.storage)}
+                                    }
+                                }
+                                div {
+                                    style: "display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;",
+                                    button {
+                                        onclick: move |_| activate(Control::Storage(StorageAction::Edit(target)), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                        style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::Edit(target)))))}",
+                                        {t("settings.storage.choose")}
+                                    }
+                                    button {
+                                        onclick: move |_| activate(Control::Storage(StorageAction::Clear(target)), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                        style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::Clear(target)))))}",
+                                        {t("settings.storage.clear")}
+                                    }
+                                }
+                            }
+                        }
+
+                        // Extra library roots: folders the launcher scans for local and
+                        // imported games, the same way it scans its own locations.
+                        div {
+                            style: "display:flex;flex-direction:column;gap:12px;min-width:0;",
+                            span {
+                                style: "{row_label_style()}",
+                                {t("settings.storage.roots")}
+                            }
+                            // Add sits above the list so its focus cell id is stable
+                            // as roots come and go; each root then gets its Remove row.
+                            div {
+                                style: "display:flex;flex-wrap:wrap;gap:8px;",
+                                button {
+                                    onclick: move |_| activate(Control::Storage(StorageAction::AddRoot), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                    style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::AddRoot))))}",
+                                    {t("settings.storage.add_root")}
+                                }
+                            }
+                            for (index, root) in current.storage.library_roots().iter().enumerate() {
+                                div {
+                                    key: "root-{index}",
+                                    style: "{storage_row_style()}",
+                                    span {
+                                        style: "font-family:monospace;font-size:var(--text-caption);color:var(--text);overflow-wrap:anywhere;flex:1;min-width:0;",
+                                        {root.display().to_string()}
+                                    }
+                                    button {
+                                        onclick: move |_| activate(Control::Storage(StorageAction::RemoveRoot(index)), config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                        style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::Storage(StorageAction::RemoveRoot(index)))))}",
+                                        {t("settings.storage.remove")}
+                                    }
+                                }
+                            }
+                            span {
+                                style: "{hint_style()}",
+                                {t("settings.storage.roots_hint")}
+                            }
+                            span {
+                                style: "{hint_style()}",
+                                {t("settings.storage.roots_limitation")}
+                            }
+                        }
+
+                        // Controls (the link, not a copy)
+                        div {
+                            style: "{row_style()}",
+                            div {
+                                style: "{row_label_col_style()}",
+                                span {
+                                    style: "{row_label_style()}",
+                                    {t("settings.controls")}
+                                }
+                                span {
+                                    style: "{row_hint_style()}",
+                                    {t("settings.controls_hint")}
+                                }
+                            }
+                            button {
+                                onclick: move |_| activate(Control::OpenControls, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::OpenControls)))}",
+                                {t("settings.open_controls")}
+                            }
+                        }
+
+                        // Maintenance (repair + the local settings export)
+                        div {
+                            style: "display:flex;flex-direction:column;gap:12px;min-width:0;",
+                            span {
+                                style: "{row_label_style()}",
+                                {t("settings.maintenance")}
+                            }
+                            span {
+                                style: "{row_hint_style()}",
+                                {t("settings.maintenance_hint")}
+                            }
+                            div {
+                                style: "display:flex;flex-wrap:wrap;gap:8px;",
+                                button {
+                                    onclick: move |_| activate(Control::RunRepair, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                    style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::RunRepair)))}",
+                                    {t("settings.run_repair")}
+                                }
+                                button {
+                                    onclick: move |_| activate(Control::ExportSettings, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                    style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::ExportSettings)))}",
+                                    {t("settings.export_settings")}
+                                }
+                                button {
+                                    onclick: move |_| activate(Control::SaveExport, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
+                                    style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::SaveExport)))}",
+                                    {t("settings.save_export")}
+                                }
+                            }
+                            if let Some(text) = export_snapshot.clone() {
+                                div {
+                                    style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
+                                    span {
+                                        style: "{hint_style()}",
+                                        {t("settings.export_preview")}
+                                    }
+                                    CopyButton { text: text.clone() }
+                                }
+                                pre {
+                                    style: "margin:0;padding:12px;border-radius:12px;background:var(--bg);border:1px solid var(--border);color:var(--text-secondary);font-family:monospace;font-size:var(--text-micro);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;max-height:320px;overflow-y:auto;box-sizing:border-box;",
+                                    "{text}"
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // -- Steam configuration --------------------------------------
-            div {
-                style: "display:flex;flex-direction:column;gap:8px;",
-                SectionLabel { label: t("settings.steam") }
-                button {
-                    onclick: move |_| activate(Control::RestoreSteam, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                    style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::RestoreSteam)))}",
-                    {t("settings.restore_steam")}
+            // Runtime paths: read-only facts about this machine, in the same
+            // card language below the two-column workspace.
+            section {
+                style: "{card_style()}",
+                h3 {
+                    style: "{card_title_style()}",
+                    {t("settings.runtime")}
                 }
-                span {
-                    style: "{hint_style()}",
-                    {t("settings.restore_steam_hint")}
-                }
-                if let Some(dir) = backup_dir.clone() {
-                    PathLine {
-                        label: t("settings.backup_dir"),
-                        path: dir.display().to_string(),
-                    }
-                }
-            }
-
-            // -- Runtime paths --------------------------------------------
-            div {
-                style: "display:flex;flex-direction:column;gap:6px;",
-                SectionLabel { label: t("settings.runtime") }
                 for (label, value) in runtime {
                     div {
-                        style: "display:flex;gap:10px;font-size:var(--text-caption);",
+                        style: "display:flex;gap:4px 12px;flex-wrap:wrap;font-size:var(--text-caption);min-width:0;",
                         span {
-                            style: "min-width:9rem;color:var(--text-muted);",
+                            style: "min-width:9rem;color:var(--text-muted);font-weight:600;",
                             "{label}"
                         }
                         span {
-                            style: "color:var(--text-secondary);overflow-wrap:anywhere;font-family:monospace;",
+                            style: "color:var(--text-secondary);overflow-wrap:anywhere;font-family:monospace;flex:1;min-width:0;",
                             "{value}"
                         }
                     }
-                }
-            }
-
-            // -- Controls (the link, not a copy) --------------------------
-            div {
-                style: "display:flex;flex-direction:column;gap:8px;",
-                SectionLabel { label: t("settings.controls") }
-                button {
-                    onclick: move |_| activate(Control::OpenControls, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                    style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::OpenControls)))}",
-                    {t("settings.open_controls")}
-                }
-                span {
-                    style: "{hint_style()}",
-                    {t("settings.controls_hint")}
-                }
-            }
-
-            // -- Maintenance (repair + the local settings export) ----------
-            div {
-                style: "display:flex;flex-direction:column;gap:8px;",
-                SectionLabel { label: t("settings.maintenance") }
-                div {
-                    style: "display:flex;flex-wrap:wrap;gap:8px;",
-                    button {
-                        onclick: move |_| activate(Control::RunRepair, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::RunRepair)))}",
-                        {t("settings.run_repair")}
-                    }
-                    button {
-                        onclick: move |_| activate(Control::ExportSettings, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::ExportSettings)))}",
-                        {t("settings.export_settings")}
-                    }
-                    button {
-                        onclick: move |_| activate(Control::SaveExport, config, on_shell, library, session, status, status_error, export, validations, storage_edit, osk, osk_open),
-                        style: "{action_style()}{focus::ring_style(focused == Some(index_of(Control::SaveExport)))}",
-                        {t("settings.save_export")}
-                    }
-                }
-                span {
-                    style: "{hint_style()}",
-                    {t("settings.maintenance_hint")}
-                }
-                if let Some(text) = export_snapshot.clone() {
-                    div {
-                        style: "display:flex;align-items:center;gap:8px;",
-                        span {
-                            style: "{hint_style()}",
-                            {t("settings.export_preview")}
-                        }
-                        CopyButton { text: text.clone() }
-                    }
-                    pre {
-                        style: "margin:0;padding:12px;border-radius:8px;background:#14141b;border:1px solid #26262f;color:var(--text-secondary);font-family:monospace;font-size:var(--text-micro);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;max-height:320px;overflow-y:auto;",
-                        "{text}"
-                    }
-                }
-            }
-
-            if !status_text.is_empty() {
-                div {
-                    style: if status_bad { "padding:8px 12px;border-radius:8px;background:#3a1e1e;color:var(--danger);font-size:var(--text-caption);" } else { "padding:8px 12px;border-radius:8px;background:#1e2a24;color:var(--success);font-size:var(--text-caption);" },
-                    "{status_text}"
                 }
             }
 
@@ -1296,12 +1499,13 @@ fn runtime_lines(
     lines
 }
 
-/// The storage row's card: the label/path/verdict on the left, buttons right.
+/// The storage row's inner panel: the label/path/verdict on the left, buttons
+/// on the right, in the same dark pill language as the rest of the screen.
 ///
-/// The surface is the palette card token, so the text on it is contrast-gated
-/// like every other card (ADR-0028) rather than a one-off off-palette fill.
+/// The surface is the palette background token inside the card, so the text on
+/// it is contrast-gated like every other card (ADR-0028).
 fn storage_row_style() -> &'static str {
-    "display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:8px;background:var(--card);border:1px solid #26262f;"
+    "display:flex;align-items:center;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;min-width:0;box-sizing:border-box;padding:12px 16px;border-radius:16px;background:var(--bg);border:1px solid var(--border);"
 }
 
 /// The verdict line's colour: red for a failure, muted otherwise.
@@ -1419,55 +1623,147 @@ fn commit_root(
     }
 }
 
-fn chip_style(active: bool) -> String {
-    shell::pill_style(
-        active,
-        "calc(6px * var(--ui-scale, 1)) calc(14px * var(--ui-scale, 1))",
-        "cursor:pointer;",
-        shell::PILL_INACTIVE,
-    )
+/// The page title (Fredoka 48/600, 1.1 line-height) in the intro bar.
+fn page_title_style() -> &'static str {
+    "margin:0;font-family:var(--font-display);font-size:var(--text-title);font-weight:600;line-height:1.1;letter-spacing:-0.6px;color:var(--text);"
 }
 
-fn toggle_style(on: bool) -> String {
-    let state = if on {
-        "border:1px solid #3a5a48;background:#243a2e;color:var(--success);"
+/// The page subtitle under the title.
+fn page_description_style() -> &'static str {
+    "margin:0;font-size:var(--text-body);font-weight:500;line-height:1.5;color:var(--text-muted);"
+}
+
+/// The saved-state pill in the intro bar: the error form wears the danger
+/// border, the resting form joins the card language.
+fn status_pill_style(error: bool) -> &'static str {
+    if error {
+        "display:inline-flex;align-items:center;box-sizing:border-box;max-width:100%;padding:10px 16px;border-radius:999px;border:1px solid var(--danger);background:var(--card);color:var(--danger);font-size:var(--text-caption);font-weight:600;line-height:1.5;overflow-wrap:anywhere;"
     } else {
-        "border:1px solid #2c2c38;background:#1e1e28;color:var(--text-secondary);"
+        "display:inline-flex;align-items:center;box-sizing:border-box;max-width:100%;padding:10px 16px;border-radius:999px;border:1px solid var(--border);background:var(--card);color:var(--text);font-size:var(--text-caption);font-weight:600;line-height:1.5;overflow-wrap:anywhere;"
+    }
+}
+
+/// A card surface: `--card` fill, hairline border, 24px radius and padding.
+fn card_style() -> &'static str {
+    "display:flex;flex-direction:column;gap:12px;box-sizing:border-box;min-width:0;padding:24px;border-radius:24px;border:1px solid var(--border);background:var(--card);"
+}
+
+/// A card title (Fredoka 24/600, 1.2 line-height).
+fn card_title_style() -> &'static str {
+    "margin:0;font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);"
+}
+
+/// One label/description plus control row inside a card.
+fn row_style() -> &'static str {
+    "display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;min-width:0;"
+}
+
+/// The left column of a row: the label over its description.
+fn row_label_col_style() -> &'static str {
+    "display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 180px;"
+}
+
+/// A row label (Nunito 16/600).
+fn row_label_style() -> &'static str {
+    "font-size:var(--text-body);font-weight:600;line-height:1.3;color:var(--text);"
+}
+
+/// A row description (Nunito 14/500 muted).
+fn row_hint_style() -> &'static str {
+    "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);"
+}
+
+/// The dark segmented-control track (radius 999, 4px padding).
+fn segment_style() -> &'static str {
+    "display:inline-flex;align-items:center;flex-wrap:wrap;padding:4px;border-radius:999px;border:1px solid var(--border);background:var(--bg);box-sizing:border-box;"
+}
+
+/// One option in a segmented control: the active pill is cream with dark ink.
+fn segment_option_style(active: bool) -> String {
+    let state = if active {
+        "border:1px solid transparent;background:var(--sticker);color:var(--bg);font-weight:700;"
+    } else {
+        "border:1px solid transparent;background:transparent;color:var(--text-muted);font-weight:600;"
     };
     format!(
-        "display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:8px;font-size:var(--text-caption);cursor:pointer;{state}{}",
+        "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:6px 16px;border-radius:999px;font-family:var(--font-body);font-size:var(--text-body);line-height:1.3;white-space:nowrap;cursor:pointer;{state}{}",
         shell::HIT_FLOOR
     )
 }
 
+/// A toggle track: cream with the ink knob on the right when on, dark with a
+/// muted knob on the left when off.
+fn toggle_track_style(on: bool) -> String {
+    let (background, justify) = if on {
+        ("var(--sticker)", "flex-end")
+    } else {
+        ("var(--bg)", "flex-start")
+    };
+    format!(
+        "display:inline-flex;align-items:center;justify-content:{justify};box-sizing:border-box;width:56px;height:32px;padding:4px;border-radius:999px;border:1px solid var(--border);background:{background};cursor:pointer;{}",
+        shell::HIT_FLOOR
+    )
+}
+
+/// The circular knob inside a toggle track.
+fn toggle_knob_style(on: bool) -> &'static str {
+    if on {
+        "display:block;flex:none;width:24px;height:24px;border-radius:999px;background:var(--bg);"
+    } else {
+        "display:block;flex:none;width:24px;height:24px;border-radius:999px;background:var(--text-muted);"
+    }
+}
+
+/// A wrapper-default chip: cream when on, dark outline when off.
+fn wrapper_chip_style(on: bool) -> String {
+    let state = if on {
+        "border:1px solid transparent;background:var(--sticker);color:var(--bg);font-weight:700;"
+    } else {
+        "border:1px solid var(--border);background:var(--bg);color:var(--text-muted);font-weight:600;"
+    };
+    format!(
+        "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:8px 12px;border-radius:999px;font-family:var(--font-body);font-size:var(--text-caption);line-height:1.3;white-space:nowrap;cursor:pointer;{state}{}",
+        shell::HIT_FLOOR
+    )
+}
+
+/// The pink primary action pill ("Sync now").
+fn primary_button_style() -> String {
+    format!(
+        "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:12px 24px;border-radius:999px;border:1px solid var(--sticker);background:var(--accent);color:var(--bg);font-family:var(--font-body);font-size:var(--text-body);font-weight:700;line-height:1.5;white-space:nowrap;cursor:pointer;{}",
+        shell::HIT_FLOOR
+    )
+}
+
+/// The outlined action pill (Change, Clear, Restore, Open Controls, repair/export).
 fn action_style() -> String {
     format!(
-        "align-self:flex-start;padding:8px 14px;border-radius:8px;border:1px solid #3a3a4c;background:#242432;color:var(--text);font-size:var(--text-caption);cursor:pointer;{}",
+        "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:12px 24px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.5;white-space:nowrap;cursor:pointer;{}",
         shell::HIT_FLOOR
     )
 }
 
+/// One stepper button (the minus/plus glyph inside the pill).
 fn step_style() -> String {
     format!(
-        "padding:6px 12px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text);font-size:var(--text-caption);cursor:pointer;{}",
+        "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:4px 12px;border-radius:999px;border:1px solid transparent;background:transparent;color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1.2;cursor:pointer;{}",
         shell::HIT_FLOOR
     )
 }
 
+/// The dark stepper container: `− value +` in one pill.
 fn stepper_style() -> &'static str {
-    "display:flex;align-items:center;gap:10px;"
+    "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:4px;border-radius:999px;border:1px solid var(--border);background:var(--bg);"
 }
 
-fn stepper_label_style() -> &'static str {
-    "min-width:10rem;color:var(--text-secondary);font-size:var(--text-caption);"
-}
-
+/// The stepper's centred, tabular value label.
 fn stepper_value_style() -> &'static str {
-    "min-width:4rem;text-align:center;color:var(--text);font-variant-numeric:tabular-nums;"
+    "display:inline-block;min-width:64px;padding:0 4px;text-align:center;color:var(--text);font-size:var(--text-body);font-weight:600;line-height:1.3;font-variant-numeric:tabular-nums;"
 }
 
+/// A small muted note inside a card.
 fn hint_style() -> &'static str {
-    "font-size:var(--text-micro);color:var(--text-disabled);line-height:1.5;"
+    "font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);"
 }
 
 #[cfg(test)]

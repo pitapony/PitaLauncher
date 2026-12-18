@@ -15,12 +15,34 @@
 //! `on_done` and decides what it means (a filter, a profile name). A cancel
 //! discards the edit and leaves the screen's previous text untouched, which is
 //! why the model is seeded with a copy on open.
+//!
+//! The sheet follows the "On-screen keyboard" Penpot board: a `--surface` sheet
+//! with a Fredoka title and muted caption, a dark `--bg` input box with a cream
+//! border and pink caret, centred rows of dark keys, the editing row's pink
+//! `Done` pill, and a footer with the outlined Cancel pill on the left and the
+//! pad hint on the right. The focused key wears the board's cream `--sticker`
+//! 2px inner ring (the same no-layout-shift `border-color` + `box-shadow`
+//! technique as [`crate::focus::ring_style`], in the redesign's cream rather
+//! than the old blue).
 
 use dioxus::prelude::*;
 use pitagames_core::i18n::t;
 use pitagames_input::{OnScreenKeyboard, OskKey, OskPress};
 
-use crate::focus;
+/// The focused key's cream ring, drawn inside the existing 1px border.
+///
+/// A 1px `--sticker` border plus a 1px inset shadow reads as the board's 2px
+/// inner stroke without changing the key's layout box.
+const KEY_FOCUS: &str = "border-color:var(--sticker);box-shadow:inset 0 0 0 1px var(--sticker);";
+
+/// The unfocused counterpart; names the same properties so Dioxus clears the
+/// ring when focus moves away.
+const KEY_RING_OFF: &str = "border-color:var(--border);box-shadow:none;";
+
+/// Inline style fragment for a key's focus ring.
+fn key_ring(focused: bool) -> &'static str {
+    if focused { KEY_FOCUS } else { KEY_RING_OFF }
+}
 
 /// Props for the sheet.
 #[derive(Props, Clone, PartialEq)]
@@ -75,34 +97,38 @@ pub fn OskSheet(props: OskSheetProps) -> Element {
             })
             .collect()
     };
-    let focus = keyboard.read().focus_index();
+    let (focus, shift) = {
+        let snapshot = keyboard.read();
+        (snapshot.focus_index(), snapshot.shift())
+    };
     let (before, after) = {
         let snapshot = keyboard.read();
         let (before, after) = snapshot.split_at_caret();
         (before.to_string(), after.to_string())
     };
+    let pointer_hint = t("osk.hint_pointer");
 
     rsx! {
         div {
-            style: "position:fixed;inset:0;z-index:60;display:flex;align-items:flex-end;justify-content:center;background:rgba(8,8,12,0.62);",
+            style: "position:fixed;inset:0;z-index:60;display:flex;align-items:flex-end;justify-content:center;background:rgba(11,11,16,0.66);",
 
             div {
-                style: "width:100%;max-width:1000px;margin:0 20px 28px;padding:18px 20px 16px;box-sizing:border-box;border-radius:18px;background:#14141c;border:1px solid #34344a;box-shadow:0 18px 48px rgba(0,0,0,0.55);display:flex;flex-direction:column;gap:12px;",
+                style: "width:100%;max-width:1490px;margin:0 20px 28px;padding:24px;box-sizing:border-box;border-radius:24px;background:var(--surface);border:1px solid var(--border);box-shadow:0 18px 48px rgba(0,0,0,0.55);display:flex;flex-direction:column;gap:16px;",
 
                 div {
-                    style: "display:flex;align-items:baseline;gap:12px;",
+                    style: "display:flex;align-items:baseline;justify-content:space-between;gap:12px;",
                     span {
-                        style: "font-size:var(--text-caption);text-transform:uppercase;letter-spacing:0.08em;color:var(--accent);",
+                        style: "font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);",
                         "{title}"
                     }
                     span {
-                        style: "margin-left:auto;font-size:var(--text-micro);color:var(--text-muted);",
-                        {t("osk.hint_pointer")}
+                        style: "font-size:var(--text-caption);font-weight:500;color:var(--text-muted);",
+                        {t("penpot.osk.caption")}
                     }
                 }
 
                 div {
-                    style: "min-height:30px;padding:9px 12px;border-radius:10px;background:#1e1e28;border:1px solid #2c2c38;color:var(--text);font-size:var(--text-heading);font-family:monospace;white-space:pre-wrap;word-break:break-word;",
+                    style: "box-sizing:border-box;min-height:46px;padding:10px 16px;border-radius:12px;background:var(--bg);border:2px solid var(--sticker);color:var(--text);font-size:var(--text-body);font-weight:600;line-height:1.4;white-space:pre-wrap;word-break:break-word;",
                     span { "{before}" }
                     span {
                         style: "color:var(--accent);",
@@ -114,28 +140,33 @@ pub fn OskSheet(props: OskSheetProps) -> Element {
                 for (row_index, row) in rows.into_iter().enumerate() {
                     div {
                         key: "osk-row-{row_index}",
-                        style: "display:flex;gap:8px;",
+                        style: "display:flex;align-items:center;justify-content:center;gap:8px;",
                         for cell in row {
                             {
                                 let index = cell.index;
                                 let key = cell.key;
                                 let caption = cell.caption.clone();
                                 let focused = focus == Some(index);
-                                let ring = focus::ring_style(focused);
-                                // Space and Done get room to breathe; a long
-                                // caption (Clear, Shift) keeps its width.
-                                let grow = match key {
-                                    OskKey::Space => "flex:2.6 1 0;",
-                                    OskKey::Done => "flex:1.8 1 0;",
-                                    OskKey::Clear | OskKey::Shift => "flex:1.4 1 0;",
-                                    _ => "flex:1 1 0;",
+                                let ring = key_ring(focused);
+                                // Character keys grow to a uniform 100px cap and
+                                // centre; the editing row's keys keep the board's
+                                // fixed widths and let Space take the rest.
+                                let width = match key {
+                                    OskKey::Space => "flex:1 1 0;",
+                                    OskKey::Shift | OskKey::Backspace => "flex:0 0 120px;",
+                                    OskKey::Layer => "flex:0 0 84px;",
+                                    OskKey::CaretLeft | OskKey::CaretRight => "flex:0 0 56px;",
+                                    OskKey::Clear | OskKey::Done => "flex:0 0 88px;",
+                                    OskKey::Char { .. } => "flex:1 1 0;max-width:100px;",
                                 };
-                                let accent = match key {
-                                    OskKey::Done => "background:#2e3a56;color:#ffffff;",
-                                    OskKey::Shift if keyboard.read().shift() => {
-                                        "background:#2e3a56;color:#ffffff;"
-                                    }
-                                    _ => "background:#1e1e28;color:var(--text);",
+                                let accent = if key == OskKey::Done {
+                                    "background:var(--accent);color:var(--bg);font-weight:700;border-radius:999px;"
+                                } else if key == OskKey::Shift && shift {
+                                    "background:var(--accent);color:var(--bg);"
+                                } else if focused {
+                                    "background:var(--raised);color:var(--text);"
+                                } else {
+                                    "background:var(--bg);color:var(--text);"
                                 };
                                 rsx! {
                                     button {
@@ -151,7 +182,7 @@ pub fn OskSheet(props: OskSheetProps) -> Element {
                                                 OskPress::Idle | OskPress::Edited => {}
                                             }
                                         },
-                                        style: "{grow}min-width:var(--hit-min);min-height:var(--hit-min);height:46px;border-radius:10px;border:1px solid #2c2c38;font-size:var(--text-heading);font-weight:600;cursor:pointer;{accent}{ring}",
+                                        style: "box-sizing:border-box;{width}min-width:var(--hit-min);min-height:var(--hit-min);height:56px;border-radius:8px;border:1px solid var(--border);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;line-height:1;cursor:pointer;{accent}{ring}",
                                         "{caption}"
                                     }
                                 }
@@ -161,15 +192,16 @@ pub fn OskSheet(props: OskSheetProps) -> Element {
                 }
 
                 div {
-                    style: "display:flex;gap:10px;align-items:center;",
-                    span {
-                        style: "font-size:var(--text-micro);color:var(--text-muted);",
-                        {t("osk.hint_pad")}
-                    }
+                    style: "display:flex;align-items:center;gap:12px;",
                     button {
                         onclick: move |_| on_cancel.call(()),
-                        style: "margin-left:auto;padding:8px 16px;border-radius:10px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-body);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);",
+                        style: "box-sizing:border-box;height:46px;min-height:var(--hit-min);min-width:var(--hit-min);padding:0 20px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text);font-family:var(--font-body);font-size:var(--text-body);font-weight:600;cursor:pointer;",
                         {t("osk.cancel")}
+                    }
+                    span {
+                        style: "margin-left:auto;font-size:var(--text-caption);font-weight:500;color:var(--text-muted);",
+                        title: "{pointer_hint}",
+                        {t("osk.hint_pad")}
                     }
                 }
             }

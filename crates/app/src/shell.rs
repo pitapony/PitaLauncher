@@ -539,16 +539,21 @@ pub fn root_style(shell: Shell, display: &DisplayConfig) -> String {
     };
     let tokens = DesignTokens::for_shell(shell, display);
     format!(
-        "--ui-scale:{};{}--bg:{};--card:{};--text:{};--text-secondary:{};--text-muted:{};--text-disabled:{};--accent:{};--warning:{};--danger:{};--success:{};box-sizing:border-box;display:flex;flex-direction:column;height:100vh;overflow:hidden;padding:{padding};background:{};color:var(--text);font-family:sans-serif;font-size:{}px;",
+        "--ui-scale:{};{}--bg:{};--card:{};--surface:{};--raised:{};--border:{};--text:{};--text-secondary:{};--text-muted:{};--text-disabled:{};--accent:{};--accent-strong:{};--sticker:{};--warning:{};--danger:{};--success:{};--font-display:'Fredoka','Nunito','DejaVu Sans',sans-serif;--font-body:'Nunito','DejaVu Sans',sans-serif;box-sizing:border-box;display:flex;flex-direction:column;height:100vh;overflow:hidden;padding:{padding};background:{};color:var(--text);font-family:var(--font-body);font-size:{}px;",
         display.ui_scale,
         tokens.css_vars(),
         background.hex(),
         design::CARD.hex(),
+        design::CARD.hex(),
+        design::RAISED.hex(),
+        design::RAISED.hex(),
         design::TEXT.hex(),
         design::TEXT_SECONDARY.hex(),
         design::TEXT_MUTED.hex(),
         design::TEXT_DISABLED.hex(),
         design::ACCENT.hex(),
+        design::ACCENT_STRONG.hex(),
+        design::BRAND_STICKER.hex(),
         design::WARNING.hex(),
         design::DANGER.hex(),
         design::SUCCESS.hex(),
@@ -577,7 +582,7 @@ pub const HIT_FLOOR: &str = "min-height:var(--hit-min);min-width:var(--hit-min);
 /// glyph-only button loses it.
 pub fn window_control_style() -> String {
     format!(
-        "display:inline-flex;align-items:center;justify-content:center;padding:0 12px;border:1px solid #2c2c38;border-radius:8px;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-caption);cursor:pointer;{HIT_FLOOR}"
+        "display:inline-flex;align-items:center;justify-content:center;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:transparent;color:var(--text-muted);font-size:var(--text-caption);cursor:pointer;{HIT_FLOOR}"
     )
 }
 
@@ -586,7 +591,7 @@ pub fn window_control_style() -> String {
 /// The wordmark reads `--text-title` and the subtitle `--text-caption`, so the
 /// console shell's scale applies without a second header rule.
 pub fn header_style(_shell: Shell, _display: &DisplayConfig) -> String {
-    "display:flex;flex-wrap:wrap;align-items:baseline;gap:16px;row-gap:4px;padding:20px 32px 12px;font-size:var(--text-caption);"
+    "display:flex;align-items:center;justify-content:space-between;gap:16px;flex:none;padding:16px calc(64px * var(--ui-scale, 1));min-height:calc(88px * var(--ui-scale, 1));box-sizing:border-box;border-bottom:1px solid var(--border);background:var(--bg);font-size:var(--text-caption);"
         .to_string()
 }
 
@@ -594,12 +599,8 @@ pub fn header_style(_shell: Shell, _display: &DisplayConfig) -> String {
 ///
 /// Shared by the desktop nav, the filter chips and the console destination
 /// strip, so "selected" reads the same wherever it appears.
-pub const PILL_ACTIVE: &str = "border:1px solid #3f5c8c;background:#2e3a56;color:#ffffff;";
-
-/// The resting look of a *control* pill (the nav and the filter chips): the
-/// plain card, so an unselected control reads as a card rather than a hole.
-pub const PILL_INACTIVE: &str =
-    "border:1px solid #2c2c38;background:#1e1e28;color:var(--text-secondary);";
+pub const PILL_ACTIVE: &str =
+    "border:1px solid transparent;background:var(--sticker);color:var(--bg);font-weight:600;";
 
 /// A pill's inline style, shared by the nav, the filter chips and the console
 /// destination strip.
@@ -966,7 +967,8 @@ mod tests {
             // it can never read as a hover-only action.
             assert!(!style.contains("cursor:pointer"), "{style}");
         }
-        assert!(active.contains("color:#ffffff"), "{active}");
+        assert!(active.contains("background:var(--sticker)"), "{active}");
+        assert!(active.contains("color:var(--bg)"), "{active}");
         assert!(inactive.contains("var(--text-muted)"), "{inactive}");
     }
 
@@ -974,7 +976,9 @@ mod tests {
     fn the_pill_shape_is_shared_by_every_pill_row() {
         // The nav, the filter chips and the destination strip all wear this
         // shape, so "selected" reads the same wherever it appears.
-        let active = pill_style(true, "8px", "cursor:pointer;", PILL_INACTIVE);
+        let resting =
+            "border:1px solid var(--border);background:transparent;color:var(--text-muted);";
+        let active = pill_style(true, "8px", "cursor:pointer;", resting);
         assert!(active.contains(PILL_ACTIVE), "{active}");
         assert!(active.contains("border-radius:999px;"), "{active}");
         assert!(
@@ -983,8 +987,8 @@ mod tests {
         );
         assert!(active.contains(HIT_FLOOR), "{active}");
 
-        let inactive = pill_style(false, "8px", "cursor:pointer;", PILL_INACTIVE);
-        assert!(inactive.contains(PILL_INACTIVE), "{inactive}");
+        let inactive = pill_style(false, "8px", "cursor:pointer;", resting);
+        assert!(inactive.contains(resting), "{inactive}");
         assert!(!inactive.contains(PILL_ACTIVE), "{inactive}");
     }
 
@@ -1044,7 +1048,7 @@ mod tests {
         assert!(console.contains(&format!("--bg:{};", design::CONSOLE_BACKGROUND.hex())));
         assert!(desktop.contains(&format!("--bg:{};", design::BACKGROUND.hex())));
         assert!(console.contains("--text-micro:18px;"));
-        assert!(desktop.contains("--text-micro:11px;"));
+        assert!(desktop.contains("--text-micro:12px;"));
         assert!(console.contains("--hit-min:48px;"));
         assert!(desktop.contains("--hit-min:28px;"));
     }

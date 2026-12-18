@@ -93,7 +93,7 @@ fn cover(img: DynamicImage, size: crate::ArtSize) -> DynamicImage {
 /// Lossless WebP: `image-webp` (the backend `image` wraps) only does lossless
 /// encoding today. For game art the files are still far smaller than PNG and
 /// close to JPEG size at these dimensions.
-fn encode_webp(img: &DynamicImage) -> Result<Vec<u8>> {
+pub(crate) fn encode_webp(img: &DynamicImage) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     WebPEncoder::new_lossless(&mut out).write_image(
         img.as_bytes(),

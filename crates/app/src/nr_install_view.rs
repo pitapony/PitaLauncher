@@ -10,7 +10,9 @@
 //!
 //! All the rules live in [`pitagames_platform::nr_install`] (the form, the scan,
 //! the PE version check, the argv) and [`pitagames_stores::mod_install`] (the
-//! relay); this file only draws them and routes clicks.
+//! relay); this file only draws them and routes clicks. The panel wears the
+//! Graphics board's inline-styled card and pill system, so it matches the
+//! section cards it sits beside.
 
 use dioxus::prelude::*;
 use std::sync::{Arc, Mutex};
@@ -26,6 +28,35 @@ use pitagames_platform::nr_uninstall::{self, Strategy};
 use crate::library::GameEntry;
 use crate::nr_install as runner;
 use crate::terminal::{self, Terminal, TerminalChannel, TerminalInputs, TerminalStatus};
+
+// The install panel sits in the Graphics screen's left column, so it wears the
+// same card system as the section cards: surface #1e1e28, hairline border,
+// radius 16, cream selected pills and outlined secondary actions.
+const CARD_STYLE: &str = "display:flex;flex-direction:column;gap:12px;padding:16px 24px;border-radius:16px;border:1px solid var(--border);background:var(--card);box-sizing:border-box;min-width:0;";
+const HEAD_STYLE: &str = "display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;min-width:0;";
+const CARD_TITLE_STYLE: &str = "margin:0;font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);";
+const CARD_HINT_STYLE: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.4;color:var(--text-muted);";
+const EXPERIMENTAL_BADGE_STYLE: &str = "display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;border:1px solid var(--accent);background:transparent;color:var(--accent);font-family:var(--font-body);font-size:var(--text-micro);font-weight:600;line-height:1.4;";
+const HINT_STYLE: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.5;color:var(--text-muted);";
+const CHIP_ROW_STYLE: &str = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;";
+const ROW_LABEL_STYLE: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.4;color:var(--text-muted);";
+const ROUTE_PILL_STYLE: &str = "display:inline-flex;align-items:center;padding:4px 12px;border-radius:999px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.4;";
+const WARNING_TEXT_STYLE: &str = "font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.5;color:var(--warning);";
+const INPUT_STYLE: &str = "flex:1;min-width:0;box-sizing:border-box;min-height:var(--hit-min);padding:8px 12px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:monospace;font-size:var(--text-micro);outline:none;";
+const WARNING_STRIP_STYLE: &str = "padding:10px 12px;border-radius:8px;border:1px solid var(--warning);background:var(--raised);color:var(--warning);font-family:var(--font-body);font-size:var(--text-caption);font-weight:500;line-height:1.5;box-sizing:border-box;";
+const ACTION_ROW_STYLE: &str =
+    "display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;";
+const PRIMARY_BUTTON_STYLE: &str = "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:10px 16px;border-radius:999px;border:1px solid var(--accent-strong);background:var(--accent);color:var(--bg);font-family:var(--font-body);font-size:var(--text-body);font-weight:700;line-height:1.4;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);";
+const SECONDARY_BUTTON_STYLE: &str = "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:10px 16px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text);font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.4;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);";
+const MUTED_NOTE_STYLE: &str = "font-family:var(--font-body);font-size:var(--text-micro);font-weight:500;line-height:1.4;color:var(--text-muted);";
+const STATUS_STYLE: &str = "padding:8px 12px;border-radius:8px;border:1px solid var(--border);background:var(--raised);color:var(--text-secondary);font-family:var(--font-body);font-size:var(--text-caption);line-height:1.5;overflow-wrap:anywhere;";
+const SHEET_BACKDROP_STYLE: &str = "position:fixed;inset:0;z-index:30;display:flex;align-items:center;justify-content:center;background:rgba(8,8,12,0.72);";
+const SHEET_STYLE: &str = "width:680px;max-width:92vw;display:flex;flex-direction:column;gap:12px;padding:18px 24px;border-radius:16px;border:1px solid var(--border);background:var(--card);box-shadow:0 24px 60px rgba(0,0,0,0.5);box-sizing:border-box;";
+const SHEET_HEAD_STYLE: &str = "display:flex;align-items:center;gap:10px;flex-wrap:wrap;";
+const SHEET_TITLE_STYLE: &str = "font-family:var(--font-display);font-size:var(--text-heading);font-weight:600;line-height:1.2;color:var(--text);";
+const SHEET_STATUS_STYLE: &str = "display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;border:1px solid var(--border);background:var(--raised);color:var(--text);font-family:var(--font-body);font-size:var(--text-micro);font-weight:600;line-height:1.4;";
+const SHEET_LOG_STYLE: &str = "height:240px;overflow-y:auto;display:flex;flex-direction:column-reverse;gap:3px;padding:12px 16px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text-secondary);font-family:monospace;font-size:var(--text-micro);line-height:1.5;user-select:text;box-sizing:border-box;";
+const SHEET_INPUT_STYLE: &str = "flex:1;min-width:0;box-sizing:border-box;min-height:var(--hit-min);padding:8px 12px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:monospace;font-size:var(--text-caption);outline:none;";
 
 #[derive(Props, Clone, PartialEq)]
 pub struct NrInstallProps {
@@ -241,43 +272,49 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
 
     rsx! {
         div {
-            style: "display:flex;flex-direction:column;gap:10px;padding:14px 16px;border-radius:12px;background:#1a1e28;border:1px solid #2c3444;",
+            style: "{CARD_STYLE}",
 
             div {
-                style: "display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;",
+                style: "{HEAD_STYLE}",
                 h3 {
-                    style: "margin:0;font-size:var(--text-heading);font-weight:600;color:#ffffff;",
+                    style: "{CARD_TITLE_STYLE}",
                     {t("nr.title")}
                 }
                 span {
-                    style: "font-size:var(--text-micro);color:var(--text-muted);",
+                    style: "{CARD_HINT_STYLE}",
                     {t("nr.backend").replace("{backend}", backend).replace("{version}", &version)}
                 }
                 if experimental {
                     span {
-                        style: "padding:2px 8px;border-radius:999px;font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;background:#3a2a1e;color:#e0c090;",
+                        style: "{EXPERIMENTAL_BADGE_STYLE}",
                         {t("nr.not_tested")}
                     }
                 }
             }
 
             span {
-                style: "font-size:var(--text-caption);color:var(--text-secondary);line-height:1.5;",
+                style: "{HINT_STYLE}",
                 {t("nr.route_hint")}
             }
 
             div {
-                style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                span { style: "font-size:var(--text-caption);color:var(--text-muted);", {t("nr.route")} }
+                style: "{CHIP_ROW_STYLE}",
                 span {
-                    style: "padding:3px 10px;border-radius:7px;background:#243044;color:#ffffff;font-size:var(--text-caption);",
+                    style: "{ROW_LABEL_STYLE}",
+                    {t("nr.route")}
+                }
+                span {
+                    style: "{ROUTE_PILL_STYLE}",
                     "OptiScaler"
                 }
             }
 
             div {
-                style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                span { style: "font-size:var(--text-caption);color:var(--text-muted);", {t("nr.network")} }
+                style: "{CHIP_ROW_STYLE}",
+                span {
+                    style: "{ROW_LABEL_STYLE}",
+                    {t("nr.network")}
+                }
                 for (model, label) in model_choices() {
                     button {
                         key: "model-{label}",
@@ -289,8 +326,11 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
             }
 
             div {
-                style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                span { style: "font-size:var(--text-caption);color:var(--text-muted);", {t("nr.processing")} }
+                style: "{CHIP_ROW_STYLE}",
+                span {
+                    style: "{ROW_LABEL_STYLE}",
+                    {t("nr.processing")}
+                }
                 for (processing, label) in processing_choices() {
                     button {
                         key: "proc-{label}",
@@ -302,11 +342,14 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
             }
 
             div {
-                style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                span { style: "font-size:var(--text-caption);color:var(--text-muted);", {t("nr.model")} }
+                style: "{CHIP_ROW_STYLE}",
+                span {
+                    style: "{ROW_LABEL_STYLE}",
+                    {t("nr.model")}
+                }
                 button {
                     onclick: scan,
-                    style: "{button_style(true)}",
+                    style: "{SECONDARY_BUTTON_STYLE}",
                     {t("nr.scan")}
                 }
                 if let Some(found) = scan_snapshot {
@@ -327,7 +370,7 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
                     }
                     if found.offers_picker() {
                         span {
-                            style: "font-size:var(--text-caption);color:#e0c090;",
+                            style: "{WARNING_TEXT_STYLE}",
                             {t("nr.no_verified")}
                         }
                     }
@@ -335,84 +378,84 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
             }
 
             div {
-                style: "display:flex;align-items:center;gap:8px;",
+                style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;",
                 input {
                     placeholder: "/path/to/nvngx_dlssnr.dll",
                     value: "{picked_text}",
                     oninput: move |event| picked.set(event.value()),
-                    style: "flex:1;padding:7px 10px;border-radius:8px;border:1px solid #2c2c38;background:#14141b;color:var(--text);font-family:monospace;font-size:var(--text-micro);outline:none;",
+                    style: "{INPUT_STYLE}",
                 }
                 button {
                     onclick: pick,
-                    style: "{button_style(true)}",
+                    style: "{SECONDARY_BUTTON_STYLE}",
                     {t("nr.use_file")}
                 }
             }
 
             span {
-                style: "font-size:var(--text-caption);color:#e0c090;line-height:1.5;",
+                style: "{WARNING_STRIP_STYLE}",
                 "{DO_NOT_SHARE}"
             }
 
             div {
-                style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
+                style: "{ACTION_ROW_STYLE}",
                 button {
                     onclick: install,
-                    style: "{button_style(true)}",
+                    style: "{PRIMARY_BUTTON_STYLE}",
                     {t("nr.install")}
                 }
                 span {
-                    style: "font-size:var(--text-micro);color:var(--text-muted);",
+                    style: "{MUTED_NOTE_STYLE}",
                     {t("nr.download_hint")}
                 }
             }
 
             div {
-                style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
+                style: "{ACTION_ROW_STYLE}",
                 button {
                     onclick: uninstall,
-                    style: "{button_style(true)}",
+                    style: "{SECONDARY_BUTTON_STYLE}",
                     {t("nr.uninstall")}
                 }
                 span {
-                    style: "font-size:var(--text-micro);color:var(--text-muted);",
+                    style: "{MUTED_NOTE_STYLE}",
                     {t("nr.uninstall_hint")}
                 }
             }
 
             if !status_text.is_empty() {
                 div {
-                    style: "padding:8px 12px;border-radius:8px;background:#1e2430;color:#9ab0d8;font-size:var(--text-micro);overflow-wrap:anywhere;",
+                    style: "{STATUS_STYLE}",
                     "{status_text}"
                 }
             }
 
             if let Some(sheet) = sheet {
                 div {
-                    style: "position:fixed;inset:0;z-index:30;display:flex;align-items:center;justify-content:center;background:rgba(8,8,12,0.72);",
+                    style: "{SHEET_BACKDROP_STYLE}",
 
                     div {
-                        style: "width:680px;max-width:92vw;display:flex;flex-direction:column;gap:12px;padding:18px 20px;border-radius:14px;background:#16161e;border:1px solid #2c2c38;box-shadow:0 24px 60px rgba(0,0,0,0.5);",
+                        style: "{SHEET_STYLE}",
 
                         div {
-                            style: "display:flex;align-items:center;gap:10px;",
+                            style: "{SHEET_HEAD_STYLE}",
                             span {
-                                style: "font-size:var(--text-heading);font-weight:600;color:#ffffff;",
+                                style: "{SHEET_TITLE_STYLE}",
                                 "{sheet.title()}"
                             }
                             span {
-                                style: "padding:2px 8px;border-radius:999px;font-size:var(--text-micro);text-transform:uppercase;letter-spacing:0.06em;background:#2c3a56;color:var(--text);",
+                                style: "{SHEET_STATUS_STYLE}",
                                 "{sheet_status(sheet.status())}"
                             }
                             button {
                                 onclick: move |_| close_sheet(terminal, inputs, typed),
-                                style: "{button_style(true)}",
+                                style: "{SECONDARY_BUTTON_STYLE}",
                                 "{sheet_close_label}"
                             }
                         }
 
                         div {
-                            style: "height:240px;overflow-y:auto;display:flex;flex-direction:column-reverse;gap:3px;padding:10px 12px;border-radius:8px;background:#0d0d13;border:1px solid #26262f;font-family:monospace;font-size:var(--text-micro);line-height:1.5;color:var(--text-secondary);user-select:text;",
+                            style: "{SHEET_LOG_STYLE}",
                             for (index, line) in sheet.lines().iter().rev().enumerate() {
                                 div {
                                     key: "{index}",
@@ -424,7 +467,7 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
 
                         if let Some(hint) = sheet.prompt() {
                             span {
-                                style: "font-size:var(--text-caption);color:#e0c090;line-height:1.5;",
+                                style: "{WARNING_TEXT_STYLE}",
                                 "{hint}"
                             }
                         }
@@ -440,11 +483,11 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
                                             submit_line(inputs, typed);
                                         }
                                     },
-                                    style: "flex:1;padding:8px 11px;border-radius:8px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text);font-family:monospace;font-size:var(--text-caption);outline:none;",
+                                    style: "{SHEET_INPUT_STYLE}",
                                 }
                                 button {
                                     onclick: move |_| submit_line(inputs, typed),
-                                    style: "{button_style(true)}",
+                                    style: "{SECONDARY_BUTTON_STYLE}",
                                     {t("nr.send")}
                                 }
                             }
@@ -452,7 +495,7 @@ pub fn NrInstallPanel(props: NrInstallProps) -> Element {
 
                         if let Some(log) = sheet.log() {
                             span {
-                                style: "font-size:var(--text-micro);color:var(--text-muted);overflow-wrap:anywhere;",
+                                style: "{MUTED_NOTE_STYLE}",
                                 {t("nr.transcript").replace("{path}", &log.display().to_string())}
                             }
                         }
@@ -531,16 +574,8 @@ fn sheet_status(status: &TerminalStatus) -> &'static str {
 
 fn chip_style(selected: bool) -> &'static str {
     if selected {
-        "padding:4px 10px;border-radius:7px;border:1px solid #3f5c8c;background:#243044;color:#ffffff;font-size:var(--text-micro);cursor:pointer;min-height:var(--hit-min);"
+        "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:6px 12px;border-radius:999px;border:1px solid var(--sticker);background:var(--sticker);color:var(--bg);font-family:var(--font-body);font-size:var(--text-caption);font-weight:700;line-height:1.4;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
     } else {
-        "padding:4px 10px;border-radius:7px;border:1px solid #2c2c38;background:#1e1e28;color:var(--text-secondary);font-size:var(--text-micro);cursor:pointer;min-height:var(--hit-min);"
-    }
-}
-
-fn button_style(enabled: bool) -> &'static str {
-    if enabled {
-        "padding:6px 12px;border-radius:8px;border:1px solid #3a3a4c;background:#2e3a56;color:#ffffff;font-size:var(--text-micro);cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
-    } else {
-        "padding:6px 12px;border-radius:8px;border:1px solid #26262f;background:#1a1a22;color:var(--text-disabled);font-size:var(--text-micro);cursor:default;"
+        "display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;padding:6px 12px;border-radius:999px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:var(--font-body);font-size:var(--text-caption);font-weight:600;line-height:1.4;cursor:pointer;min-height:var(--hit-min);min-width:var(--hit-min);"
     }
 }

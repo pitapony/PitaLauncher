@@ -16,6 +16,23 @@ pub struct ArtContext {
     cache: ArtCache,
     server: ArtServer,
     downloader: Downloader,
+    /// Loopback URL for the splash mascot, prepared from the embedded PNG.
+    /// `None` only if encoding/caching the brand asset failed; the splash then
+    /// falls back to the heart motif.
+    splash_mascot: Option<String>,
+}
+
+/// The art pipeline started before the window exists.
+///
+/// The splash must paint the mascot on its very first frame, so `run_gui`
+/// starts [`ArtContext`] ahead of `launch` and hands it to the app through this
+/// context. The async bootstrap reuses it instead of binding a second server.
+#[derive(Clone)]
+pub struct BootArt {
+    pub context: Option<Arc<ArtContext>>,
+    /// A display-ready failure to record once the library exists, matching the
+    /// warning `bootstrap` used to push when art could not start.
+    pub error: Option<String>,
 }
 
 impl ArtContext {
@@ -37,11 +54,28 @@ impl ArtContext {
         let downloader =
             Downloader::new().map_err(|error| format!("Art downloads are unavailable: {error}"))?;
 
+        // The splash mascot is decorative: a failure falls back to the heart
+        // mark inside the badge instead of taking art down with it.
+        let splash_mascot = match pitagames_art::brand::prepare_splash_mascot(&cache) {
+            Ok(()) => Some(pitagames_art::brand::splash_mascot_url(&server, &cache)),
+            Err(error) => {
+                eprintln!("[pitagames] splash mascot: {error}");
+                None
+            }
+        };
+
         Ok(Arc::new(Self {
             cache,
             server,
             downloader,
+            splash_mascot,
         }))
+    }
+
+    /// Loopback URL for the full-body splash mascot, `None` when it could not
+    /// be prepared from the embedded portrait.
+    pub fn splash_mascot(&self) -> Option<&str> {
+        self.splash_mascot.as_deref()
     }
 
     /// Loopback URL for an image that is already cached, `None` otherwise.
